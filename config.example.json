@@ -1,0 +1,16 @@
+{
+  "host": "127.0.0.1",
+  "port": 18090,
+  "portable": true,
+  "browser_discovery": "",
+  "local_runtime": {
+    "ollama_url": "http://127.0.0.1:11434",
+    "llama_url": "",
+    "llama_server_path": "",
+    "engine": "auto"
+  },
+  "runtime_versions": {
+    "llama_cpp_tag": "b13509",
+    "strata_release": "v0.2.29"
+  }
+}

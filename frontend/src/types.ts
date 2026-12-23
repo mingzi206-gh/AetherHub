@@ -1,0 +1,506 @@
+export interface LocalGpu {
+  index: number;
+  uuid: string;
+  name: string;
+  vendor: string;
+  total_mib: number;
+  free_mib: number | null;
+}
+
+export interface LocalOllamaModel {
+  name: string;
+  size_bytes: number;
+  size_gib: number | null;
+  family: string;
+  parameter_size: string;
+  quantization: string;
+}
+
+export interface LocalRuntimeSettings {
+  ollama_url: string;
+  llama_url: string;
+  llama_server_path: string;
+  engine: 'auto' | 'ollama' | 'llama.cpp';
+}
+
+export interface LocalSnapshot {
+  login: string;
+  runtime: string;
+  vram_gib: number;
+  gpus: LocalGpu[];
+  ollama: {
+    url: string;
+    installed: boolean;
+    running: boolean;
+    models: LocalOllamaModel[];
+    loaded: Array<{ name: string; context_length?: number; size_vram?: number }>;
+  };
+  llama: {
+    binary: string;
+    url: string;
+    running: boolean;
+    models: string[];
+  };
+  settings: LocalRuntimeSettings;
+}
+
+export interface ProviderInfo {
+  id: string;
+  name: string;
+  group?: 'local' | 'cloud';
+  cost: string;
+  url: string;
+  vram_gib: number;
+  models: string[];
+  note: string;
+}
+
+export interface EngineSpecInfo {
+  id: string;
+  name: string;
+  description: string;
+  modalities: string[];
+  formats: string[];
+  platforms: string[];
+  endpoints: string[];
+}
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+  family: string;
+  params: number;
+  kind: 'language' | 'image';
+  engine?: string;
+  alias: string;
+  contexts: number[];
+  default_context: number;
+  max_context?: number;
+  source: string;
+  source_url: string;
+  download_gib?: number;
+  min_vram_gib: number;
+  license?: string;
+  status: string;
+  custom?: boolean;
+  local_file?: boolean;
+  vision?: boolean;
+  mmproj_filename?: string;
+  task?: 'chat' | 'embedding' | 'rerank' | 'asr' | 'tts' | 'image' | 'video';
+  quant?: string;
+  shard_count?: number;
+  hybrid_offload?: boolean;
+  uses: string[];
+  description: string;
+  evidence: string;
+  deployment_issue?: string;
+}
+
+export interface SshGpu {
+  index: number;
+  uuid: string;
+  name: string;
+  total: number;
+  free: number;
+}
+
+export interface SshMachine {
+  id: string;
+  alias: string;
+  disk_gib: number;
+  devices: SshGpu[];
+}
+
+export interface WebAppPreset {
+  id: string;
+  space_id: string;
+  title: string;
+  provider: string;
+  platform: string;
+  ui_url: string;
+  bridge_base?: string;
+  entry_links?: Array<{ label: string; url: string }>;
+  min_vram_gib: number;
+  description?: string;
+}
+
+export interface DeploymentRow {
+  model?: string;
+  title: string;
+  machine?: string;
+  machine_name: string;
+  context?: number | null;
+  devices?: string[];
+  kind?: 'language' | 'image' | 'webapp';
+  space_id?: string;
+  state: string;
+  message?: string;
+  job?: string;
+  service?: string;
+}
+
+export interface DeploymentBatch {
+  id: string;
+  created: string;
+  rows: DeploymentRow[];
+}
+
+export interface DeployedService {
+  id: string;
+  kind: 'language' | 'image' | 'webapp';
+  title: string;
+  machine: string;
+  status: string;
+  verified_at?: string;
+  ui_url?: string;
+  bridge_base?: string;
+  health_path?: string;
+  space_id?: string;
+  entry_links?: Array<{ label: string; url: string }>;
+  client_model_id?: string;
+  context?: number | null;
+}
+
+export interface StageDownload {
+  kind: string;
+  label: string;
+  completed_bytes: number | null;
+  total_bytes: number | null;
+  bytes_per_second?: number;
+  updated_at?: string;
+}
+
+export interface JobStage {
+  id: string;
+  title: string;
+  state: string;
+  message: string;
+  download?: StageDownload;
+  result?: Record<string, unknown> | null;
+}
+
+export interface JobRecord {
+  id: string;
+  action: string;
+  state: string;
+  started_at: string;
+  finished_at: string | null;
+  resources: string[];
+  deployment?: { model: string; platform: string };
+  stages: JobStage[];
+  logs: string[];
+}
+
+export interface ColabAccountStatus {
+  id: string;
+  label: string;
+  login: string;
+  running: boolean;
+  accelerators: string[];
+  balance: number | null;
+  hourly: number | null;
+  tier?: 'paid' | 'free' | 'unknown';
+  plan?: 'pro_plus' | 'pro' | 'paid' | 'free' | 'unknown';
+  eligible_gpus?: string[];
+  ineligible_gpus?: string[];
+  enabled?: boolean;
+}
+
+export interface ColabSettings {
+  gpu_order: string[];
+  keepalive_enabled: boolean;
+  idle_release_sec: number;
+  min_ccu_floor: number;
+  release_on_stop: boolean;
+  drive_cache: boolean;
+  disabled_accounts?: string[];
+}
+
+export interface HandoverPolicy {
+  alias: string;
+  enabled: boolean;
+  modality: 'language' | 'visual';
+  preempt_lead_sec: number;
+  cooldown_sec: number;
+  max_drain_sec: number;
+  auto_drain_old: boolean;
+  degraded_handover: boolean;
+  standby_rows: Array<{ machine: string; model: string; context?: number; devices?: string[] }>;
+}
+
+export interface RadeonPoolStatus {
+  pool_id?: string;
+  display_name?: string;
+  resource_template?: string;
+  gpu_count?: number;
+  state?: 'available' | 'tight' | 'full' | 'unknown' | string;
+  fit_count?: number | null;
+  age_seconds?: number | null;
+  stale?: boolean;
+}
+
+export interface PlatformStatus {
+  login: string;
+  runtime: string;
+  quota?: { remaining: number; unit: string; hourly?: number } | null;
+  quota_state?: string;
+  checked_at?: string;
+  stale?: boolean;
+  source_confirmed?: boolean;
+  accounts?: ColabAccountStatus[];
+  eligible_gpus?: string[];
+  max_vram_gib?: number;
+  pool_status?: RadeonPoolStatus | null;
+  auto_launch?: boolean;
+  unlimited_credits?: boolean;
+}
+
+export interface GatewaySettings {
+  fallback_enabled: boolean;
+  fallback_main: string;
+  fallback_fast: string;
+  context_guard_mode: 'off' | 'clamp_only' | 'safe';
+  compact_tools_on_pressure: boolean;
+  loop_guard_enabled: boolean;
+}
+
+export interface AppState {
+  app: string;
+  brand: string;
+  version: number;
+  csrf: string;
+  gateway: {
+    base_url: string;
+    active_count: number;
+    healthy_count?: number;
+    models: Array<{ id: string; model: string; title: string; machine: string; context?: number | null; healthy?: boolean }>;
+    visual_count?: number;
+    visual_models?: Array<{ id: string; model: string; title: string; machine: string; kind?: string; healthy?: boolean }>;
+    aliases?: Record<string, string>;
+    settings?: GatewaySettings;
+    metrics?: {
+      total_requests: number;
+      total_errors: number;
+      services: Record<
+        string,
+        {
+          requests: number;
+          errors: number;
+          last_status: number | null;
+          last_ttft_ms: number | null;
+          avg_tps: number | null;
+          last_used_at: number | null;
+          inflight?: number;
+        }
+      >;
+    };
+    lifecycle?: {
+      policies: Record<string, HandoverPolicy>;
+      active_handovers: Record<string, { batch_id?: string; standby_machine?: string; triggered_at?: number; reason?: string }>;
+      services: Record<
+        string,
+        {
+          id: string;
+          machine: string;
+          state: 'healthy' | 'expiring_soon' | 'degraded' | 'draining' | 'unreachable';
+          age_sec: number;
+          ttl_sec: number | null;
+          remaining_sec: number | null;
+          inflight: number;
+          draining: boolean;
+        }
+      >;
+      events: Array<{ ts: number; alias: string; action: string; detail: string }>;
+    };
+  };
+  local: LocalSnapshot;
+  colab_settings?: ColabSettings;
+  hub_tokens?: {
+    hf_configured: boolean;
+    hf_source: 'saved' | 'env' | 'none';
+    hf_preview: string;
+    modelscope_configured: boolean;
+    modelscope_source: 'saved' | 'env' | 'none';
+    modelscope_preview: string;
+  };
+  runtime_versions?: {
+    llama_cpp_tag: string;
+    default_llama_cpp_tag: string;
+  };
+  engines?: EngineSpecInfo[];
+  release: {
+    machines: SshMachine[];
+    batches: DeploymentBatch[];
+    services: DeployedService[];
+    portable: boolean;
+  };
+  health: {
+    checked_at: number | null;
+    checking: boolean;
+    paused?: boolean;
+    services: Record<
+      string,
+      {
+        ready: boolean;
+        label: string;
+        url?: string;
+        status_code?: number;
+        consecutive_failures?: number;
+        unreachable?: boolean;
+      }
+    >;
+  };
+  jobs: JobRecord[];
+  latest_job: { id: string; action: string; state: string; started_at: string } | null;
+  catalog: {
+    providers: ProviderInfo[];
+    models: ModelInfo[];
+    webapps?: WebAppPreset[];
+  };
+  status_probes_paused: boolean;
+}
+
+export interface HfInspectShard {
+  filename: string;
+  bytes: number;
+  sha256: string;
+}
+
+export interface HfInspectFile {
+  filename: string;
+  quant: string;
+  bytes: number;
+  download_gib: number;
+  sha256: string;
+  params: number;
+  min_vram_gib: number;
+  compatible_providers: string[];
+  shards?: HfInspectShard[];
+  shard_count?: number;
+  hybrid_providers?: string[];
+}
+
+export interface HfCompanionRepo {
+  repository: string;
+  source_platform: 'huggingface' | 'modelscope';
+  url: string;
+}
+
+export interface HfLinkedSpace {
+  space_id: string;
+  official: boolean;
+  slug_match: boolean;
+  score: number;
+  url: string;
+}
+
+export interface ModelArchSpec {
+  architecture: string;
+  block_count?: number | null;
+  head_count?: number | null;
+  head_count_kv?: number | null;
+  head_dim?: number | null;
+  expert_count?: number | null;
+  expert_used_count?: number | null;
+  is_moe: boolean;
+  max_context: number;
+  kv_gib_per_8k: number;
+  exact: boolean;
+}
+
+export interface DeployPlanItem {
+  machine: string;
+  machine_name: string;
+  kind: 'local' | 'cloud' | 'ssh';
+  vram_gib: number;
+  logged_in: boolean;
+  running: boolean;
+  filename: string;
+  quant: string;
+  download_gib: number;
+  context: number;
+  kv_type: string;
+  offload_mode: 'full' | 'moe_cpu';
+  fit_grade: 'ideal' | 'good' | 'tight' | 'hybrid';
+  vram_estimate: {
+    weights_gib: number;
+    vram_weights_gib: number;
+    ram_offload_gib: number;
+    kv_gib: number;
+    overhead_gib: number;
+    total_vram_gib: number;
+    kv_type: string;
+    exact_kv: boolean;
+  };
+  reasons: string[];
+  summary: string;
+  score: number;
+}
+
+export interface DeployPlanResponse {
+  best: DeployPlanItem | null;
+  alternatives: DeployPlanItem[];
+  arch: ModelArchSpec;
+}
+
+export interface HfInspectResponse {
+  kind?: 'model' | 'space' | 'image_model' | 'audio' | 'video_model' | 'safetensors';
+  engine?: string;
+  quantization?: string;
+  format?: string;
+  repository: string;
+  space_id?: string;
+  title?: string;
+  sdk?: string;
+  hardware?: string;
+  pipeline_tag?: string;
+  library_name?: string;
+  download_gib?: number;
+  has_model_index?: boolean;
+  linked_spaces?: HfLinkedSpace[];
+  recommended_space?: string | null;
+  deploy_mode?: 'space' | 'diffusers' | 'comfyui';
+  recommended_model?: string;
+  preset_id?: string | null;
+  recommended_provider?: string;
+  min_vram_gib?: number;
+  description?: string;
+  revision: string;
+  family: string;
+  task?: 'chat' | 'embedding' | 'rerank' | 'asr' | 'tts' | 'image' | 'video';
+  recommended_engine?: {
+    engine: string;
+    alternatives: string[];
+    endpoints: string[];
+    modalities: string[];
+  };
+  license: string;
+  metadata_source: string;
+  source_platform?: 'huggingface' | 'modelscope';
+  resolved_from?: string;
+  companion_repos?: HfCompanionRepo[];
+  preferred_file?: string | null;
+  max_context?: number;
+  arch?: ModelArchSpec;
+  recommended_mmproj?: { filename: string; bytes: number; sha256: string; download_gib: number };
+  aux_files?: {
+    mmproj?: Array<{ filename: string; bytes: number; sha256: string; download_gib: number }>;
+    mtp?: Array<{ filename: string; bytes: number; sha256: string; download_gib: number }>;
+  };
+  files: HfInspectFile[];
+}
+
+export type ViewId = 'services' | 'deploy' | 'chat' | 'compute' | 'models' | 'activity';
+
+declare global {
+  interface Window {
+    pywebview?: {
+      api?: {
+        is_desktop: () => Promise<boolean>;
+        open_external: (url: string) => Promise<boolean>;
+        pick_gguf_file?: (title?: string) => Promise<string | null>;
+        quit_app: () => Promise<boolean>;
+      };
+    };
+  }
+}

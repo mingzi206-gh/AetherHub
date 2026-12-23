@@ -1,0 +1,1269 @@
+"""Standalone AetherHub desktop shell (Windows WebView2 via pywebview + custom brand icon + system tray)."""
+import argparse
+import asyncio
+import ctypes
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import socket
+import sys
+import threading
+import time
+from urllib.parse import urlsplit
+import webbrowser
+
+from aiohttp import web
+from PIL import Image, ImageDraw
+import requests
+
+import app as backend_app
+from bootstrap import configuration
+
+ROOT = Path(__file__).resolve().parent
+APP_USER_MODEL_ID = 'AetherHub.Desktop.v2'
+
+
+def _make_brand_image(size=256):
+    """Draw a high-resolution supersampled geometric AetherHub brand emblem."""
+    hi = max(size * 2, 512)
+    img = Image.new('RGBA', (hi, hi), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    pad = int(hi * 0.05)
+    radius = int(hi * 0.23)
+    # Crisp obsidian squircle base with subtle light inner border
+    draw.rounded_rectangle([pad, pad, hi - pad, hi - pad], radius=radius, fill=(17, 17, 19, 255))
+    draw.rounded_rectangle(
+        [pad + 4, pad + 4, hi - pad - 4, hi - pad - 4],
+        radius=max(1, radius - 4),
+        outline=(255, 255, 255, 36),
+        width=max(2, hi // 128),
+    )
+    cx, cy = hi / 2, hi / 2
+    r = hi * 0.275
+    pts = [
+        (cx, cy - r),
+        (cx + r * 0.866, cy - r * 0.5),
+        (cx + r * 0.866, cy + r * 0.5),
+        (cx, cy + r),
+        (cx - r * 0.866, cy + r * 0.5),
+        (cx - r * 0.866, cy - r * 0.5),
+    ]
+    stroke = max(4, hi // 22)
+    draw.polygon(pts, outline=(255, 255, 255, 245), width=stroke)
+    # Subtle spokes to center node
+    inner_r = r * 0.42
+    for idx in (0, 2, 4):
+        px, py = pts[idx]
+        vx, vy = px - cx, py - cy
+        dist = (vx * vx + vy * vy) ** 0.5
+        draw.line(
+            [(cx + vx * (inner_r / dist), cy + vy * (inner_r / dist)), (px, py)],
+            fill=(255, 255, 255, 110),
+            width=max(2, stroke // 2),
+        )
+    dot_r = hi * 0.085
+    draw.ellipse([cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r], fill=(16, 185, 129, 255))
+    return img.resize((size, size), Image.Resampling.LANCZOS)
+
+
+def _make_tray_icon(size=64):
+    return _make_brand_image(size)
+
+
+def ensure_app_icon(root=ROOT):
+    """Generate and persist multi-resolution Windows .ico for taskbar and titlebar."""
+    ico_path = Path(root) / 'private/aetherhub.ico'
+    ico_path.parent.mkdir(parents=True, exist_ok=True)
+    img = _make_brand_image(256)
+    img.save(ico_path, format='ICO', sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (24, 24), (16, 16)])
+    return ico_path
+
+
+def _clamp_child_window_size(width: int, height: int, *, screen_logical: tuple[int, int] | None = None) -> tuple[int, int]:
+    """Clamp a platform child window to fit comfortably inside the primary display work area."""
+    w = max(800, int(width))
+    h = max(600, int(height))
+    if screen_logical is None and os.name == 'nt':
+        try:
+            u32 = ctypes.windll.user32
+            sw = int(u32.GetSystemMetrics(0))
+            sh = int(u32.GetSystemMetrics(1))
+            try:
+                dpi = int(u32.GetDpiForSystem())
+            except Exception:
+                dpi = 96
+            scale = max(1.0, dpi / 96.0)
+            if sw > 0 and sh > 0:
+                screen_logical = (int(sw / scale), int(sh / scale))
+        except Exception:
+            screen_logical = None
+    if screen_logical:
+        max_w = max(960, int(screen_logical[0]) - 48)
+        max_h = max(640, int(screen_logical[1]) - 64)
+        w = min(w, max_w)
+        h = min(h, max_h)
+    return w, h
+
+
+def _same_platform_url(current_url: str, target_url: str) -> bool:
+    cur_host = (urlsplit(str(current_url or '')).hostname or '').lower().removeprefix('www.')
+    tgt_host = (urlsplit(str(target_url or '')).hostname or '').lower().removeprefix('www.')
+    if not cur_host or not tgt_host:
+        return False
+    return cur_host == tgt_host or cur_host.endswith('.' + tgt_host) or tgt_host.endswith('.' + cur_host)
+
+
+def _should_allow_native_popup(uri: str) -> bool:
+    low = str(uri or '').strip().lower()
+    if not low or low.startswith('about:'):
+        return True
+    return any(
+        token in low
+        for token in (
+            'oauth',
+            'alipay',
+            'taobao',
+            'aliyun',
+            'qq.com',
+            'weixin.qq.com',
+            'wechat',
+            'github.com/login',
+            'accounts.google.com',
+            'passport',
+        )
+    )
+
+
+_CHILD_BOOT_HTML = (
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"></head>'
+    '<body style="margin:0;height:100vh;display:flex;align-items:center;justify-content:center;'
+    'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;background:#fafafa;color:#52525b;font-size:14px;">'
+    '正在同步登录状态并打开平台页面…</body></html>'
+)
+
+
+def _configure_edge_child_window(child, target_url: str, seed_cookies: list[dict] | None, logger=None) -> bool:
+    """Configure a pywebview EdgeChrome child window on the WinForms UI thread and navigate.
+
+    1) Detaches pywebview's per-resource Pythonnet GIL callbacks so heavy sites load at native Edge speed.
+    2) Enables standard browser accelerators (F5/Ctrl+R/Ctrl+0/Alt+Left) and context menus.
+    3) Keeps same-platform new-window requests inside the child window (native popup for OAuth).
+    4) Pre-seeds AetherHub's saved session cookies & locale cookies via CoreWebView2.CookieManager.
+    5) Navigates directly to target_url.
+    """
+    native = getattr(child, 'native', None)
+    wv = getattr(native, 'webview', None)
+    browser = getattr(native, 'browser', None)
+    if wv is None or os.name != 'nt':
+        try:
+            child.load_url(target_url)
+            return True
+        except Exception:
+            return False
+
+    done = threading.Event()
+    result = {'ok': False}
+
+    def _apply_on_ui():
+        try:
+            core_wv = wv.CoreWebView2
+            if core_wv is None:
+                return
+            # 1) Remove per-request Pythonnet GIL filter on child browser windows for native load speed.
+            try:
+                import Microsoft.Web.WebView2.Core as wv2core
+                core_wv.RemoveWebResourceRequestedFilter('*', wv2core.CoreWebView2WebResourceContext.All)
+            except Exception:
+                pass
+            if browser is not None:
+                for ev_name, handler_name in (
+                    ('WebResourceRequested', 'on_web_resource_request'),
+                    ('WebResourceResponseReceived', 'on_web_resource_response'),
+                ):
+                    try:
+                        handler = getattr(browser, handler_name, None)
+                        if handler is not None:
+                            setattr(core_wv, ev_name, getattr(core_wv, ev_name) - handler)
+                    except Exception:
+                        pass
+
+            # 2) Enable real-browser shortcuts (F5, Ctrl+R, Ctrl+0/+/-, Alt+Left) & context menu.
+            try:
+                settings = core_wv.Settings
+                settings.AreBrowserAcceleratorKeysEnabled = True
+                settings.AreDefaultContextMenusEnabled = True
+                settings.IsStatusBarEnabled = True
+                settings.IsSwipeNavigationEnabled = True
+                settings.IsZoomControlEnabled = True
+                settings.IsPinchZoomEnabled = True
+            except Exception:
+                pass
+
+            # 3) Keep target="_blank" links inside the built-in browser instead of kicking out to external Chrome.
+            try:
+                if browser is not None and hasattr(browser, 'on_new_window_request'):
+                    core_wv.NewWindowRequested -= browser.on_new_window_request
+
+                def _on_child_new_window(_sender, args):
+                    try:
+                        uri = str(getattr(args, 'Uri', '') or '')
+                    except Exception:
+                        uri = ''
+                    if _should_allow_native_popup(uri):
+                        # Native WebView2 popup shares the exact same cookie jar & window.opener!
+                        try:
+                            args.Handled = False
+                        except Exception:
+                            pass
+                        return
+                    try:
+                        args.Handled = True
+                    except Exception:
+                        try:
+                            args.set_Handled(True)
+                        except Exception:
+                            pass
+                    if uri.startswith(('http://', 'https://')):
+                        try:
+                            core_wv.Navigate(uri)
+                        except Exception:
+                            pass
+
+                core_wv.NewWindowRequested += _on_child_new_window
+                # Keep a strong reference on the form so .NET delegate is never GC'd.
+                setattr(native, '_aetherhub_new_window_handler', _on_child_new_window)
+            except Exception:
+                pass
+
+            # 4) Pre-seed saved session cookies & locale cookies before first navigation.
+            if seed_cookies:
+                from System import DateTimeOffset
+                cm = core_wv.CookieManager
+                for c in seed_cookies:
+                    name = str(c.get('name') or '')
+                    value = str(c.get('value') or '')
+                    domain = str(c.get('domain') or '')
+                    path = str(c.get('path') or '/')
+                    if not name or not domain:
+                        continue
+                    try:
+                        ck = cm.CreateCookie(name, value, domain, path)
+                        ck.IsSecure = bool(
+                            c.get('secure', name.startswith('__Host-') or name.startswith('__Secure-'))
+                        )
+                        ck.IsHttpOnly = bool(c.get('httpOnly', c.get('httponly', False)))
+                        exp = c.get('expires')
+                        if isinstance(exp, (int, float)) and exp > 0:
+                            ck.Expires = DateTimeOffset.FromUnixTimeSeconds(int(exp)).UtcDateTime
+                        cm.AddOrUpdateCookie(ck)
+                    except Exception:
+                        continue
+
+            # 5) Navigate cleanly to the target URL.
+            if browser is not None:
+                browser.ishtml = False
+                browser.url = target_url
+            core_wv.Navigate(target_url)
+            result['ok'] = True
+        except Exception as exc:
+            if logger is not None:
+                logger.warning('configure_edge_child_window failed: %s', exc)
+        finally:
+            done.set()
+
+    try:
+        from System import Action
+        wv.Invoke(Action(_apply_on_ui))
+        done.wait(timeout=5.0)
+    except Exception as exc:
+        if logger is not None:
+            logger.warning('webview.Invoke failed for child window: %s', exc)
+    if not result['ok']:
+        try:
+            child.load_url(target_url)
+            return True
+        except Exception:
+            return False
+    return True
+
+
+def _apply_win11_light_chrome(window, ico_path):
+    """Style Windows 11 titlebar to seamlessly match the Linear Light UI and enforce brand icon."""
+    if os.name != 'nt':
+        return
+    try:
+        native = getattr(window, 'native', None)
+        if native is None:
+            return
+        hwnd = int(native.Handle.ToInt64())
+        dwmapi = ctypes.windll.dwmapi
+        # DWMWA_USE_IMMERSIVE_DARK_MODE (20) = 0 -> Light titlebar controls
+        dark = ctypes.c_int(0)
+        dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+        # DWMWA_CAPTION_COLOR (35) = #F5F6F8 (COLORREF BGR: 0x00F8F6F5)
+        caption = ctypes.c_uint(0x00F8F6F5)
+        dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption), ctypes.sizeof(caption))
+        # DWMWA_TEXT_COLOR (36) = #111113 (COLORREF BGR: 0x00131111)
+        text = ctypes.c_uint(0x00131111)
+        dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text), ctypes.sizeof(text))
+        # DWMWA_BORDER_COLOR (34) = #E2E5EA (COLORREF BGR: 0x00EAE5E2)
+        border = ctypes.c_uint(0x00EAE5E2)
+        dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(border), ctypes.sizeof(border))
+        # Enforce both small & big Win32 icons so taskbar & Alt+Tab never fall back to pythonw.exe
+        if ico_path and Path(ico_path).is_file():
+            user32 = ctypes.windll.user32
+            IMAGE_ICON = 1
+            LR_LOADFROMFILE = 0x0010
+            WM_SETICON = 0x0080
+            for icon_type, dim in ((0, 16), (1, 48)):
+                hicon = user32.LoadImageW(None, str(ico_path), IMAGE_ICON, dim, dim, LR_LOADFROMFILE)
+                if hicon:
+                    prev = user32.SendMessageW(hwnd, WM_SETICON, icon_type, hicon)
+                    if prev and prev != hicon:
+                        try:
+                            user32.DestroyIcon(prev)
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+
+
+class BackendServer:
+    """Runs the aiohttp loopback server on a dedicated background asyncio thread."""
+
+    def __init__(self, config):
+        self.config = config
+        self.host = config['host']
+        self.port = int(config['port'])
+        self.loop = None
+        self.runner = None
+        self.thread = None
+        self.ready_event = threading.Event()
+        self.error = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, name='aetherhub-server', daemon=True)
+        self.thread.start()
+        self.ready_event.wait(timeout=15)
+        if self.error:
+            raise self.error
+        if not self.ready_event.is_set():
+            raise RuntimeError('AetherHub 后台服务启动超时。')
+
+    def _run(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        try:
+            self.loop.run_until_complete(self._serve())
+        except Exception as exc:
+            self.error = exc
+            self.ready_event.set()
+        finally:
+            self.loop.close()
+
+    async def _serve(self):
+        application = backend_app.create_app(self.config)
+        self.runner = web.AppRunner(application, access_log=None)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, self.host, self.port)
+        await site.start()
+        self.stop_event = asyncio.Event()
+        self.ready_event.set()
+        await self.stop_event.wait()
+        await self.runner.cleanup()
+
+    def stop(self):
+        if self.loop and not self.loop.is_closed() and hasattr(self, 'stop_event'):
+            self.loop.call_soon_threadsafe(self.stop_event.set)
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=5)
+
+
+def _is_existing_aetherhub(config):
+    url = f"http://{config['host']}:{config['port']}/api/state"
+    expected = hashlib.sha256(str(ROOT.resolve()).casefold().encode()).hexdigest()[:20]
+    try:
+        s = requests.Session()
+        s.trust_env = False
+        r = s.get(url, timeout=3.0)
+        if r.ok:
+            data = r.json()
+            return data.get('app') in {'aetherhub', 'personal-ai-workbench'} and (
+                data.get('installation') == expected or not config.get('portable')
+            )
+    except (requests.RequestException, ValueError):
+        pass
+    return False
+
+
+def _port_in_use(host, port):
+    with socket.socket() as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex((host, int(port))) == 0
+
+
+class DesktopBridge:
+    """Minimal safe JS <-> Python bridge exposed via window.pywebview.api."""
+
+    def __init__(self, url, on_quit, window_holder=None):
+        self.url = url
+        self._on_quit = on_quit
+        self._window_holder = window_holder if isinstance(window_holder, dict) else {}
+
+    def is_desktop(self):
+        return True
+
+    def open_external(self, target_url):
+        clean = str(target_url or '').strip()
+        parsed = urlsplit(clean)
+        if parsed.scheme in {'http', 'https'} and parsed.netloc:
+            try:
+                from compute import builtin_browser
+                match = builtin_browser.is_builtin_platform_url(clean)
+                if match and builtin_browser.is_available():
+                    win_key, win_title = match
+                    if builtin_browser.open_platform_window(win_key, clean, win_title):
+                        return True
+            except Exception:
+                pass
+            webbrowser.open(clean)
+            return True
+        return False
+
+    def pick_gguf_file(self, title='选择本地 GGUF 模型文件'):
+        win = self._window_holder.get('win')
+        if win is not None:
+            try:
+                import webview
+                dialog_type = getattr(getattr(webview, 'FileDialog', None), 'OPEN', getattr(webview, 'OPEN_DIALOG', 10))
+                res = win.create_file_dialog(
+                    dialog_type,
+                    allow_multiple=False,
+                    file_types=('GGUF 模型 (*.gguf)', '所有文件 (*.*)'),
+                )
+                if res:
+                    first = res[0] if isinstance(res, (list, tuple)) else res
+                    return str(first or '').strip() or None
+                return None
+            except Exception:
+                pass
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                root.attributes('-topmost', True)
+            except Exception:
+                pass
+            try:
+                chosen = filedialog.askopenfilename(
+                    title=str(title or '选择本地 GGUF 模型文件'),
+                    filetypes=[('GGUF 模型文件', '*.gguf'), ('所有文件', '*.*')],
+                )
+                return str(chosen or '').strip() or None
+            finally:
+                root.destroy()
+        except Exception:
+            return None
+
+    def quit_app(self):
+        self._on_quit()
+        return True
+
+
+def _win32_kernel32():
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_wchar_p]
+    k32.CreateEventW.restype = ctypes.c_void_p
+    k32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p]
+    k32.OpenEventW.restype = ctypes.c_void_p
+    k32.SetEvent.argtypes = [ctypes.c_void_p]
+    k32.SetEvent.restype = ctypes.c_bool
+    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.WaitForSingleObject.restype = ctypes.c_uint32
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_bool
+    k32.GetCurrentThreadId.argtypes = []
+    k32.GetCurrentThreadId.restype = ctypes.c_uint32
+    return k32
+
+
+def _win32_user32():
+    u32 = ctypes.WinDLL('user32', use_last_error=True)
+    u32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+    u32.FindWindowW.restype = ctypes.c_void_p
+    u32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    u32.ShowWindow.restype = ctypes.c_bool
+    u32.IsIconic.argtypes = [ctypes.c_void_p]
+    u32.IsIconic.restype = ctypes.c_bool
+    u32.SetWindowPos.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    u32.SetWindowPos.restype = ctypes.c_bool
+    u32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    u32.SetForegroundWindow.restype = ctypes.c_bool
+    u32.AllowSetForegroundWindow.argtypes = [ctypes.c_uint32]
+    u32.AllowSetForegroundWindow.restype = ctypes.c_bool
+    u32.GetThreadDesktop.argtypes = [ctypes.c_uint32]
+    u32.GetThreadDesktop.restype = ctypes.c_void_p
+    u32.GetUserObjectInformationW.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+    ]
+    u32.GetUserObjectInformationW.restype = ctypes.c_bool
+    return u32
+
+
+def _current_desktop_name():
+    if os.name != 'nt':
+        return ''
+    try:
+        u32 = _win32_user32()
+        k32 = _win32_kernel32()
+        hdesk = u32.GetThreadDesktop(k32.GetCurrentThreadId())
+        if not hdesk:
+            return ''
+        buf = ctypes.create_unicode_buffer(256)
+        needed = ctypes.c_uint32()
+        if u32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+            return buf.value
+    except Exception:
+        pass
+    return ''
+
+
+def _instance_meta_path(root=ROOT):
+    return Path(root) / 'private/desktop-instance.json'
+
+
+def _write_instance_meta(root=ROOT):
+    path = _instance_meta_path(root)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {'pid': os.getpid(), 'desktop': _current_desktop_name()}
+        tmp = path.with_name(path.name + '.tmp')
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf8')
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _read_instance_meta(root=ROOT):
+    path = _instance_meta_path(root)
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding='utf8'))
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _clear_instance_meta(root=ROOT):
+    path = _instance_meta_path(root)
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding='utf8'))
+            if isinstance(data, dict) and data.get('pid') == os.getpid():
+                path.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
+def _is_different_desktop(recorded_desktop, current_desktop):
+    rec = str(recorded_desktop or '').strip().casefold()
+    cur = str(current_desktop or '').strip().casefold()
+    return bool(rec and cur and rec != cur)
+
+
+def _bring_hwnd_to_front(hwnd):
+    if not hwnd or os.name != 'nt':
+        return False
+    u32 = _win32_user32()
+    SW_SHOW = 5
+    SW_RESTORE = 9
+    SWP_NOMOVE_NOSIZE = 0x0001 | 0x0002
+    HWND_TOPMOST = ctypes.c_void_p(-1)
+    HWND_NOTOPMOST = ctypes.c_void_p(-2)
+    u32.ShowWindow(hwnd, SW_RESTORE if u32.IsIconic(hwnd) else SW_SHOW)
+    u32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE_NOSIZE)
+    u32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE_NOSIZE)
+    u32.SetForegroundWindow(hwnd)
+    return True
+
+
+def _instance_ipc_names(root):
+    digest = hashlib.sha256(str(Path(root).resolve()).casefold().encode()).hexdigest()[:16]
+    return f'Local\\AetherHubDesktop_{digest}', f'Local\\AetherHubShow_{digest}'
+
+
+def _signal_existing_show(root=ROOT):
+    """Signal the running primary AetherHub instance via Windows named event to unhide & focus."""
+    if os.name != 'nt':
+        return False
+    try:
+        _, event_name = _instance_ipc_names(root)
+        k32 = _win32_kernel32()
+        EVENT_MODIFY_STATE = 0x0002
+        handle = k32.OpenEventW(EVENT_MODIFY_STATE, False, event_name)
+        if handle:
+            try:
+                try:
+                    _win32_user32().AllowSetForegroundWindow(0xFFFFFFFF)
+                except Exception:
+                    pass
+                return bool(k32.SetEvent(handle))
+            finally:
+                k32.CloseHandle(handle)
+    except Exception:
+        pass
+    return False
+
+
+def _focus_existing_window(root=ROOT):
+    """Bring an already-running AetherHub desktop window (even if hidden in tray) to front."""
+    if _signal_existing_show(root):
+        return True
+    if os.name != 'nt':
+        return False
+    try:
+        hwnd = _win32_user32().FindWindowW(None, 'AetherHub')
+        if hwnd:
+            return _bring_hwnd_to_front(hwnd)
+    except Exception:
+        pass
+    return False
+
+
+def _acquire_single_instance_mutex(root):
+    """Acquire a Windows named mutex scoped to this installation root."""
+    if os.name != 'nt':
+        return None, True
+    mutex_name, _ = _instance_ipc_names(root)
+    k32 = _win32_kernel32()
+    handle = k32.CreateMutexW(None, True, mutex_name)
+    ERROR_ALREADY_EXISTS = 183
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        if handle:
+            k32.CloseHandle(handle)
+        return None, False
+    return handle, True
+
+
+def _create_show_event(root):
+    """Create an auto-reset Windows named event that wakes the primary window from tray."""
+    if os.name != 'nt':
+        return None
+    _, event_name = _instance_ipc_names(root)
+    return _win32_kernel32().CreateEventW(None, False, False, event_name)
+
+
+def _configure_desktop_log(root=ROOT):
+    log_dir = Path(root) / 'logs'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger('aetherhub.desktop')
+    if not logger.handlers:
+        handler = logging.FileHandler(log_dir / 'desktop.log', encoding='utf8')
+        handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+    return logger
+
+
+def run_desktop(config, *, headless=False, browser_mode=False):
+    logger = _configure_desktop_log(ROOT)
+    if os.name == 'nt':
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+        except Exception:
+            pass
+
+    mutex_handle = None
+    show_event = None
+    if not headless and not browser_mode:
+        mutex_handle, is_primary = _acquire_single_instance_mutex(ROOT)
+        if not is_primary:
+            meta = _read_instance_meta(ROOT)
+            cur_desktop = _current_desktop_name()
+            if _is_different_desktop(meta.get('desktop'), cur_desktop):
+                logger.warning(
+                    'Primary AetherHub PID=%s runs on desktop=%s, current=%s; opening browser fallback.',
+                    meta.get('pid'), meta.get('desktop'), cur_desktop,
+                )
+                if _is_existing_aetherhub(config):
+                    webbrowser.open(f"http://{config['host']}:{config['port']}")
+                return 0
+            _focus_existing_window(ROOT)
+            return 0
+        show_event = _create_show_event(ROOT)
+        _write_instance_meta(ROOT)
+
+    def _close_ipc_handles():
+        nonlocal show_event, mutex_handle
+        _clear_instance_meta(ROOT)
+        if os.name != 'nt':
+            return
+        k32 = _win32_kernel32()
+        if show_event:
+            try:
+                k32.CloseHandle(show_event)
+            except Exception:
+                pass
+            show_event = None
+        if mutex_handle:
+            try:
+                k32.CloseHandle(mutex_handle)
+            except Exception:
+                pass
+            mutex_handle = None
+
+    owns_server = False
+    server = None
+
+    try:
+        if _is_existing_aetherhub(config):
+            pass
+        else:
+            if _port_in_use(config['host'], config['port']):
+                raise RuntimeError(f"端口 {config['port']} 已被其他程序占用，请检查或修改 config.json。")
+            server = BackendServer(config)
+            server.start()
+            owns_server = True
+
+        base_url = f"http://{config['host']}:{config['port']}"
+
+        if headless:
+            print(f'AetherHub running headless at {base_url}', flush=True)
+            try:
+                while True:
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                if owns_server and server:
+                    server.stop()
+            return 0
+
+        if browser_mode:
+            webbrowser.open(base_url)
+            if owns_server and server:
+                try:
+                    while True:
+                        time.sleep(1)
+                except KeyboardInterrupt:
+                    server.stop()
+            return 0
+
+        try:
+            import pystray
+            import webview
+        except ImportError:
+            print(f'AetherHub running in browser mode at {base_url} (install pywebview & pystray for native desktop shell)', flush=True)
+            webbrowser.open(base_url)
+            if owns_server and server:
+                try:
+                    while True:
+                        time.sleep(1)
+                except KeyboardInterrupt:
+                    server.stop()
+                    _cleanup_managed_local_children(config, logger)
+            return 0
+
+        ico_path = ensure_app_icon(ROOT)
+        quitting = threading.Event()
+        tray_holder = {'icon': None}
+        window_holder = {'win': None}
+        hwnd_holder = {'hwnd': None}
+        show_listener_thread = None
+
+        class _BuiltinWebviewHost:
+            """Manages on-demand pywebview child windows sharing the desktop WebView2 session."""
+
+            def __init__(self):
+                self._lock = threading.RLock()
+                self._windows = {}
+
+            def has_window(self, key):
+                with self._lock:
+                    return key in self._windows
+
+            def open_window(self, key, url, title, *, width=1320, height=840, seed_cookies=None):
+                with self._lock:
+                    existing = self._windows.get(key)
+                if existing is not None:
+                    try:
+                        existing.show()
+                        if url:
+                            cur = ''
+                            try:
+                                cur = str(existing.get_current_url() or '')
+                            except Exception:
+                                cur = ''
+                            if not cur or cur.startswith('about:') or not _same_platform_url(cur, url):
+                                existing.load_url(url)
+                        if os.name == 'nt':
+                            native = getattr(existing, 'native', None)
+                            if native is not None:
+                                _bring_hwnd_to_front(int(native.Handle.ToInt64()))
+                        return True
+                    except Exception:
+                        with self._lock:
+                            self._windows.pop(key, None)
+
+                final_w, final_h = _clamp_child_window_size(width, height)
+                use_boot_handoff = os.name == 'nt'
+                child = webview.create_window(
+                    title,
+                    url=None if use_boot_handoff else url,
+                    html=_CHILD_BOOT_HTML if use_boot_handoff else None,
+                    width=final_w,
+                    height=final_h,
+                    min_size=(800, 600),
+                    background_color='#FFFFFF',
+                    text_select=True,
+                    zoomable=True,
+                )
+                if child is None:
+                    return False
+
+                navigated_lock = threading.Lock()
+                navigated = {'done': not use_boot_handoff}
+                cookies_copy = list(seed_cookies) if seed_cookies else []
+
+                def _trigger_boot_navigate():
+                    with navigated_lock:
+                        if navigated['done']:
+                            return
+                        navigated['done'] = True
+                    ok = _configure_edge_child_window(child, url, cookies_copy, logger=logger)
+                    if not ok:
+                        with navigated_lock:
+                            navigated['done'] = False
+
+                def _on_child_shown():
+                    _apply_win11_light_chrome(child, ico_path)
+
+                def _on_child_loaded():
+                    if not navigated['done']:
+                        threading.Thread(
+                            target=_trigger_boot_navigate,
+                            name=f'aetherhub-child-boot-{key}',
+                            daemon=True,
+                        ).start()
+
+                def _on_child_closed():
+                    with navigated_lock:
+                        navigated['done'] = True
+                    with self._lock:
+                        if self._windows.get(key) is child:
+                            self._windows.pop(key, None)
+
+                child.events.shown += _on_child_shown
+                if use_boot_handoff:
+                    child.events.loaded += _on_child_loaded
+
+                    def _fallback_boot_check(attempt=0):
+                        if navigated['done'] or attempt >= 10:
+                            return
+                        native = getattr(child, 'native', None)
+                        if native is not None and getattr(native, 'webview', None) is not None:
+                            _trigger_boot_navigate()
+                            if navigated['done']:
+                                return
+                        threading.Timer(0.25, _fallback_boot_check, args=(attempt + 1,)).start()
+
+                    threading.Timer(0.35, _fallback_boot_check).start()
+                child.events.closed += _on_child_closed
+                with self._lock:
+                    self._windows[key] = child
+                return True
+
+            def get_cookies(self, key):
+                with self._lock:
+                    child = self._windows.get(key)
+                if child is None:
+                    return None
+                try:
+                    return child.get_cookies()
+                except Exception:
+                    return None
+
+            def close_window(self, key):
+                with self._lock:
+                    child = self._windows.pop(key, None)
+                if child is None:
+                    return False
+                try:
+                    child.destroy()
+                except Exception:
+                    pass
+                return True
+
+            def close_all(self):
+                with self._lock:
+                    items = list(self._windows.values())
+                    self._windows.clear()
+                for child in items:
+                    try:
+                        child.destroy()
+                    except Exception:
+                        pass
+
+        subwindow_host = _BuiltinWebviewHost()
+
+        def do_quit(*_):
+            if quitting.is_set():
+                return
+            quitting.set()
+            try:
+                from compute import builtin_browser
+                builtin_browser.unregister_host()
+            except Exception:
+                pass
+            subwindow_host.close_all()
+            if show_event and os.name == 'nt':
+                try:
+                    _win32_kernel32().SetEvent(show_event)
+                except Exception:
+                    pass
+            icon = tray_holder.get('icon')
+            if icon is not None:
+                try:
+                    icon.stop()
+                except Exception:
+                    pass
+            win = window_holder.get('win')
+            if win is not None:
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+            if owns_server and server:
+                server.stop()
+            _cleanup_managed_local_children(config, logger)
+
+        def show_window(*_):
+            win = window_holder.get('win')
+            if win is not None:
+                try:
+                    win.show()
+                    hwnd = hwnd_holder.get('hwnd')
+                    if not hwnd and os.name == 'nt':
+                        native = getattr(win, 'native', None)
+                        if native is not None:
+                            hwnd = int(native.Handle.ToInt64())
+                            hwnd_holder['hwnd'] = hwnd
+                    if hwnd and os.name == 'nt':
+                        if _win32_user32().IsIconic(hwnd):
+                            win.restore()
+                        _bring_hwnd_to_front(hwnd)
+                    else:
+                        win.restore()
+                except Exception as exc:
+                    logger.warning('show_window failed: %s', exc)
+
+        def copy_gateway_url(*_):
+            gateway = f'{base_url}/v1'
+            if os.name == 'nt':
+                import subprocess
+                subprocess.run(
+                    ['clip'],
+                    input=gateway.encode('utf-16le'),
+                    check=False,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                )
+
+        bridge = DesktopBridge(base_url, do_quit, window_holder)
+        window = webview.create_window(
+            'AetherHub',
+            url=f'{base_url}/?desktop=1',
+            width=1260,
+            height=820,
+            min_size=(960, 640),
+            background_color='#FAFAFA',
+            text_select=True,
+            js_api=bridge,
+        )
+        window_holder['win'] = window
+
+        def _deferred_hide():
+            if not quitting.is_set():
+                try:
+                    window.hide()
+                except Exception as exc:
+                    logger.warning('window.hide failed: %s', exc)
+
+        def on_closing():
+            if quitting.is_set():
+                return True
+            threading.Timer(0.05, _deferred_hide).start()
+            return False
+
+        def on_shown():
+            _apply_win11_light_chrome(window, ico_path)
+            if os.name == 'nt':
+                try:
+                    native = getattr(window, 'native', None)
+                    if native is not None:
+                        hwnd_holder['hwnd'] = int(native.Handle.ToInt64())
+                except Exception:
+                    pass
+
+        window.events.closing += on_closing
+        window.events.shown += on_shown
+
+        def run_tray():
+            menu = pystray.Menu(
+                pystray.MenuItem('打开 AetherHub', show_window, default=True),
+                pystray.MenuItem(f'复制网关地址 ({base_url}/v1)', copy_gateway_url),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem('退出 AetherHub', do_quit),
+            )
+            icon = pystray.Icon('AetherHub', _make_tray_icon(64), 'AetherHub · AI 算力中枢', menu)
+            tray_holder['icon'] = icon
+            icon.run()
+
+        def run_show_listener():
+            if not show_event or os.name != 'nt':
+                return
+            k32 = _win32_kernel32()
+            WAIT_OBJECT_0 = 0
+            while not quitting.is_set():
+                if k32.WaitForSingleObject(show_event, 500) == WAIT_OBJECT_0:
+                    if not quitting.is_set():
+                        show_window()
+
+        tray_thread = threading.Thread(target=run_tray, name='aetherhub-tray', daemon=True)
+        tray_thread.start()
+        if show_event:
+            show_listener_thread = threading.Thread(
+                target=run_show_listener, name='aetherhub-show-ipc', daemon=True
+            )
+            show_listener_thread.start()
+
+        try:
+            storage_dir = ROOT / 'private/webview2-data'
+            storage_dir.mkdir(parents=True, exist_ok=True)
+            from compute import builtin_browser
+            builtin_browser.register_host(subwindow_host, config=config)
+            webview.start(
+                gui='edgechromium' if os.name == 'nt' else None,
+                icon=str(ico_path),
+                private_mode=False,
+                storage_path=str(storage_dir),
+                debug=os.environ.get('AETHERHUB_DEVTOOLS') == '1',
+            )
+        finally:
+            do_quit()
+            if show_listener_thread is not None and show_listener_thread.is_alive():
+                show_listener_thread.join(timeout=2)
+        return 0
+    finally:
+        _close_ipc_handles()
+
+
+def _cleanup_managed_local_children(config, logger=None):
+    """Best-effort teardown of locally spawned llama-server processes on explicit desktop quit."""
+    base = Path(config.get('workbench_root', ROOT)) / 'private'
+    runtime_dirs = [base / 'local-runtimes', base / 'local-runtime']
+    try:
+        from compute import local as compute_local
+    except Exception:
+        return
+    for runtime_dir in runtime_dirs:
+        if not runtime_dir.is_dir():
+            continue
+        for rec_file in runtime_dir.glob('*.json'):
+            try:
+                data = json.loads(rec_file.read_text(encoding='utf8'))
+                if isinstance(data, dict) and data.get('pid'):
+                    compute_local.stop_local_service(
+                        config,
+                        data.get('identity') or rec_file.stem,
+                        {'local_mode': 'llama-server', 'runtime_record': str(rec_file)},
+                        lambda *_: None,
+                        threading.Event(),
+                    )
+            except Exception as exc:
+                if logger is not None:
+                    logger.warning('cleanup local child %s failed: %s', rec_file.name, exc)
+
+
+def _server_pid_path(root=ROOT):
+    return Path(root) / 'private/server.pid'
+
+
+def _write_server_pid(root=ROOT):
+    path = _server_pid_path(root)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(os.getpid()), encoding='utf8')
+    except OSError:
+        pass
+
+
+def _clear_server_pid(root=ROOT):
+    path = _server_pid_path(root)
+    try:
+        if path.is_file() and path.read_text(encoding='utf8').strip() == str(os.getpid()):
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _cli_status(config):
+    host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else config.get('host', '127.0.0.1')
+    port = int(config.get('port', 18090))
+    url = f'http://{host}:{port}/api/state'
+    headers = {}
+    tok = str(config.get('admin_token') or os.environ.get('AETHERHUB_ADMIN_TOKEN') or '').strip()
+    if not tok and (ROOT / 'private/admin-token').is_file():
+        tok = (ROOT / 'private/admin-token').read_text(encoding='utf8').strip()
+    if tok:
+        headers['X-AetherHub-Admin-Token'] = tok
+    try:
+        s = requests.Session()
+        s.trust_env = False
+        r = s.get(url, headers=headers, timeout=3.0)
+        if r.ok:
+            data = r.json()
+            gw = data.get('gateway') or {}
+            models = [m.get('model') for m in (gw.get('models') or []) if m.get('model')]
+            print(json.dumps({
+                'running': True,
+                'url': f'http://{host}:{port}',
+                'gateway': f'http://{host}:{port}/v1',
+                'active_models': models,
+                'platform': sys.platform,
+            }, ensure_ascii=False, indent=2))
+            return 0
+        print(f'AetherHub responded HTTP {r.status_code} at http://{host}:{port}', file=sys.stderr)
+        return 1
+    except requests.RequestException:
+        print(f'AetherHub is not running on http://{host}:{port}', file=sys.stderr)
+        return 1
+
+
+def _cli_stop(root=ROOT):
+    import signal
+    path = _server_pid_path(root)
+    if not path.is_file():
+        print('No managed AetherHub background PID file found.')
+        return 0
+    try:
+        pid = int(path.read_text(encoding='utf8').strip())
+    except (OSError, ValueError):
+        path.unlink(missing_ok=True)
+        return 0
+    try:
+        os.kill(pid, signal.SIGTERM)
+        print(f'Sent stop signal to AetherHub PID {pid}.')
+    except ProcessLookupError:
+        print(f'AetherHub PID {pid} is already stopped.')
+    except OSError as exc:
+        print(f'Failed to stop PID {pid}: {exc}', file=sys.stderr)
+        return 1
+    path.unlink(missing_ok=True)
+    return 0
+
+
+def _cli_login(config, provider, *, cookie_stdin=False, cookie_file=''):
+    raw_cookie = ''
+    if cookie_file:
+        raw_cookie = Path(cookie_file).read_text(encoding='utf8').strip()
+    elif cookie_stdin:
+        raw_cookie = sys.stdin.read().strip()
+    else:
+        print('Provide --cookie-stdin or --cookie-file <path> to import credentials without exposing them in argv.', file=sys.stderr)
+        return 2
+    if provider == 'modelscope':
+        from compute import modelscope as compute_modelscope
+        res = compute_modelscope.import_modelscope_cookie_header(config, raw_cookie)
+        print(json.dumps({'ok': True, 'provider': 'modelscope', 'storage': res.get('storage'), 'message': res.get('message')}, ensure_ascii=False))
+        return 0
+    if provider == 'radeon':
+        from compute import radeon as compute_radeon
+        res = compute_radeon.import_radeon_cookie_header(config, raw_cookie, root=ROOT)
+        print(json.dumps({'ok': True, 'provider': 'radeon', 'storage': res.get('storage'), 'message': res.get('message')}, ensure_ascii=False))
+        return 0
+    print(f'Unsupported headless cookie login provider: {provider}', file=sys.stderr)
+    return 2
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='AetherHub 跨平台 AI 算力与模型部署控制台（支持 Windows 桌面端、Linux/Meta Muse 无头服务与 MCP）')
+    parser.add_argument('command', nargs='?', choices=['desktop', 'serve', 'open', 'status', 'stop', 'login'], default='desktop',
+                        help='运行模式：desktop（桌面窗）、serve（无头网关服务）、open（系统浏览器）、status/stop/login')
+    parser.add_argument('target', nargs='?', default='', help='login 子命令目标平台（modelscope / radeon）')
+    parser.add_argument('--headless', action='store_true', help='仅启动 API 与 /v1 网关，不打开窗口')
+    parser.add_argument('--browser', action='store_true', help='使用系统浏览器打开而非独立窗口')
+    parser.add_argument('--host', type=str, default=None, help='覆盖监听地址（默认 127.0.0.1；远端 Linux/Docker 可用 0.0.0.0）')
+    parser.add_argument('--port', type=int, default=None, help='覆盖监听端口（默认 18090）')
+    parser.add_argument('--admin-token', type=str, default=None, help='远端访问管理员口令（也支持环境变量 AETHERHUB_ADMIN_TOKEN）')
+    parser.add_argument('--daemon', action='store_true', help='在后台以守护进程方式启动（仅 serve 模式）')
+    parser.add_argument('--cookie-stdin', action='store_true', help='login 模式从标准输入读取 Cookie 请求头或 JSON')
+    parser.add_argument('--cookie-file', type=str, default='', help='login 模式从本地文件读取 Cookie 请求头或 JSON')
+    args = parser.parse_args(argv)
+    config = configuration(ROOT)
+    env_host = os.environ.get('AETHERHUB_HOST', '').strip()
+    if args.host:
+        config = dict(config, host=args.host.strip())
+    elif env_host:
+        config = dict(config, host=env_host)
+    if args.port and 1 <= args.port <= 65535:
+        config = dict(config, port=args.port)
+    if args.admin_token:
+        config = dict(config, admin_token=args.admin_token.strip())
+
+    if args.command == 'status':
+        return _cli_status(config)
+    if args.command == 'stop':
+        return _cli_stop(ROOT)
+    if args.command == 'login':
+        return _cli_login(config, (args.target or '').strip().lower(), cookie_stdin=args.cookie_stdin, cookie_file=args.cookie_file)
+
+    no_linux_display = os.name != 'nt' and sys.platform != 'darwin' and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
+    headless = args.headless or args.command == 'serve' or (args.command == 'desktop' and no_linux_display)
+    browser_mode = args.browser or args.command == 'open'
+
+    if args.daemon and headless:
+        import subprocess
+        log_dir = ROOT / 'logs'
+        log_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [sys.executable, '-B', '-X', 'utf8', str(Path(__file__).resolve()), 'serve', '--host', str(config['host']), '--port', str(config['port'])]
+        with (log_dir / 'server-daemon.log').open('ab') as log_f:
+            kwargs = {'stdin': subprocess.DEVNULL, 'stdout': log_f, 'stderr': log_f}
+            if os.name == 'nt':
+                kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'DETACHED_PROCESS', 0)
+            else:
+                kwargs['start_new_session'] = True
+            proc = subprocess.Popen(cmd, **kwargs)
+        (_server_pid_path(ROOT)).parent.mkdir(parents=True, exist_ok=True)
+        _server_pid_path(ROOT).write_text(str(proc.pid), encoding='utf8')
+        print(f"AetherHub background server started (PID {proc.pid}) at http://{config['host']}:{config['port']}", flush=True)
+        return 0
+
+    if headless:
+        _write_server_pid(ROOT)
+        try:
+            return run_desktop(config, headless=True, browser_mode=False)
+        finally:
+            _clear_server_pid(ROOT)
+    return run_desktop(config, headless=headless, browser_mode=browser_mode)
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except Exception as error:
+        if sys.platform == 'win32':
+            ctypes.windll.user32.MessageBoxW(None, str(error), 'AetherHub · 启动失败', 16)
+        else:
+            raise

@@ -1,0 +1,1471 @@
+import { useMemo, useState } from 'react';
+import {
+  FolderOpen,
+  Image as ImageIcon,
+  KeyRound,
+  Link2,
+  Loader2,
+  Plus,
+  Rocket,
+  Search,
+  Trash2,
+  Video,
+  X,
+} from 'lucide-react';
+import type { AppState, HfInspectFile, HfInspectResponse, ModelInfo, WebAppPreset } from '../types';
+import { apiRequest, formatContext } from '../lib/api';
+
+interface ModelsViewProps {
+  state: AppState;
+  onRefresh: () => Promise<void>;
+  onDeployModel: (modelId: string) => void;
+  onOpenLinkDeploy?: () => void;
+  onNotify: (msg: string, tone?: 'info' | 'error') => void;
+}
+
+type CatalogTab = 'all' | 'chat' | 'visual' | 'mine';
+
+interface FamilyVariant {
+  id: string;
+  pill: string;
+  model: ModelInfo;
+}
+
+interface ModelFamilyCard {
+  key: string;
+  title: string;
+  tag: string;
+  summary?: string;
+  variants: FamilyVariant[];
+  defaultVariantId: string;
+  isCustom: boolean;
+}
+
+interface VisualVariant {
+  id: string;
+  pill: string;
+  minVramGib: number;
+  description: string;
+}
+
+interface VisualFamilyCard {
+  key: string;
+  title: string;
+  tag: string;
+  kind: 'image' | 'video';
+  variants: VisualVariant[];
+  defaultVariantId: string;
+}
+
+const HF_PRESETS = [
+  'Qwen/Qwen2.5-7B-Instruct-GGUF',
+  'bartowski/Llama-3.2-3B-Instruct-GGUF',
+  'bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF',
+];
+
+const CURATED_FAMILY_SPECS: Array<{
+  key: string;
+  title: string;
+  tag: string;
+  defaultVariantId: string;
+  variants: Array<{ id: string; pill: string }>;
+}> = [
+  {
+    key: 'muse-glimmer-15',
+    title: 'Muse Glimmer 1.5 30B',
+    tag: '编程 · 看图',
+    defaultVariantId: 'muse-glimmer-15-q4',
+    variants: [
+      { id: 'muse-glimmer-15-q4', pill: '22G 省显存' },
+      { id: 'muse-glimmer-15-heretic-q4', pill: '24G 均衡' },
+      { id: 'muse-glimmer-15-heretic-q6', pill: '36G 高精' },
+      { id: 'muse-glimmer-15-heretic-q8', pill: '48G 满血' },
+    ],
+  },
+  {
+    key: 'qwen4-35b-a3b',
+    title: 'Qwen4-35B-A3B',
+    tag: '高速 MoE',
+    defaultVariantId: 'qwen4-35b-strata-compact',
+    variants: [
+      { id: 'qwen4-35b-strata-compact', pill: '12G 轻量' },
+      { id: 'qwen4-35b-strata-balanced', pill: '24G 均衡' },
+    ],
+  },
+  {
+    key: 'qwen38-27b',
+    title: 'Qwen3.8 27B',
+    tag: '通用 · 创作',
+    defaultVariantId: 'qwen27-q4',
+    variants: [
+      { id: 'qwen27-q4', pill: '24G 均衡' },
+      { id: 'qwen27-q6', pill: '40G 高精' },
+    ],
+  },
+  {
+    key: 'deepseek-qwen35-9b',
+    title: 'DeepSeek / Qwen3.5 9B',
+    tag: '均衡主力',
+    defaultVariantId: 'deepseek9-q4',
+    variants: [{ id: 'deepseek9-q4', pill: '12G 均衡' }],
+  },
+  {
+    key: 'qwen35-4b',
+    title: 'Qwen3.5 4B',
+    tag: '轻量入门',
+    defaultVariantId: 'qwen4-heresy-q4',
+    variants: [{ id: 'qwen4-heresy-q4', pill: '7G 轻量' }],
+  },
+];
+
+function getFitBadge(minVramGib: number, localVram: number): { text: string; cls: string } {
+  if (localVram > 0 && minVramGib <= localVram) {
+    return { text: '本机可跑', cls: 'bg-emerald-50 text-emerald-700' };
+  }
+  if (minVramGib <= 24) {
+    return { text: '免费 24G 可跑', cls: 'bg-sky-50 text-sky-700' };
+  }
+  if (minVramGib <= 48) {
+    return { text: '免费 48G 可跑', cls: 'bg-indigo-50 text-indigo-700' };
+  }
+  return { text: '需高显存', cls: 'bg-amber-50 text-amber-800' };
+}
+
+function buildLanguageFamilies(models: ModelInfo[]): ModelFamilyCard[] {
+  const byId = new Map<string, ModelInfo>();
+  for (const m of models) {
+    byId.set(m.id, m);
+  }
+  const consumed = new Set<string>();
+  const cards: ModelFamilyCard[] = [];
+
+  for (const spec of CURATED_FAMILY_SPECS) {
+    const present: FamilyVariant[] = [];
+    for (const v of spec.variants) {
+      const found = byId.get(v.id);
+      if (found) {
+        present.push({ id: found.id, pill: v.pill, model: found });
+        consumed.add(found.id);
+      }
+    }
+    if (present.length > 0) {
+      const def = present.some((v) => v.id === spec.defaultVariantId) ? spec.defaultVariantId : present[0].id;
+      cards.push({
+        key: spec.key,
+        title: spec.title,
+        tag: spec.tag,
+        variants: present,
+        defaultVariantId: def,
+        isCustom: false,
+      });
+    }
+  }
+
+  const remaining = models.filter((m) => !consumed.has(m.id));
+  const customByRepo = new Map<string, ModelInfo[]>();
+  const customOrder: string[] = [];
+
+  for (const m of remaining) {
+    const repoKey = m.custom && !m.local_file && m.source && m.source.includes('/') ? `repo:${m.source}` : `single:${m.id}`;
+    if (!customByRepo.has(repoKey)) {
+      customByRepo.set(repoKey, []);
+      customOrder.push(repoKey);
+    }
+    customByRepo.get(repoKey)!.push(m);
+  }
+
+  for (const key of customOrder) {
+    const group = customByRepo.get(key)!;
+    const first = group[0];
+    const primaryTag =
+      first.local_file
+        ? '本机 GGUF'
+        : first.vision || first.mmproj_filename
+          ? '多模态看图'
+          : first.task === 'embedding'
+            ? '向量 Embedding'
+            : first.task === 'rerank'
+              ? '重排 Rerank'
+              : first.task === 'asr'
+                ? '语音识别'
+                : first.task === 'tts'
+                  ? '语音合成'
+                  : first.uses?.[0] || (first.custom ? '已收藏' : '通用');
+    const cleanTitle =
+      group.length > 1 && first.source.includes('/')
+        ? first.source.split('/')[1].replace(/-GGUF$/i, '')
+        : first.name;
+    const sorted = [...group].sort((a, b) => (a.min_vram_gib || 0) - (b.min_vram_gib || 0));
+    cards.push({
+      key,
+      title: cleanTitle,
+      tag: primaryTag,
+      variants: sorted.map((item) => ({
+        id: item.id,
+        pill: item.quant || `${item.min_vram_gib}G`,
+        model: item,
+      })),
+      defaultVariantId: sorted[0].id,
+      isCustom: Boolean(first.custom),
+    });
+  }
+
+  return cards;
+}
+
+function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
+  const byId = new Map<string, WebAppPreset>();
+  for (const w of webapps) byId.set(w.id, w);
+  const consumed = new Set<string>();
+  const cards: VisualFamilyCard[] = [];
+
+  cards.push({
+    key: 'qwen-image-21-turbo',
+    title: 'Qwen-Image 2.1 Turbo',
+    tag: '文生图 · ComfyUI',
+    kind: 'image',
+    defaultVariantId: 'qwen-image-21-turbo',
+    variants: [
+      {
+        id: 'qwen-image-21-turbo',
+        pill: '24G ComfyUI',
+        minVramGib: 24,
+        description: '一键部署 ComfyUI 节点界面与预置中文生图工作流，适配魔搭 24G 或自有显卡。',
+      },
+    ],
+  });
+
+  const ideogram = byId.get('radeon-ideogram46');
+  if (ideogram) {
+    consumed.add(ideogram.id);
+    cards.push({
+      key: 'ideogram-46',
+      title: 'Ideogram 4.6 dev',
+      tag: '文生图 · Studio',
+      kind: 'image',
+      defaultVariantId: ideogram.id,
+      variants: [
+        {
+          id: ideogram.id,
+          pill: '36G Radeon',
+          minVramGib: ideogram.min_vram_gib || 36,
+          description: '支持精准文字排版与多图参考一致性的生图工作台，同时接入统一 /v1/images 接口。',
+        },
+      ],
+    });
+  }
+
+  const h3Variants: VisualVariant[] = [];
+  const h3Ncnn = byId.get('radeon-h3-ncnn');
+  if (h3Ncnn) {
+    consumed.add(h3Ncnn.id);
+    h3Variants.push({
+      id: h3Ncnn.id,
+      pill: '16G 轻量直出',
+      minVramGib: h3Ncnn.min_vram_gib || 16,
+      description: '轻量引擎快速生成视频与同步立体声音频，支持首尾帧控制，16G 起步即可运行。',
+    });
+  }
+  const h3Radeon = byId.get('radeon-h3-comfy');
+  if (h3Radeon) {
+    consumed.add(h3Radeon.id);
+    h3Variants.push({
+      id: h3Radeon.id,
+      pill: '32G Radeon ComfyUI',
+      minVramGib: h3Radeon.min_vram_gib || 32,
+      description: 'Radeon 48G 免费云卡完整 ComfyUI 视频工作流，支持自由编排节点与加速 LoRA。',
+    });
+  }
+  const h3Colab = byId.get('colab-h3-comfy');
+  if (h3Colab) {
+    consumed.add(h3Colab.id);
+    h3Variants.push({
+      id: h3Colab.id,
+      pill: '40G Colab A100',
+      minVramGib: h3Colab.min_vram_gib || 40,
+      description: 'Colab A100 高显存 ComfyUI 视频工作流，停止服务时自动释放云卡停扣费。',
+    });
+  }
+  if (h3Variants.length > 0) {
+    cards.push({
+      key: 'minimax-h3-video',
+      title: 'MiniMax-H3 视频生成',
+      tag: '文生视频',
+      kind: 'video',
+      defaultVariantId: h3Variants[0].id,
+      variants: h3Variants,
+    });
+  }
+
+  const pih3 = byId.get('radeon-pih3');
+  if (pih3) {
+    consumed.add(pih3.id);
+    cards.push({
+      key: 'radeon-pih3',
+      title: 'pi-H3 极速生图',
+      tag: '极速文生图',
+      kind: 'image',
+      defaultVariantId: pih3.id,
+      variants: [
+        {
+          id: pih3.id,
+          pill: '24G Radeon',
+          minVramGib: pih3.min_vram_gib || 24,
+          description: '2-4 步极速出图，内置 Classic、Studio 与 Workflow 三种交互视图。',
+        },
+      ],
+    });
+  }
+
+  for (const w of webapps) {
+    if (consumed.has(w.id)) continue;
+    cards.push({
+      key: w.id,
+      title: w.title,
+      tag: '云端应用',
+      kind: 'image',
+      defaultVariantId: w.id,
+      variants: [
+        {
+          id: w.id,
+          pill: `${w.min_vram_gib || 16}G`,
+          minVramGib: w.min_vram_gib || 16,
+          description: w.description || `基于 ${w.space_id} 一键部署交互界面。`,
+        },
+      ],
+    });
+  }
+
+  return cards;
+}
+
+export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, onNotify }: ModelsViewProps) {
+  const [queryInput, setQueryInput] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [mirror, setMirror] = useState<'auto' | 'mirror' | 'official'>('auto');
+  const [inspecting, setInspecting] = useState(false);
+  const [inspected, setInspected] = useState<HfInspectResponse | null>(null);
+  const [selectedMmproj, setSelectedMmproj] = useState<string>('');
+  const [selectedEngine, setSelectedEngine] = useState<string>('');
+  const [addingFile, setAddingFile] = useState('');
+  const [tab, setTab] = useState<CatalogTab>('all');
+  const [selectedVariants, setSelectedVariants] = useState<Record<string, string>>({});
+  const [showHubSettings, setShowHubSettings] = useState(false);
+  const [hfTokenInput, setHfTokenInput] = useState('');
+  const [msTokenInput, setMsTokenInput] = useState('');
+  const [llamaTagInput, setLlamaTagInput] = useState('');
+  const [savingHubSettings, setSavingHubSettings] = useState(false);
+  const [showLocalImport, setShowLocalImport] = useState(false);
+  const [localGgufPath, setLocalGgufPath] = useState('');
+  const [localMmprojPath, setLocalMmprojPath] = useState('');
+  const [importingLocal, setImportingLocal] = useState(false);
+  const [pickingLocal, setPickingLocal] = useState<'main' | 'mmproj' | null>(null);
+
+  const trimmedQuery = queryInput.trim();
+  const isRemoteQuery =
+    trimmedQuery.includes('/') ||
+    trimmedQuery.startsWith('http://') ||
+    trimmedQuery.startsWith('https://') ||
+    trimmedQuery.includes('huggingface.co') ||
+    trimmedQuery.includes('modelscope.cn');
+
+  const inspectRepo = async (targetRepo?: string) => {
+    const query = (targetRepo ?? queryInput).trim();
+    if (!query || inspecting) return;
+    if (targetRepo) setQueryInput(targetRepo);
+    if (query.startsWith('ollama:')) {
+      onDeployModel(query);
+      return;
+    }
+    setInspecting(true);
+    setInspected(null);
+    try {
+      const res = await apiRequest<HfInspectResponse>('/api/hf/inspect', {
+        body: { repo: query, mirror },
+      });
+      setInspected(res);
+      setSelectedMmproj(res.recommended_mmproj?.filename || res.aux_files?.mmproj?.[0]?.filename || '');
+      setSelectedEngine(res.recommended_engine?.engine || res.engine || '');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '解析仓库失败', 'error');
+    } finally {
+      setInspecting(false);
+    }
+  };
+
+  const addRepoEngineModel = async (deployAfter: boolean) => {
+    if (!inspected) return;
+    setAddingFile(inspected.repository);
+    try {
+      const res = await apiRequest<{ model: { id: string; name: string } }>('/api/models/custom', {
+        body: {
+          repository: inspected.repository,
+          revision: inspected.revision,
+          engine: inspected.engine || inspected.recommended_engine?.engine || 'vllm',
+          task: inspected.task || 'chat',
+          quantization: inspected.quantization,
+          download_gib: inspected.download_gib,
+          min_vram_gib: inspected.min_vram_gib,
+          max_context: inspected.max_context || 32768,
+          family: inspected.family,
+          license: inspected.license,
+          metadata_source: inspected.metadata_source,
+          source_platform: inspected.source_platform,
+        },
+      });
+      await onRefresh();
+      onNotify(`已加入模型库（${inspected.engine || 'vllm'}）：${res.model.name}`);
+      if (deployAfter) {
+        onDeployModel(res.model.id);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '添加模型失败', 'error');
+    } finally {
+      setAddingFile('');
+    }
+  };
+
+  const addCustom = async (file: HfInspectFile, deployAfter: boolean) => {
+    if (!inspected) return;
+    setAddingFile(file.filename);
+    try {
+      const chosenMmproj = selectedMmproj
+        ? inspected.aux_files?.mmproj?.find((m) => m.filename === selectedMmproj)
+        : undefined;
+      const res = await apiRequest<{ model: { id: string; name: string } }>('/api/models/custom', {
+        body: {
+          repository: inspected.repository,
+          revision: inspected.revision,
+          filename: file.filename,
+          bytes: file.bytes,
+          sha256: file.sha256,
+          shards: file.shards,
+          ...(chosenMmproj ? { mmproj: chosenMmproj } : {}),
+          ...(selectedEngine ? { engine: selectedEngine } : {}),
+          ...(inspected.task && inspected.task !== 'chat' ? { task: inspected.task } : {}),
+          quant: file.quant,
+          params: file.params,
+          min_vram_gib: file.min_vram_gib,
+          max_context: inspected.max_context || 131072,
+          family: inspected.family,
+          license: inspected.license,
+          metadata_source: inspected.metadata_source,
+          source_platform: inspected.source_platform,
+        },
+      });
+      await onRefresh();
+      onNotify(`已加入模型库：${res.model.name}`);
+      if (deployAfter) {
+        onDeployModel(res.model.id);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '添加模型失败', 'error');
+    } finally {
+      setAddingFile('');
+    }
+  };
+
+  const saveHubAndEngineSettings = async () => {
+    setSavingHubSettings(true);
+    try {
+      const tokenBody: Record<string, string> = {};
+      if (hfTokenInput.trim()) tokenBody.hf_token = hfTokenInput.trim();
+      if (msTokenInput.trim()) tokenBody.modelscope_token = msTokenInput.trim();
+      if (Object.keys(tokenBody).length > 0) {
+        await apiRequest('/api/compute/hub-tokens', { body: tokenBody });
+        setHfTokenInput('');
+        setMsTokenInput('');
+      }
+      if (llamaTagInput.trim()) {
+        await apiRequest('/api/compute/runtime-versions', { body: { llama_cpp_tag: llamaTagInput.trim() } });
+        setLlamaTagInput('');
+      }
+      await onRefresh();
+      onNotify('已保存仓库访问令牌与引擎版本配置');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '保存配置失败', 'error');
+    } finally {
+      setSavingHubSettings(false);
+    }
+  };
+
+  const pickLocalGgufFile = async (target: 'main' | 'mmproj') => {
+    if (pickingLocal) return;
+    setPickingLocal(target);
+    const title = target === 'main' ? '选择本地 .gguf 主权重文件' : '选择视觉编码器 mmproj-.gguf 文件';
+    try {
+      let chosen = '';
+      if (window.pywebview?.api?.pick_gguf_file) {
+        chosen = (await window.pywebview.api.pick_gguf_file(title)) || '';
+      } else {
+        const res = await apiRequest<{ path: string; cancelled: boolean }>('/api/models/pick-local-gguf', {
+          body: { title },
+        });
+        chosen = res?.path || '';
+      }
+      if (chosen) {
+        if (target === 'main') setLocalGgufPath(chosen);
+        else setLocalMmprojPath(chosen);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '打开文件选择器失败，请手动粘贴路径', 'error');
+    } finally {
+      setPickingLocal(null);
+    }
+  };
+
+  const clearHubToken = async (field: 'hf_token' | 'modelscope_token') => {
+    setSavingHubSettings(true);
+    try {
+      await apiRequest('/api/compute/hub-tokens', { body: { [field]: '' } });
+      await onRefresh();
+      onNotify(field === 'hf_token' ? '已清除 Hugging Face Token' : '已清除魔搭 Token');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '清除令牌失败', 'error');
+    } finally {
+      setSavingHubSettings(false);
+    }
+  };
+
+  const importLocalGguf = async (deployAfter: boolean) => {
+    if (!localGgufPath.trim() || importingLocal) return;
+    setImportingLocal(true);
+    try {
+      const res = await apiRequest<{ model: { id: string; name: string } }>('/api/models/local-gguf', {
+        body: {
+          path: localGgufPath.trim(),
+          ...(localMmprojPath.trim() ? { mmproj_path: localMmprojPath.trim() } : {}),
+        },
+      });
+      await onRefresh();
+      onNotify(`已导入本机模型：${res.model.name}`);
+      setLocalGgufPath('');
+      setLocalMmprojPath('');
+      setShowLocalImport(false);
+      if (deployAfter) onDeployModel(res.model.id);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '导入本机 GGUF 失败', 'error');
+    } finally {
+      setImportingLocal(false);
+    }
+  };
+
+  const deleteCustom = async (id: string, name: string) => {
+    if (!window.confirm(`确认移除收藏模型「${name}」吗？`)) return;
+    try {
+      await apiRequest('/api/models/custom/delete', { body: { id } });
+      await onRefresh();
+      onNotify(`已移除 ${name}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '移除失败', 'error');
+    }
+  };
+
+  const q = isRemoteQuery ? '' : trimmedQuery.toLowerCase();
+  const localVram = state.local?.vram_gib || 0;
+
+  const validModels = useMemo(
+    () => state.catalog.models.filter((m) => !m.deployment_issue),
+    [state.catalog.models],
+  );
+  const customModelsCount = useMemo(
+    () => validModels.filter((m) => Boolean(m.custom)).length,
+    [validModels],
+  );
+  const allOllamaModels = state.local?.ollama?.models ?? [];
+  const myImportedTotal = customModelsCount + allOllamaModels.length;
+
+  const allLanguageFamilies = useMemo(() => buildLanguageFamilies(validModels), [validModels]);
+  const allVisualFamilies = useMemo(
+    () => buildVisualFamilies(state.catalog.webapps ?? []),
+    [state.catalog.webapps],
+  );
+
+  const visibleLanguageFamilies = useMemo(() => {
+    if (tab === 'visual') return [];
+    return allLanguageFamilies.filter((fam) => {
+      if (tab === 'mine' && !fam.isCustom) return false;
+      if ((tab === 'all' || tab === 'chat') && !q && fam.isCustom) return false;
+      if (!q) return true;
+      const haystack = [
+        fam.title,
+        fam.tag,
+        ...fam.variants.map((v) => `${v.model.name} ${v.model.family} ${v.model.source} ${v.model.id} ${v.model.description}`),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [allLanguageFamilies, tab, q]);
+
+  const visibleVisualFamilies = useMemo(() => {
+    if (tab !== 'all' && tab !== 'visual') return [];
+    if (!q) return allVisualFamilies;
+    return allVisualFamilies.filter((fam) => {
+      const haystack = [
+        fam.title,
+        fam.tag,
+        fam.kind === 'video' ? '视频 video' : '文生图 image comfyui',
+        ...fam.variants.map((v) => `${v.pill} ${v.description} ${v.id}`),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [allVisualFamilies, tab, q]);
+
+  const visibleOllamaModels = useMemo(() => {
+    if (tab !== 'mine' && !(tab === 'all' && q)) return [];
+    return allOllamaModels.filter((m) => !q || m.name.toLowerCase().includes(q));
+  }, [allOllamaModels, tab, q]);
+
+  const renderLanguageCard = (fam: ModelFamilyCard) => {
+    const chosenId = selectedVariants[fam.key] || fam.defaultVariantId;
+    const activeVar = fam.variants.find((v) => v.id === chosenId) || fam.variants[0];
+    const m = activeVar.model;
+    const fitBadge = getFitBadge(m.min_vram_gib, localVram);
+    const hasVision = Boolean(m.vision || m.mmproj_filename);
+    const tooltipDetail = [
+      m.source,
+      m.quant ? `量化 ${m.quant}` : '',
+      m.download_gib ? `约 ${m.download_gib} GB` : '',
+      `上下文上限 ${formatContext(m.max_context || m.default_context)}`,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    return (
+      <article
+        key={fam.key}
+        className="flex flex-col justify-between rounded-xl border border-[#E6E8EC] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition-colors hover:border-[#CFD4DD]"
+      >
+        <div>
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <h3
+                className="truncate text-[14px] font-semibold tracking-tight text-[#111113]"
+                title={tooltipDetail}
+              >
+                {fam.title}
+              </h3>
+              <span className="shrink-0 rounded-md bg-[#F4F5F7] px-1.5 py-0.5 text-[10.5px] font-medium text-[#525663]">
+                {fam.tag}
+              </span>
+            </div>
+            <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${fitBadge.cls}`}>
+              {fitBadge.text}
+            </span>
+          </div>
+
+          <p className="mt-2 line-clamp-2 text-[12px] leading-relaxed text-[#646873]">
+            {fam.isCustom && m.description?.startsWith('来自 ')
+              ? `来源 ${m.source}${m.download_gib ? ` · 权重 ${m.download_gib} GB` : ''} · 最高 ${formatContext(m.max_context || m.default_context)} 上下文`
+              : m.description || `约需 ${m.min_vram_gib}G 显存，支持最高 ${formatContext(m.max_context || m.default_context)} 上下文。`}
+          </p>
+        </div>
+
+        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[#F2F3F5] pt-3">
+          {fam.variants.length > 1 ? (
+            <div className="flex flex-wrap items-center gap-1">
+              {fam.variants.map((v) => {
+                const isSelected = v.id === activeVar.id;
+                return (
+                  <button
+                    key={v.id}
+                    type="button"
+                    onClick={() => setSelectedVariants((prev) => ({ ...prev, [fam.key]: v.id }))}
+                    className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                      isSelected
+                        ? 'bg-[#F0F2F5] font-medium text-[#111113] ring-1 ring-[#C9CDD6]'
+                        : 'text-[#757A86] hover:bg-[#F5F6F8] hover:text-[#111113]'
+                    }`}
+                    title={`${v.model.quant || ''} · 约 ${v.model.download_gib ?? '?'} GB · 上下文 ${formatContext(v.model.max_context || v.model.default_context)}`}
+                  >
+                    {v.pill}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 font-mono text-[11px] text-[#757A86]">
+              <span>{m.min_vram_gib}G 显存</span>
+              <span>·</span>
+              <span>{formatContext(m.max_context || m.default_context)}</span>
+              {m.quant && (
+                <>
+                  <span>·</span>
+                  <span>{m.quant}</span>
+                </>
+              )}
+              {hasVision && !fam.tag.includes('看图') && (
+                <span className="rounded bg-emerald-50 px-1 py-0.2 font-sans text-[10px] font-medium text-emerald-700">
+                  看图
+                </span>
+              )}
+            </div>
+          )}
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {fam.isCustom && (
+              <button
+                type="button"
+                onClick={() => void deleteCustom(m.id, m.name)}
+                className="rounded-lg p-1.5 text-[#8A8F98] transition-colors hover:bg-rose-50 hover:text-rose-600"
+                title="移除收藏"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onDeployModel(m.id)}
+              className="inline-flex items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] transition-colors hover:border-[#111113] hover:bg-[#111113] hover:text-white"
+            >
+              <Rocket className="h-3.5 w-3.5" />
+              部署
+            </button>
+          </div>
+        </div>
+      </article>
+    );
+  };
+
+  const renderVisualCard = (fam: VisualFamilyCard) => {
+    const chosenId = selectedVariants[fam.key] || fam.defaultVariantId;
+    const activeVar = fam.variants.find((v) => v.id === chosenId) || fam.variants[0];
+    const fitBadge = getFitBadge(activeVar.minVramGib, localVram);
+    const Icon = fam.kind === 'video' ? Video : ImageIcon;
+
+    return (
+      <article
+        key={fam.key}
+        className="flex flex-col justify-between rounded-xl border border-[#E6E8EC] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition-colors hover:border-[#CFD4DD]"
+      >
+        <div>
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <Icon className="h-3.5 w-3.5 shrink-0 text-[#646873]" />
+              <h3 className="truncate text-[14px] font-semibold tracking-tight text-[#111113]">
+                {fam.title}
+              </h3>
+              <span className="shrink-0 rounded-md bg-[#F4F5F7] px-1.5 py-0.5 text-[10.5px] font-medium text-[#525663]">
+                {fam.tag}
+              </span>
+            </div>
+            <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${fitBadge.cls}`}>
+              {fitBadge.text}
+            </span>
+          </div>
+
+          <p className="mt-2 line-clamp-2 text-[12px] leading-relaxed text-[#646873]">
+            {activeVar.description}
+          </p>
+        </div>
+
+        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[#F2F3F5] pt-3">
+          {fam.variants.length > 1 ? (
+            <div className="flex flex-wrap items-center gap-1">
+              {fam.variants.map((v) => {
+                const isSelected = v.id === activeVar.id;
+                return (
+                  <button
+                    key={v.id}
+                    type="button"
+                    onClick={() => setSelectedVariants((prev) => ({ ...prev, [fam.key]: v.id }))}
+                    className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                      isSelected
+                        ? 'bg-[#F0F2F5] font-medium text-[#111113] ring-1 ring-[#C9CDD6]'
+                        : 'text-[#757A86] hover:bg-[#F5F6F8] hover:text-[#111113]'
+                    }`}
+                  >
+                    {v.pill}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <span className="font-mono text-[11px] text-[#757A86]">约需 {activeVar.minVramGib}G 显存</span>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onDeployModel(activeVar.id)}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] transition-colors hover:border-[#111113] hover:bg-[#111113] hover:text-white"
+          >
+            <Rocket className="h-3.5 w-3.5" />
+            部署
+          </button>
+        </div>
+      </article>
+    );
+  };
+
+  const isEmpty =
+    visibleLanguageFamilies.length === 0 &&
+    visibleVisualFamilies.length === 0 &&
+    visibleOllamaModels.length === 0;
+
+  return (
+    <div className="mx-auto max-w-[1060px] space-y-5">
+      {/* Unified Omnibar + Intent Tabs */}
+      <section className="surface-card rounded-xl p-3 space-y-2.5">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (isRemoteQuery || trimmedQuery.startsWith('ollama:')) {
+              void inspectRepo();
+            }
+          }}
+          className="flex flex-wrap items-center gap-2"
+        >
+          <div className="flex min-w-[260px] flex-1 items-center gap-2 rounded-lg border border-[#DCDFE5] bg-[#FAFAFA] px-3 py-1.5 transition-colors focus-within:border-[#111113] focus-within:bg-white">
+            {isRemoteQuery ? (
+              <Link2 className="h-4 w-4 shrink-0 text-[#111113]" />
+            ) : (
+              <Search className="h-4 w-4 shrink-0 text-[#8A8F98]" />
+            )}
+            <input
+              type="text"
+              value={queryInput}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setSearchFocused(false)}
+              onChange={(e) => setQueryInput(e.target.value)}
+              placeholder="搜索模型，或粘贴 Hugging Face / 魔搭仓库链接直接解析部署"
+              className="flex-1 bg-transparent text-[12.5px] text-[#111113] outline-none placeholder:text-[#9CA0AB]"
+            />
+            {queryInput && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQueryInput('');
+                  setInspected(null);
+                }}
+                className="text-[#8A8F98] hover:text-[#111113]"
+                aria-label="清空"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+          {isRemoteQuery && (
+            <>
+              <select
+                value={mirror}
+                onChange={(e) => setMirror(e.target.value as 'auto' | 'mirror' | 'official')}
+                className="rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 text-[12px] text-[#3F434D] outline-none focus:border-[#111113]"
+              >
+                <option value="auto">自动源</option>
+                <option value="mirror">国内镜像</option>
+                <option value="official">官方源</option>
+              </select>
+              <button
+                type="submit"
+                disabled={inspecting || !trimmedQuery}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800 disabled:opacity-40"
+              >
+                {inspecting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                解析版本
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setShowLocalImport((v) => !v);
+              setShowHubSettings(false);
+            }}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
+              showLocalImport
+                ? 'border-[#111113] bg-[#111113] text-white'
+                : 'border-[#E2E5EA] bg-white text-[#3F434D] hover:border-[#111113]'
+            }`}
+            title="直接导入本机磁盘上的 .gguf 模型文件"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            本地 GGUF
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowHubSettings((v) => !v);
+              setShowLocalImport(false);
+            }}
+            className={`relative inline-flex shrink-0 items-center justify-center rounded-lg border p-2 transition-colors ${
+              showHubSettings
+                ? 'border-[#111113] bg-[#111113] text-white'
+                : 'border-[#E2E5EA] bg-white text-[#4A4E5A] hover:border-[#111113] hover:text-[#111113]'
+            }`}
+            title={
+              state.hub_tokens?.hf_configured
+                ? `仓库令牌与引擎设置（已配 HF ${state.hub_tokens.hf_preview}）`
+                : '仓库访问令牌与 llama.cpp 版本设置'
+            }
+            aria-label="仓库访问令牌与引擎版本设置"
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            {(state.hub_tokens?.hf_configured || state.hub_tokens?.modelscope_configured) && (
+              <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-white" />
+            )}
+          </button>
+        </form>
+
+        {/* Contextual quick-try repo suggestions only while search input is focused and empty */}
+        {searchFocused && !trimmedQuery && (
+          <div className="flex flex-wrap items-center gap-1.5 px-1 text-[11px] text-[#8A8F98]">
+            <span>示例仓库解析：</span>
+            {HF_PRESETS.map((repo) => (
+              <button
+                key={repo}
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  void inspectRepo(repo);
+                }}
+                className="rounded-md bg-[#F4F5F6] px-2 py-0.5 font-mono text-[10.5px] text-[#4A4E5A] transition-colors hover:bg-neutral-200 hover:text-[#111113]"
+              >
+                {repo.split('/')[1]?.replace(/-GGUF$/i, '') || repo}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {showLocalImport && (
+          <div className="rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-3 text-[12px] space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-[#111113]">直接导入本机 .gguf 权重文件（本机 llama-server 免下载托管）</span>
+              <button
+                type="button"
+                onClick={() => setShowLocalImport(false)}
+                className="rounded p-0.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
+                aria-label="关闭本地导入面板"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2">
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={localGgufPath}
+                  onChange={(e) => setLocalGgufPath(e.target.value)}
+                  placeholder="主权重路径，例如 D:/Models/model-Q4_K_M.gguf"
+                  className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
+                />
+                <button
+                  type="button"
+                  disabled={pickingLocal !== null}
+                  onClick={() => void pickLocalGgufFile('main')}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-[#3F434D] transition-colors hover:border-[#111113] hover:text-[#111113] disabled:opacity-45"
+                  title="打开系统文件选择器挑选 .gguf 主权重"
+                >
+                  {pickingLocal === 'main' ? <Loader2 className="h-3 w-3 animate-spin" /> : <FolderOpen className="h-3 w-3" />}
+                  浏览…
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={localMmprojPath}
+                  onChange={(e) => setLocalMmprojPath(e.target.value)}
+                  placeholder="可选：视觉编码器 mmproj-.gguf 路径"
+                  className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
+                />
+                <button
+                  type="button"
+                  disabled={pickingLocal !== null}
+                  onClick={() => void pickLocalGgufFile('mmproj')}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-[#3F434D] transition-colors hover:border-[#111113] hover:text-[#111113] disabled:opacity-45"
+                  title="可选：选择同目录的视觉编码器 mmproj 文件"
+                >
+                  {pickingLocal === 'mmproj' ? <Loader2 className="h-3 w-3 animate-spin" /> : <FolderOpen className="h-3 w-3" />}
+                  浏览…
+                </button>
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[#8A8F98]">支持单文件或多片首片 .gguf，也可直接拖拽/粘贴绝对路径</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!localGgufPath.trim() || importingLocal}
+                  onClick={() => void importLocalGguf(false)}
+                  className="rounded-lg border border-[#E2E5EA] bg-white px-3 py-1 font-medium text-[#3F434D] hover:bg-neutral-50 disabled:opacity-40"
+                >
+                  仅导入模型库
+                </button>
+                <button
+                  type="button"
+                  disabled={!localGgufPath.trim() || importingLocal}
+                  onClick={() => void importLocalGguf(true)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1 font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
+                >
+                  {importingLocal && <Loader2 className="h-3 w-3 animate-spin" />}
+                  导入并部署
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {showHubSettings && (
+          <div className="rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-3 text-[12px] space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-[#111113]">
+                受限仓库访问令牌（保存在本机 private/，绝不回显明文）与统一 llama.cpp 版本
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowHubSettings(false)}
+                className="rounded p-0.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
+                aria-label="关闭令牌与引擎配置面板"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="grid gap-2.5 sm:grid-cols-3">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-1 text-[11px] text-[#646873]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Hugging Face Token</span>
+                    <span
+                      className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
+                        state.hub_tokens?.hf_configured
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-[#ECEEF2] text-[#646873]'
+                      }`}
+                    >
+                      {state.hub_tokens?.hf_configured ? '已配置' : '未配置'}
+                    </span>
+                  </span>
+                  {state.hub_tokens?.hf_configured && (
+                    <button type="button" onClick={() => void clearHubToken('hf_token')} className="text-rose-600 hover:underline">
+                      清除 ({state.hub_tokens.hf_preview})
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  value={hfTokenInput}
+                  onChange={(e) => setHfTokenInput(e.target.value)}
+                  placeholder={state.hub_tokens?.hf_configured ? '已配置（输入新值覆盖）' : 'hf_...（解锁 Llama/Gemma 受限仓）'}
+                  className="w-full rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
+                />
+              </div>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-1 text-[11px] text-[#646873]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>魔搭 ModelScope Token</span>
+                    <span
+                      className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
+                        state.hub_tokens?.modelscope_configured
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-[#ECEEF2] text-[#646873]'
+                      }`}
+                    >
+                      {state.hub_tokens?.modelscope_configured ? '已配置' : '未配置'}
+                    </span>
+                  </span>
+                  {state.hub_tokens?.modelscope_configured && (
+                    <button type="button" onClick={() => void clearHubToken('modelscope_token')} className="text-rose-600 hover:underline">
+                      清除 ({state.hub_tokens.modelscope_preview})
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  value={msTokenInput}
+                  onChange={(e) => setMsTokenInput(e.target.value)}
+                  placeholder={state.hub_tokens?.modelscope_configured ? '已配置（输入新值覆盖）' : '可选：访问受限魔搭仓库'}
+                  className="w-full rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
+                />
+              </div>
+              <div className="space-y-1">
+                <div className="text-[11px] text-[#646873]">
+                  云端统一 llama.cpp 标签（当前 <span className="font-mono text-[#111113]">{state.runtime_versions?.llama_cpp_tag || 'b13509'}</span>）
+                </div>
+                <input
+                  type="text"
+                  value={llamaTagInput}
+                  onChange={(e) => setLlamaTagInput(e.target.value)}
+                  placeholder={`输入新标签覆盖（默认 ${state.runtime_versions?.llama_cpp_tag || 'b13509'}）`}
+                  className="w-full rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
+                />
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[#8A8F98]">
+                {!hfTokenInput.trim() && !msTokenInput.trim() && !llamaTagInput.trim()
+                  ? '输入任意新令牌或修改 llama.cpp 标签后即可点击保存'
+                  : '点击保存将立即更新本机配置'}
+              </span>
+              <button
+                type="button"
+                disabled={savingHubSettings || (!hfTokenInput.trim() && !msTokenInput.trim() && !llamaTagInput.trim())}
+                onClick={() => void saveHubAndEngineSettings()}
+                className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1 font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
+              >
+                {savingHubSettings && <Loader2 className="h-3 w-3 animate-spin" />}
+                保存配置
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-0.5 text-[11.5px]">
+            {(
+              [
+                ['all', '全部推荐'],
+                ['chat', '对话与编程'],
+                ['visual', '图像与视频'],
+                ['mine', myImportedTotal > 0 ? `我的导入 (${myImportedTotal})` : '我的导入'],
+              ] as Array<[CatalogTab, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setTab(id)}
+                className={`rounded-md px-3 py-1 font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#111113]/20 ${
+                  tab === id ? 'bg-[#111113] text-white' : 'text-[#646873] hover:text-[#111113]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <span className="text-[11.5px] text-[#8A8F98]">
+            支持任意 Hugging Face / 魔搭链接直连部署
+          </span>
+        </div>
+
+        {inspected && (inspected.kind === 'space' || inspected.kind === 'image_model') && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] px-4 py-3 text-[12.5px]">
+            <div className="min-w-0">
+              <div className="font-semibold text-[#111113]">
+                已识别为{inspected.kind === 'space' ? ' Hugging Face Space 应用' : '视觉 / 文生图模型'}：{inspected.title || inspected.repository}
+              </div>
+              <p className="mt-0.5 text-[12px] text-[#646873]">
+                {inspected.description || '点击「去部署」直接选择算力与部署方式。'}
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  if (inspected.preset_id) {
+                    onDeployModel(inspected.preset_id);
+                  } else if (inspected.kind === 'space' && inspected.space_id) {
+                    onDeployModel(`space:${inspected.space_id}`);
+                  } else if (onOpenLinkDeploy) {
+                    onOpenLinkDeploy();
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+              >
+                <Rocket className="h-3.5 w-3.5" />
+                去部署
+              </button>
+              <button
+                type="button"
+                onClick={() => setInspected(null)}
+                className="rounded-lg p-1.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
+                aria-label="关闭解析结果"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {inspected &&
+          (inspected.kind === 'safetensors' || inspected.kind === 'audio' || inspected.kind === 'video_model') && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] px-4 py-3 text-[12.5px]">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2 font-semibold text-[#111113]">
+                  <span className="rounded bg-[#111113] px-1.5 py-0.5 font-mono text-[10.5px] font-medium uppercase text-white">
+                    {inspected.engine || 'vllm'}
+                  </span>
+                  <span className="truncate font-mono">{inspected.repository}</span>
+                  {inspected.task && (
+                    <span className="rounded bg-violet-50 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-700">
+                      {inspected.task.toUpperCase()}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-[12px] text-[#646873]">
+                  {inspected.description}
+                  {inspected.min_vram_gib ? ` · 约需 ${inspected.min_vram_gib}G 显存` : ''}
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={addingFile === inspected.repository}
+                  onClick={() => void addRepoEngineModel(false)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-1.5 text-[12px] font-medium text-[#3F434D] hover:bg-neutral-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  收藏
+                </button>
+                <button
+                  type="button"
+                  disabled={addingFile === inspected.repository}
+                  onClick={() => void addRepoEngineModel(true)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+                >
+                  <Rocket className="h-3.5 w-3.5" />
+                  直接部署
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInspected(null)}
+                  className="rounded-lg p-1.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
+                  aria-label="关闭解析结果"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+        {inspected &&
+          inspected.kind !== 'space' &&
+          inspected.kind !== 'image_model' &&
+          inspected.kind !== 'safetensors' &&
+          inspected.kind !== 'audio' &&
+          inspected.kind !== 'video_model' &&
+          Array.isArray(inspected.files) && (
+            <div className="overflow-hidden rounded-xl border border-[#E6E8EC]">
+              {inspected.resolved_from && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-200 bg-emerald-50/70 px-3.5 py-2 text-[11.5px] text-emerald-800">
+                  <span>
+                    原仓库 <strong className="font-mono">{inspected.resolved_from}</strong> 不含 GGUF，已自动匹配{' '}
+                    <strong className="font-mono">{inspected.repository}</strong>
+                  </span>
+                  {(inspected.companion_repos?.length || 0) > 1 && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {inspected.companion_repos!.map((comp) => (
+                        <button
+                          key={`${comp.source_platform}:${comp.repository}`}
+                          type="button"
+                          onClick={() => void inspectRepo(comp.url)}
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] transition-colors ${
+                            comp.repository === inspected.repository
+                              ? 'bg-emerald-700 text-white'
+                              : 'bg-white text-emerald-800 ring-1 ring-emerald-200 hover:ring-emerald-500'
+                          }`}
+                        >
+                          {comp.repository}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#FAFAFA] px-3.5 py-2 text-[12px]">
+                <div className="flex items-center gap-2">
+                  <strong className="font-mono text-[#111113]">{inspected.repository}</strong>
+                  <span className="font-mono text-[11px] text-[#646873]">@{inspected.revision.slice(0, 8)}</span>
+                  {inspected.task && inspected.task !== 'chat' && (
+                    <span className="rounded bg-violet-50 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-700">
+                      {inspected.task === 'embedding' ? '向量 Embedding' : '重排 Rerank'}
+                    </span>
+                  )}
+                  {inspected.recommended_engine && inspected.recommended_engine.alternatives.length > 1 && (
+                    <select
+                      value={selectedEngine || inspected.recommended_engine.engine}
+                      onChange={(e) => setSelectedEngine(e.target.value)}
+                      className="rounded border border-[#DCDFE5] bg-white px-1.5 py-0.5 font-mono text-[10.5px] text-[#111113] outline-none"
+                      title="选择推理引擎"
+                    >
+                      {inspected.recommended_engine.alternatives.map((eng) => (
+                        <option key={eng} value={eng}>
+                          引擎: {eng}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11.5px] text-[#646873]">
+                    {inspected.files.length} 个 GGUF 版本 · 来源 {inspected.metadata_source}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setInspected(null)}
+                    className="rounded p-0.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
+                    aria-label="关闭解析结果"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              {inspected.aux_files?.mmproj && inspected.aux_files.mmproj.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#ECEDF0] bg-emerald-50/50 px-3.5 py-2 text-[11.5px] text-emerald-900">
+                  <span className="font-medium">检测到多模态视觉编码器（mmproj），导入时将自动挂载：</span>
+                  <select
+                    value={selectedMmproj}
+                    onChange={(e) => setSelectedMmproj(e.target.value)}
+                    className="max-w-[340px] rounded-md border border-emerald-200 bg-white px-2 py-1 font-mono text-[11px] text-[#111113] outline-none focus:border-emerald-600"
+                  >
+                    {inspected.aux_files.mmproj.map((m) => (
+                      <option key={m.filename} value={m.filename}>
+                        {m.filename} ({m.download_gib} GB)
+                      </option>
+                    ))}
+                    <option value="">不挂载视觉编码器（仅纯文本）</option>
+                  </select>
+                </div>
+              )}
+              <div className="max-h-64 divide-y divide-[#F2F3F5] overflow-y-auto">
+                {inspected.files.map((f) => (
+                  <div key={f.filename} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-[12.5px]">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="rounded bg-[#111113] px-1.5 py-0.5 font-mono text-[11px] font-medium text-white">
+                          {f.quant}
+                        </span>
+                        {f.shard_count && f.shard_count > 1 && (
+                          <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10.5px] font-medium text-blue-700">
+                            {f.shard_count} 分片
+                          </span>
+                        )}
+                        <span className="truncate font-mono text-[12px] text-[#111113]">{f.filename}</span>
+                      </div>
+                      <div className="mt-1 flex items-center gap-3 font-mono text-[11px] text-[#646873]">
+                        <span>{f.download_gib} GB</span>
+                        <span>
+                          {f.hybrid_providers?.includes('modelscope-nvidia')
+                            ? `约需 ${f.min_vram_gib}G（支持 24G+内存混合卸载）`
+                            : `约需 ${f.min_vram_gib}G 显存`}
+                        </span>
+                        <span>SHA {f.sha256.slice(0, 10)}</span>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={addingFile === f.filename}
+                        onClick={() => void addCustom(f, false)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] px-2.5 py-1 text-[12px] font-medium text-[#3F434D] hover:bg-neutral-50"
+                      >
+                        <Plus className="h-3 w-3" />
+                        收藏
+                      </button>
+                      <button
+                        type="button"
+                        disabled={addingFile === f.filename}
+                        onClick={() => void addCustom(f, true)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-2.5 py-1 text-[12px] font-medium text-white hover:bg-neutral-800"
+                      >
+                        <Rocket className="h-3 w-3" />
+                        直接部署
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+      </section>
+
+      {/* Two-Column Family-Grouped Catalog */}
+      {visibleLanguageFamilies.length > 0 && (
+        <section className="space-y-2.5">
+          {tab === 'all' && (
+            <h2 className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-[#8A8F98]">
+              对话与多模态
+            </h2>
+          )}
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+            {visibleLanguageFamilies.map(renderLanguageCard)}
+          </div>
+        </section>
+      )}
+
+      {visibleVisualFamilies.length > 0 && (
+        <section className="space-y-2.5">
+          {tab === 'all' && (
+            <h2 className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-[#8A8F98]">
+              图像与视频创作
+            </h2>
+          )}
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+            {visibleVisualFamilies.map(renderVisualCard)}
+          </div>
+        </section>
+      )}
+
+      {visibleOllamaModels.length > 0 && (
+        <section className="space-y-2.5">
+          <h2 className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-[#8A8F98]">
+            本机 Ollama ({visibleOllamaModels.length})
+          </h2>
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+            {visibleOllamaModels.map((m) => (
+              <article
+                key={`ollama:${m.name}`}
+                className="flex items-center justify-between gap-3 rounded-xl border border-[#E6E8EC] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition-colors hover:border-[#CFD4DD]"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h3 className="truncate font-mono text-[13.5px] font-semibold text-[#111113]">{m.name}</h3>
+                    <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700">
+                      本机 Ollama
+                    </span>
+                  </div>
+                  <div className="mt-1.5 flex items-center gap-2 font-mono text-[11px] text-[#757A86]">
+                    {m.size_gib && <span>{m.size_gib} GB</span>}
+                    {m.parameter_size && <span>· {m.parameter_size}</span>}
+                    {m.quantization && <span>· {m.quantization}</span>}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onDeployModel(`ollama:${m.name}`)}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] transition-colors hover:border-[#111113] hover:bg-[#111113] hover:text-white"
+                >
+                  <Rocket className="h-3.5 w-3.5" />
+                  部署
+                </button>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {isEmpty && (
+        <div className="rounded-xl border border-[#E6E8EC] bg-white px-6 py-12 text-center shadow-[0_1px_2px_rgba(0,0,0,0.025)]">
+          {tab === 'mine' && !q ? (
+            <div className="mx-auto max-w-md space-y-2.5">
+              <div className="text-[14px] font-semibold text-[#111113]">还没有导入或收藏模型</div>
+              <p className="text-[12.5px] leading-relaxed text-[#646873]">
+                {state.local?.ollama?.running
+                  ? '本机 Ollama 已连接但暂未拉取模型；你可以直接导入本地磁盘的 .gguf 文件，或在上方粘贴 Hugging Face / 魔搭链接收藏模型。'
+                  : '支持直接导入本地磁盘的 .gguf 文件、粘贴任意 Hugging Face / 魔搭仓库链接，或启动本机 Ollama 自动同步本地模型。'}
+              </p>
+              <div className="flex items-center justify-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowLocalImport(true);
+                    setShowHubSettings(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  导入本地 GGUF
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p className="text-[13px] text-[#646873]">
+              没有匹配的模型，可以在上方粘贴 Hugging Face / 魔搭仓库链接直接解析，或点击「本地 GGUF」导入磁盘权重。
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

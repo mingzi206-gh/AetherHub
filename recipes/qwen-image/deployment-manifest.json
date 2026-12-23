@@ -1,0 +1,31 @@
+{
+  "source": "Comfy-Org/Qwen-Image-2.1",
+  "source_hub": "ModelScope",
+  "selection": "Official Qwen-Image-2.1-Turbo INT8 ConvRot",
+  "files": [
+    {
+      "path": "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+      "size": 7256787829,
+      "sha256": "8144a0182964aa8403ad6dbc011db837304167d235161b9aabaa8532e967314c",
+      "revision": "8c798285d642b81a1af415b70f2e444e809820d7"
+    },
+    {
+      "path": "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+      "size": 9350798360,
+      "sha256": "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f",
+      "revision": "5dc8a8352312860d67e07cc9bee310dc7ed3e55c"
+    },
+    {
+      "path": "vae/qwen_image_2.1_vae_bf16.safetensors",
+      "size": 675509688,
+      "sha256": "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9",
+      "revision": "5dc8a8352312860d67e07cc9bee310dc7ed3e55c"
+    }
+  ],
+  "comfy_commit": "c5751c81abe131202eea9e4c66d000589013dd0b",
+  "width": 1024,
+  "height": 1024,
+  "steps": 8,
+  "cfg": 1.0,
+  "sampler": "euler"
+}

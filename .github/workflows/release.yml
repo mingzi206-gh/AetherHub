@@ -1,0 +1,119 @@
+name: AetherHub Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - working-directory: frontend
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+      - run: python -B -X utf8 verify.py --skip-frontend
+
+  build-windows:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = if ("${{ inputs.version }}" -ne "") { "${{ inputs.version }}" } else { "${{ github.ref_name }}".TrimStart("v") }
+          "version=$v" >> $env:GITHUB_OUTPUT
+      - name: Build Windows Standalone & Lite packages
+        shell: pwsh
+        run: |
+          .\scripts\build-windows-portable.ps1 -Version "${{ steps.ver.outputs.version }}" -Mode Both
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            dist/AetherHub-v*-Windows-Standalone.zip
+            dist/AetherHub-v*-Windows-Lite.zip
+
+  build-linux:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Resolve version
+        id: ver
+        run: |
+          V="${{ inputs.version }}"
+          if [ -z "$V" ]; then V="${GITHUB_REF_NAME#v}"; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Build frontend and Linux/Meta Muse headless tarball
+        run: |
+          (cd frontend && npm install --no-audit --no-fund && npm run build)
+          VER="${{ steps.ver.outputs.version }}"
+          STAGE="dist/AetherHub-v${VER}-Linux-Headless"
+          mkdir -p "$STAGE"
+          cp LICENSE NOTICE README.md README_EN.md SECURITY.md CONTRIBUTING.md pyproject.toml config.example.json model-manifests.json "$STAGE/"
+          cp *.py "$STAGE/"
+          cp -r compute engines routes services recipes web deploy scripts "$STAGE/"
+          chmod +x "$STAGE/scripts/install-linux.sh"
+          find "$STAGE" -name "__pycache__" -type d -exec rm -rf {} +
+          tar -czf "dist/AetherHub-v${VER}-Linux-Headless.tar.gz" -C dist "AetherHub-v${VER}-Linux-Headless"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/AetherHub-v*-Linux-Headless.tar.gz
+
+  publish-release:
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate combined SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum AetherHub-v*.* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/AetherHub-v*-Windows-Standalone.zip
+            release-assets/AetherHub-v*-Windows-Lite.zip
+            release-assets/AetherHub-v*-Linux-Headless.tar.gz
+            release-assets/SHA256SUMS.txt

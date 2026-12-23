@@ -1,0 +1,38 @@
+private/
+logs/
+__pycache__/
+.taste-skill/
+.agents/
+
+# Machine-specific configuration and credentials
+/config.json
+/.env
+/.env.*
+!/.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Generated files and local environments
+/dist/
+/build/
+*.egg-info/
+*.py[cod]
+*.log
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+node_modules/
+frontend/node_modules/
+
+# Model weights and generated media
+/models/
+/outputs/
+/downloads/
+*.gguf
+*.safetensors
+*.ckpt
+*.onnx

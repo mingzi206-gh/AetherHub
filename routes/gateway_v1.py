@@ -1,0 +1,1326 @@
+"""Built-in streaming chat proxy and unified OpenAI + Anthropic /v1 gateway routes."""
+import json
+import time
+
+from aiohttp import ClientError, web
+
+import client_model_ids as client_ids
+from gateway import Attention
+from routes import anthropic_compat, context_guard, images_compat, responses_compat
+
+_FAILOVER_STATUSES = {502, 503, 504, 522, 524, 530}
+
+
+async def iter_sse_lines(stream, *, max_line_bytes=8 * 1024 * 1024):
+    """Yield newline-delimited bytes without hitting aiohttp's 64 KiB readline limit."""
+    buf = bytearray()
+    async for chunk in stream.iter_any():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_line_bytes:
+            raise ValueError('SSE line exceeded maximum buffer size')
+        while True:
+            idx = buf.find(b'\n')
+            if idx == -1:
+                break
+            line = bytes(buf[:idx + 1])
+            del buf[:idx + 1]
+            yield line
+    if buf:
+        yield bytes(buf)
+
+
+async def _extract_upstream_error(upstream) -> str:
+    try:
+        raw_err = (await upstream.text())[:1000]
+        parsed_err = json.loads(raw_err)
+        if isinstance(parsed_err, dict):
+            err_val = parsed_err.get('error')
+            if isinstance(err_val, dict):
+                return str(err_val.get('message') or err_val.get('type') or '')[:240]
+            if err_val:
+                return str(err_val)[:240]
+            if parsed_err.get('message'):
+                return str(parsed_err['message'])[:240]
+        return ' '.join(raw_err.split())[:200]
+    except Exception:
+        return ''
+
+
+def _extract_api_key(request) -> str:
+    auth = request.headers.get('Authorization', '')
+    if auth.startswith('Bearer '):
+        return auth[7:].strip()
+    x_key = request.headers.get('x-api-key', '')
+    if x_key:
+        return x_key.strip()
+    return ''
+
+
+def _sanitize_chat_messages(messages: list) -> list:
+    trimmed = messages
+    if len(messages) > 60:
+        if isinstance(messages[0], dict) and messages[0].get('role') == 'system':
+            trimmed = [messages[0]] + messages[-59:]
+        else:
+            trimmed = messages[-60:]
+    cleaned = []
+    for item in trimmed:
+        if not isinstance(item, dict):
+            continue
+        role = item.get('role')
+        if role not in {'system', 'user', 'assistant'}:
+            continue
+        content = item.get('content')
+        if isinstance(content, str):
+            cleaned.append({'role': role, 'content': content})
+        elif isinstance(content, list):
+            parts = []
+            for part in content[:12]:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get('type')
+                if ptype == 'text':
+                    parts.append({'type': 'text', 'text': str(part.get('text') or '')})
+                elif ptype == 'image_url':
+                    img = part.get('image_url')
+                    url = img.get('url') if isinstance(img, dict) else None
+                    if isinstance(url, str) and url.startswith('data:image/') and len(url) <= 6 * 1024 * 1024:
+                        parts.append({'type': 'image_url', 'image_url': {'url': url}})
+            if parts:
+                cleaned.append({'role': role, 'content': parts})
+    return cleaned
+
+
+def register(app, ctx):
+    def _record_metric(**kwargs):
+        if ctx.metrics is not None:
+            ctx.metrics.record(**kwargs)
+
+    def _begin_inflight(service_id: str):
+        if ctx.metrics is not None:
+            ctx.metrics.begin_request(service_id)
+
+    def _end_inflight(service_id: str):
+        if ctx.metrics is not None:
+            ctx.metrics.end_request(service_id)
+
+    async def service_chat(request):
+        """Built-in chat proxy returning SSE tokens (content + reasoning), multimodal support, and metrics."""
+        body = await request.json()
+        service_id = body.get('service_id')
+        messages = body.get('messages')
+        if not isinstance(service_id, str) or not isinstance(messages, list) or not messages:
+            raise Attention('请提供有效的服务 ID 与对话消息。')
+        service = ctx.delivery.get_ready_service(service_id)
+        if not service:
+            raise Attention('该文字服务尚未就绪。')
+        trimmed = _sanitize_chat_messages(messages)
+        if not trimmed:
+            raise Attention('请提供有效的对话消息内容。')
+        max_tokens = max(64, min(int(body.get('max_tokens', 4096)), 16384))
+        temperature = max(0.0, min(float(body.get('temperature', 0.7)), 2.0))
+        payload = {
+            'model': service['model'],
+            'messages': trimmed,
+            'stream': True,
+            'temperature': temperature,
+            'max_tokens': max_tokens,
+        }
+        if 'top_p' in body and body['top_p'] is not None:
+            payload['top_p'] = max(0.05, min(float(body['top_p']), 1.0))
+        if 'enable_thinking' in body and isinstance(body['enable_thinking'], bool):
+            import model_capabilities
+            cap = service.get('capabilities') or model_capabilities.resolve_capabilities(service)
+            model_capabilities.apply_thinking(payload, cap, enable=body['enable_thinking'])
+        headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
+        response = web.StreamResponse(headers={
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-store',
+        })
+        started = time.perf_counter()
+        first_token = None
+        token_chunks = 0
+        prepared = False
+        model_label = service.get(client_ids.FIELD) or service['id']
+        _begin_inflight(service['id'])
+        try:
+            async with app[ctx.http_client_key].post(
+                service['base_url'].rstrip('/') + '/chat/completions',
+                json=payload,
+                headers=headers,
+                allow_redirects=False,
+            ) as upstream:
+                if not 200 <= upstream.status < 300:
+                    detail = await _extract_upstream_error(upstream)
+                    hint = ''
+                    if upstream.status == 502:
+                        hint = '（云端模型进程未运行或本地桥接失联，请返回服务台重新部署该模型）'
+                    elif upstream.status == 530:
+                        hint = '（云端临时隧道已断开，请返回服务台重新部署恢复）'
+                    extra = f'：{detail[:160]}' if detail else ''
+                    _record_metric(
+                        service_id=service['id'],
+                        model=model_label,
+                        endpoint='/api/services/chat',
+                        status=upstream.status,
+                        elapsed_ms=(time.perf_counter() - started) * 1000,
+                    )
+                    return web.json_response(
+                        {'error': f'上游模型返回 HTTP {upstream.status}{extra}{hint}'},
+                        status=502,
+                    )
+                await response.prepare(request)
+                prepared = True
+                async for raw_line in iter_sse_lines(upstream.content):
+                    if not raw_line.startswith(b'data:'):
+                        continue
+                    data_str = raw_line[5:].strip()
+                    if not data_str:
+                        continue
+                    if data_str == b'[DONE]':
+                        elapsed = max(time.perf_counter() - started, 0.001)
+                        ttft_ms = round((first_token - started) * 1000) if first_token else round(elapsed * 1000)
+                        tps = round(token_chunks / max(elapsed - ((first_token - started) if first_token else 0), 0.05), 1)
+                        metrics = {
+                            'ttft_ms': ttft_ms,
+                            'elapsed_s': round(elapsed, 2),
+                            'chunks': token_chunks,
+                            'tps': tps,
+                        }
+                        _record_metric(
+                            service_id=service['id'],
+                            model=model_label,
+                            endpoint='/api/services/chat',
+                            status=200,
+                            elapsed_ms=elapsed * 1000,
+                            ttft_ms=ttft_ms,
+                            tps=tps,
+                        )
+                        await response.write(f'event: metrics\ndata: {json.dumps(metrics)}\n\n'.encode('utf8'))
+                        await response.write(b'data: [DONE]\n\n')
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except ValueError:
+                        continue
+                    choices = chunk.get('choices') or []
+                    delta_obj = choices[0].get('delta') if choices and isinstance(choices[0], dict) else None
+                    if isinstance(delta_obj, dict):
+                        # Normalize Ollama's `reasoning` field to `reasoning_content` for unified UI rendering.
+                        if delta_obj.get('reasoning') and not delta_obj.get('reasoning_content'):
+                            delta_obj['reasoning_content'] = delta_obj['reasoning']
+                        if delta_obj.get('content') or delta_obj.get('reasoning_content'):
+                            if first_token is None:
+                                first_token = time.perf_counter()
+                            token_chunks += 1
+                    await response.write(b'data: ' + json.dumps(chunk, ensure_ascii=False).encode('utf8') + b'\n\n')
+                await response.write_eof()
+                return response
+        except (ClientError, TimeoutError, ValueError) as exc:
+            _record_metric(
+                service_id=service['id'],
+                model=model_label,
+                endpoint='/api/services/chat',
+                status=502,
+                elapsed_ms=(time.perf_counter() - started) * 1000,
+            )
+            if not prepared:
+                return web.json_response({'error': f'模型连接失败：{type(exc).__name__}'}, status=502)
+            try:
+                err_evt = json.dumps({'error': f'流式传输中断：{type(exc).__name__}'}, ensure_ascii=False)
+                await response.write(f'event: error\ndata: {err_evt}\n\n'.encode('utf8'))
+                await response.write_eof()
+            except Exception:
+                pass
+            return response
+        finally:
+            _end_inflight(service['id'])
+
+    def _authorize(request):
+        key = _extract_api_key(request)
+        return ctx.delivery.authorize(key) if key and key.isascii() else None
+
+    def _oai_error(message, status, code=None):
+        err = {'message': message, 'type': 'invalid_request_error'}
+        if code:
+            err['code'] = code
+        return web.json_response({'error': err}, status=status)
+
+    def _anthropic_error(message, status, err_type='invalid_request_error'):
+        return web.json_response({'type': 'error', 'error': {'type': err_type, 'message': message}}, status=status)
+
+    def _guard_header(report: dict) -> dict[str, str]:
+        tags = []
+        if report.get('trimmed_thinking') or report.get('folded_tool_results') or report.get('dropped_turns') or report.get('compacted_tools'):
+            tags.append('trimmed')
+        if report.get('clamped_max_tokens') is not None:
+            tags.append(f"clamped={report['clamped_max_tokens']}")
+        return {'X-AetherHub-Context-Guard': ','.join(tags)} if tags else {}
+
+    async def client_api(request):
+        """Unified OpenAI-compatible /v1/models and /v1/chat/completions with aliases and failover."""
+        grant = _authorize(request)
+        if not grant:
+            return _oai_error('Invalid API key', 401)
+
+        health_services = (ctx.health or {}).get('services') or {}
+
+        if request.method == 'GET':
+            if grant['scope'] == 'master':
+                items = []
+                seen = set()
+                for s in grant['services']:
+                    if ctx.delivery._is_unreachable(s['id'], health_services):
+                        continue
+                    mid = ctx.delivery._service_model_id(s)
+                    if mid not in seen:
+                        items.append({'object': 'model', 'id': mid, 'owned_by': 'aetherhub'})
+                        seen.add(mid)
+                for vs in grant.get('visual_services', []):
+                    if ctx.delivery._is_unreachable(vs['id'], health_services):
+                        continue
+                    vmid = ctx.delivery._service_model_id(vs)
+                    if vmid not in seen:
+                        items.append({'object': 'model', 'id': vmid, 'owned_by': 'aetherhub-visual'})
+                        seen.add(vmid)
+                with ctx.delivery.lock:
+                    aliases = dict(ctx.delivery.data.get('aliases') or {})
+                for alias in aliases:
+                    if alias in seen:
+                        continue
+                    cands = (
+                        ctx.delivery.resolve_gateway_candidates(grant, alias, health_services, modality='language')
+                        or ctx.delivery.resolve_gateway_candidates(grant, alias, health_services, modality='visual')
+                    )
+                    if any(not ctx.delivery._is_unreachable(c['id'], health_services) for c in cands):
+                        items.append({'object': 'model', 'id': alias, 'owned_by': 'aetherhub-alias'})
+                        seen.add(alias)
+            else:
+                s = grant['service']
+                owner = 'aetherhub-visual' if s.get('kind') in {'webapp', 'image'} else 'aetherhub'
+                items = [{'object': 'model', 'id': ctx.delivery._service_model_id(s), 'owned_by': owner}]
+            return web.json_response({'object': 'list', 'data': items})
+
+        try:
+            payload = await request.json()
+        except ValueError:
+            return _oai_error('Invalid JSON', 400)
+        requested_model = payload.get('model') if isinstance(payload, dict) else None
+        if not isinstance(requested_model, str) or not requested_model:
+            return _oai_error('Model unavailable for this key', 404)
+
+        min_ctx, req_vision = images_compat.inspect_chat_requirements(payload, anthropic=False)
+        metrics_svcs = ctx.metrics.snapshot().get('services') if ctx.metrics is not None else None
+        candidates = ctx.delivery.resolve_gateway_candidates(
+            grant,
+            requested_model,
+            health_services,
+            modality='language',
+            min_context=min_ctx,
+            require_vision=req_vision,
+            metrics_services=metrics_svcs,
+        )
+        if not candidates:
+            return _oai_error('Model unavailable for this key', 404)
+
+        last_err = 'Model service unavailable'
+        gw_settings = ctx.delivery.get_gateway_settings()
+        for idx, service in enumerate(candidates):
+            has_next = idx + 1 < len(candidates)
+            raw_req = dict(payload, model=service['model'])
+            req_payload, guard_report = context_guard.apply_context_guard(
+                raw_req,
+                context_limit=service.get('context'),
+                settings=gw_settings,
+            )
+            if guard_report.get('overflow_error'):
+                if has_next:
+                    continue
+                return _oai_error(guard_report['overflow_error'], 400, code='context_length_exceeded')
+            extra_headers = _guard_header(guard_report)
+            headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
+            started = time.perf_counter()
+            prepared = False
+            _begin_inflight(service['id'])
+            try:
+                async with app[ctx.http_client_key].post(
+                    service['base_url'].rstrip('/') + '/chat/completions',
+                    json=req_payload,
+                    headers=headers,
+                    allow_redirects=False,
+                ) as upstream:
+                    if not 200 <= upstream.status < 300:
+                        detail = await _extract_upstream_error(upstream)
+                        _record_metric(
+                            service_id=service['id'],
+                            model=requested_model,
+                            endpoint='/v1/chat/completions',
+                            status=upstream.status,
+                            elapsed_ms=(time.perf_counter() - started) * 1000,
+                        )
+                        last_err = f'Model service returned HTTP {upstream.status}' + (f': {detail}' if detail else '')
+                        if has_next and upstream.status in _FAILOVER_STATUSES:
+                            continue
+                        out_status = upstream.status if 400 <= upstream.status < 500 else 502
+                        err_code = 'context_length_exceeded' if ('context' in detail.lower() and out_status == 400) else None
+                        return _oai_error(last_err, out_status, code=err_code)
+
+                    if not req_payload.get('stream'):
+                        data = await upstream.json(content_type=None)
+                        data['model'] = requested_model
+                        elapsed_ms = (time.perf_counter() - started) * 1000
+                        _record_metric(
+                            service_id=service['id'],
+                            model=requested_model,
+                            endpoint='/v1/chat/completions',
+                            status=200,
+                            elapsed_ms=elapsed_ms,
+                            ttft_ms=elapsed_ms,
+                        )
+                        return web.json_response(data, headers=extra_headers)
+
+                    stream_headers = {
+                        'Content-Type': 'text/event-stream',
+                        'Cache-Control': 'no-store',
+                        **extra_headers,
+                    }
+                    response = web.StreamResponse(headers=stream_headers)
+                    await response.prepare(request)
+                    prepared = True
+                    first_token = None
+                    chunks = 0
+                    loop_guard = context_guard.StreamLoopGuard(enabled=bool(gw_settings.get('loop_guard_enabled', True)))
+                    async for line in iter_sse_lines(upstream.content):
+                        loop_tripped = False
+                        if line.startswith(b'data:') and line[5:].strip() not in (b'', b'[DONE]'):
+                            try:
+                                part = json.loads(line[5:])
+                                part['model'] = requested_model
+                                choices = part.get('choices') or []
+                                delta = choices[0].get('delta') if choices and isinstance(choices[0], dict) else None
+                                if isinstance(delta, dict) and (delta.get('content') or delta.get('reasoning_content') or delta.get('reasoning')):
+                                    if first_token is None:
+                                        first_token = time.perf_counter()
+                                    chunks += 1
+                                    piece = str(delta.get('content') or delta.get('reasoning_content') or delta.get('reasoning') or '')
+                                    if loop_guard.feed(piece):
+                                        choices[0]['finish_reason'] = 'length'
+                                        loop_tripped = True
+                                line = b'data: ' + json.dumps(part, ensure_ascii=False).encode('utf8') + b'\n'
+                            except ValueError:
+                                pass
+                        await response.write(line)
+                        if loop_tripped:
+                            await response.write(b'\ndata: [DONE]\n\n')
+                            break
+                    elapsed = max(time.perf_counter() - started, 0.001)
+                    ttft_ms = round((first_token - started) * 1000) if first_token else round(elapsed * 1000)
+                    tps = round(chunks / max(elapsed - ((first_token - started) if first_token else 0), 0.05), 1) if chunks else None
+                    _record_metric(
+                        service_id=service['id'],
+                        model=requested_model,
+                        endpoint='/v1/chat/completions',
+                        status=200,
+                        elapsed_ms=elapsed * 1000,
+                        ttft_ms=ttft_ms,
+                        tps=tps,
+                    )
+                    await response.write_eof()
+                    return response
+            except (ClientError, TimeoutError, ValueError):
+                _record_metric(
+                    service_id=service['id'],
+                    model=requested_model,
+                    endpoint='/v1/chat/completions',
+                    status=502,
+                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                )
+                if not prepared:
+                    last_err = 'Model service unavailable'
+                    if has_next:
+                        continue
+                    return _oai_error(last_err, 502)
+                try:
+                    await response.write_eof()
+                except Exception:
+                    pass
+                return response
+            finally:
+                _end_inflight(service['id'])
+        return _oai_error(last_err, 502)
+
+    async def embeddings_api(request):
+        """OpenAI-compatible /v1/embeddings passthrough with alias resolution and failover."""
+        grant = _authorize(request)
+        if not grant:
+            return _oai_error('Invalid API key', 401)
+        try:
+            payload = await request.json()
+        except ValueError:
+            return _oai_error('Invalid JSON', 400)
+        requested_model = payload.get('model') if isinstance(payload, dict) else None
+        if not isinstance(requested_model, str) or not requested_model:
+            return _oai_error('Model unavailable for this key', 404)
+
+        health_services = (ctx.health or {}).get('services') or {}
+        candidates = ctx.delivery.resolve_gateway_candidates(grant, requested_model, health_services)
+        if not candidates:
+            return _oai_error('Model unavailable for this key', 404)
+
+        last_err = 'Model service unavailable'
+        for idx, service in enumerate(candidates):
+            has_next = idx + 1 < len(candidates)
+            req_payload = dict(payload, model=service['model'])
+            headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
+            started = time.perf_counter()
+            _begin_inflight(service['id'])
+            try:
+                async with app[ctx.http_client_key].post(
+                    service['base_url'].rstrip('/') + '/embeddings',
+                    json=req_payload,
+                    headers=headers,
+                    allow_redirects=False,
+                ) as upstream:
+                    elapsed_ms = (time.perf_counter() - started) * 1000
+                    if not 200 <= upstream.status < 300:
+                        _record_metric(
+                            service_id=service['id'],
+                            model=requested_model,
+                            endpoint='/v1/embeddings',
+                            status=upstream.status,
+                            elapsed_ms=elapsed_ms,
+                        )
+                        last_err = 'Model service returned HTTP ' + str(upstream.status)
+                        if has_next and upstream.status in _FAILOVER_STATUSES:
+                            continue
+                        return _oai_error(last_err, 502)
+                    data = await upstream.json(content_type=None)
+                    if isinstance(data, dict):
+                        data['model'] = requested_model
+                    _record_metric(
+                        service_id=service['id'],
+                        model=requested_model,
+                        endpoint='/v1/embeddings',
+                        status=200,
+                        elapsed_ms=elapsed_ms,
+                    )
+                    return web.json_response(data)
+            except (ClientError, TimeoutError, ValueError):
+                _record_metric(
+                    service_id=service['id'],
+                    model=requested_model,
+                    endpoint='/v1/embeddings',
+                    status=502,
+                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                )
+                if has_next:
+                    continue
+                return _oai_error('Model service unavailable', 502)
+            finally:
+                _end_inflight(service['id'])
+        return _oai_error(last_err, 502)
+
+    async def rerank_api(request):
+        """Standard /v1/rerank passthrough with alias resolution, failover, and llama.cpp /reranking fallback."""
+        grant = _authorize(request)
+        if not grant:
+            return _oai_error('Invalid API key', 401)
+        try:
+            payload = await request.json()
+        except ValueError:
+            return _oai_error('Invalid JSON', 400)
+        requested_model = payload.get('model') if isinstance(payload, dict) else None
+        if not isinstance(requested_model, str) or not requested_model:
+            return _oai_error('Model unavailable for this key', 404)
+
+        health_services = (ctx.health or {}).get('services') or {}
+        candidates = ctx.delivery.resolve_gateway_candidates(grant, requested_model, health_services)
+        if not candidates:
+            return _oai_error('Model unavailable for this key', 404)
+
+        last_err = 'Model service unavailable'
+        for idx, service in enumerate(candidates):
+            has_next = idx + 1 < len(candidates)
+            req_payload = dict(payload, model=service['model'])
+            headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
+            base = service['base_url'].rstrip('/')
+            urls = [base + '/rerank']
+            if base.endswith('/v1'):
+                urls.append(base[:-3] + '/reranking')
+            started = time.perf_counter()
+            _begin_inflight(service['id'])
+            try:
+                status_code = 502
+                data = None
+                for url_idx, target_url in enumerate(urls):
+                    async with app[ctx.http_client_key].post(
+                        target_url,
+                        json=req_payload,
+                        headers=headers,
+                        allow_redirects=False,
+                    ) as upstream:
+                        status_code = upstream.status
+                        if status_code == 404 and url_idx + 1 < len(urls):
+                            continue
+                        if 200 <= status_code < 300:
+                            data = await upstream.json(content_type=None)
+                        break
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                if data is None:
+                    _record_metric(
+                        service_id=service['id'],
+                        model=requested_model,
+                        endpoint='/v1/rerank',
+                        status=status_code,
+                        elapsed_ms=elapsed_ms,
+                    )
+                    last_err = 'Model service returned HTTP ' + str(status_code)
+                    if has_next and status_code in _FAILOVER_STATUSES:
+                        continue
+                    return _oai_error(last_err, 502)
+                if isinstance(data, dict):
+                    data['model'] = requested_model
+                _record_metric(
+                    service_id=service['id'],
+                    model=requested_model,
+                    endpoint='/v1/rerank',
+                    status=200,
+                    elapsed_ms=elapsed_ms,
+                )
+                return web.json_response(data)
+            except (ClientError, TimeoutError, ValueError):
+                _record_metric(
+                    service_id=service['id'],
+                    model=requested_model,
+                    endpoint='/v1/rerank',
+                    status=502,
+                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                )
+                if has_next:
+                    continue
+                return _oai_error('Model service unavailable', 502)
+            finally:
+                _end_inflight(service['id'])
+        return _oai_error(last_err, 502)
+
+    async def anthropic_messages_api(request):
+        """Anthropic-compatible /v1/messages endpoint over OpenAI /chat/completions."""
+        grant = _authorize(request)
+        if not grant:
+            return _anthropic_error('Invalid API key', 401, 'authentication_error')
+        try:
+            payload = await request.json()
+        except ValueError:
+            return _anthropic_error('Invalid JSON', 400)
+        requested_model = payload.get('model') if isinstance(payload, dict) else None
+        if not isinstance(requested_model, str) or not requested_model:
+            return _anthropic_error('Model unavailable for this key', 404, 'not_found_error')
+
+        health_services = (ctx.health or {}).get('services') or {}
+        min_ctx, req_vision = images_compat.inspect_chat_requirements(payload, anthropic=True)
+        metrics_svcs = ctx.metrics.snapshot().get('services') if ctx.metrics is not None else None
+        candidates = ctx.delivery.resolve_gateway_candidates(
+            grant,
+            requested_model,
+            health_services,
+            modality='language',
+            min_context=min_ctx,
+            require_vision=req_vision,
+            metrics_services=metrics_svcs,
+        )
+        if not candidates:
+            return _anthropic_error('Model unavailable for this key', 404, 'not_found_error')
+
+        last_err = 'Model service unavailable'
+        gw_settings = ctx.delivery.get_gateway_settings()
+        for idx, service in enumerate(candidates):
+            has_next = idx + 1 < len(candidates)
+            raw_oai = anthropic_compat.anthropic_to_openai_request(payload, service['model'])
+            oai_payload, guard_report = context_guard.apply_context_guard(
+                raw_oai,
+                context_limit=service.get('context'),
+                settings=gw_settings,
+            )
+            if guard_report.get('overflow_error'):
+                if has_next:
+                    continue
+                return _anthropic_error(guard_report['overflow_error'], 400, 'invalid_request_error')
+            extra_headers = _guard_header(guard_report)
+            headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
+            started = time.perf_counter()
+            prepared = False
+            _begin_inflight(service['id'])
+            try:
+                async with app[ctx.http_client_key].post(
+                    service['base_url'].rstrip('/') + '/chat/completions',
+                    json=oai_payload,
+                    headers=headers,
+                    allow_redirects=False,
+                ) as upstream:
+                    if not 200 <= upstream.status < 300:
+                        detail = await _extract_upstream_error(upstream)
+                        _record_metric(
+                            service_id=service['id'],
+                            model=requested_model,
+                            endpoint='/v1/messages',
+                            status=upstream.status,
+                            elapsed_ms=(time.perf_counter() - started) * 1000,
+                        )
+                        last_err = f'Model service returned HTTP {upstream.status}' + (f': {detail}' if detail else '')
+                        if has_next and upstream.status in _FAILOVER_STATUSES:
+                            continue
+                        out_status = upstream.status if 400 <= upstream.status < 500 else 502
+                        err_type = 'invalid_request_error' if 400 <= out_status < 500 else 'api_error'
+                        return _anthropic_error(last_err, out_status, err_type)
+
+                    if not oai_payload.get('stream'):
+                        data = await upstream.json(content_type=None)
+                        converted = anthropic_compat.openai_to_anthropic_response(data, requested_model)
+                        elapsed_ms = (time.perf_counter() - started) * 1000
+                        _record_metric(
+                            service_id=service['id'],
+                            model=requested_model,
+                            endpoint='/v1/messages',
+                            status=200,
+                            elapsed_ms=elapsed_ms,
+                            ttft_ms=elapsed_ms,
+                        )
+                        return web.json_response(converted, headers=extra_headers)
+
+                    stream_headers = {
+                        'Content-Type': 'text/event-stream',
+                        'Cache-Control': 'no-store',
+                        **extra_headers,
+                    }
+                    response = web.StreamResponse(headers=stream_headers)
+                    await response.prepare(request)
+                    prepared = True
+                    ttft_ms, tps = await anthropic_compat.stream_openai_to_anthropic(
+                        upstream,
+                        response,
+                        requested_model,
+                        started,
+                        est_input_tokens=guard_report.get('estimated_input', 0),
+                        loop_guard_enabled=bool(gw_settings.get('loop_guard_enabled', True)),
+                    )
+                    _record_metric(
+                        service_id=service['id'],
+                        model=requested_model,
+                        endpoint='/v1/messages',
+                        status=200,
+                        elapsed_ms=(time.perf_counter() - started) * 1000,
+                        ttft_ms=ttft_ms,
+                        tps=tps,
+                    )
+                    await response.write_eof()
+                    return response
+            except (ClientError, TimeoutError, ValueError):
+                _record_metric(
+                    service_id=service['id'],
+                    model=requested_model,
+                    endpoint='/v1/messages',
+                    status=502,
+                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                )
+                if not prepared:
+                    last_err = 'Model service unavailable'
+                    if has_next:
+                        continue
+                    return _anthropic_error(last_err, 502, 'api_error')
+                try:
+                    await response.write_eof()
+                except Exception:
+                    pass
+                return response
+            finally:
+                _end_inflight(service['id'])
+        return _anthropic_error(last_err, 502, 'api_error')
+
+    async def anthropic_count_tokens_api(request):
+        """Anthropic-compatible POST /v1/messages/count_tokens for Claude Code context budgeting."""
+        grant = _authorize(request)
+        if not grant:
+            return _anthropic_error('Invalid API key', 401, 'authentication_error')
+        try:
+            payload = await request.json()
+        except ValueError:
+            return _anthropic_error('Invalid JSON', 400)
+        if not isinstance(payload, dict):
+            return _anthropic_error('Invalid JSON object', 400)
+        est = context_guard.estimate_anthropic_input_tokens(payload)
+        return web.json_response({'input_tokens': est})
+
+    async def openai_responses_api(request):
+        """OpenAI Responses API (/v1/responses) compatibility endpoint over /chat/completions."""
+        grant = _authorize(request)
+        if not grant:
+            return _oai_error('Invalid API key', 401)
+        try:
+            payload = await request.json()
+        except ValueError:
+            return _oai_error('Invalid JSON', 400)
+        requested_model = payload.get('model') if isinstance(payload, dict) else None
+        if not isinstance(requested_model, str) or not requested_model:
+            return _oai_error('Model unavailable for this key', 404)
+
+        health_services = (ctx.health or {}).get('services') or {}
+        min_ctx, req_vision = responses_compat.inspect_responses_requirements(payload)
+        metrics_svcs = ctx.metrics.snapshot().get('services') if ctx.metrics is not None else None
+        candidates = ctx.delivery.resolve_gateway_candidates(
+            grant,
+            requested_model,
+            health_services,
+            modality='language',
+            min_context=min_ctx,
+            require_vision=req_vision,
+            metrics_services=metrics_svcs,
+        )
+        if not candidates:
+            return _oai_error('Model unavailable for this key', 404)
+
+        last_err = 'Model service unavailable'
+        gw_settings = ctx.delivery.get_gateway_settings()
+        for idx, service in enumerate(candidates):
+            has_next = idx + 1 < len(candidates)
+            raw_oai = responses_compat.responses_to_openai_request(payload, service['model'])
+            oai_payload, guard_report = context_guard.apply_context_guard(
+                raw_oai,
+                context_limit=service.get('context'),
+                settings=gw_settings,
+            )
+            if guard_report.get('overflow_error'):
+                if has_next:
+                    continue
+                return _oai_error(guard_report['overflow_error'], 400, code='context_length_exceeded')
+            extra_headers = _guard_header(guard_report)
+            headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
+            started = time.perf_counter()
+            prepared = False
+            _begin_inflight(service['id'])
+            try:
+                async with app[ctx.http_client_key].post(
+                    service['base_url'].rstrip('/') + '/chat/completions',
+                    json=oai_payload,
+                    headers=headers,
+                    allow_redirects=False,
+                ) as upstream:
+                    if not 200 <= upstream.status < 300:
+                        detail = await _extract_upstream_error(upstream)
+                        _record_metric(
+                            service_id=service['id'],
+                            model=requested_model,
+                            endpoint='/v1/responses',
+                            status=upstream.status,
+                            elapsed_ms=(time.perf_counter() - started) * 1000,
+                        )
+                        last_err = f'Model service returned HTTP {upstream.status}' + (f': {detail}' if detail else '')
+                        if has_next and upstream.status in _FAILOVER_STATUSES:
+                            continue
+                        out_status = upstream.status if 400 <= upstream.status < 500 else 502
+                        err_code = 'context_length_exceeded' if ('context' in detail.lower() and out_status == 400) else None
+                        return _oai_error(last_err, out_status, code=err_code)
+
+                    if not oai_payload.get('stream'):
+                        data = await upstream.json(content_type=None)
+                        converted = responses_compat.openai_to_responses_response(
+                            data,
+                            requested_model,
+                            est_input_tokens=guard_report.get('estimated_input', 0),
+                        )
+                        elapsed_ms = (time.perf_counter() - started) * 1000
+                        _record_metric(
+                            service_id=service['id'],
+                            model=requested_model,
+                            endpoint='/v1/responses',
+                            status=200,
+                            elapsed_ms=elapsed_ms,
+                            ttft_ms=elapsed_ms,
+                        )
+                        return web.json_response(converted, headers=extra_headers)
+
+                    stream_headers = {
+                        'Content-Type': 'text/event-stream',
+                        'Cache-Control': 'no-store',
+                        **extra_headers,
+                    }
+                    response = web.StreamResponse(headers=stream_headers)
+                    await response.prepare(request)
+                    prepared = True
+                    ttft_ms, tps = await responses_compat.stream_openai_to_responses(
+                        upstream,
+                        response,
+                        requested_model,
+                        started,
+                        est_input_tokens=guard_report.get('estimated_input', 0),
+                        loop_guard_enabled=bool(gw_settings.get('loop_guard_enabled', True)),
+                    )
+                    _record_metric(
+                        service_id=service['id'],
+                        model=requested_model,
+                        endpoint='/v1/responses',
+                        status=200,
+                        elapsed_ms=(time.perf_counter() - started) * 1000,
+                        ttft_ms=ttft_ms,
+                        tps=tps,
+                    )
+                    await response.write_eof()
+                    return response
+            except (ClientError, TimeoutError, ValueError):
+                _record_metric(
+                    service_id=service['id'],
+                    model=requested_model,
+                    endpoint='/v1/responses',
+                    status=502,
+                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                )
+                if not prepared:
+                    last_err = 'Model service unavailable'
+                    if has_next:
+                        continue
+                    return _oai_error(last_err, 502)
+                try:
+                    await response.write_eof()
+                except Exception:
+                    pass
+                return response
+            finally:
+                _end_inflight(service['id'])
+        return _oai_error(last_err, 502)
+
+    async def service_test_tools(request):
+        """Run a fast 1-turn function-calling smoke test against a ready language service."""
+        body = await request.json() if request.can_read_body else {}
+        service_id = body.get('service_id') if isinstance(body, dict) else None
+        service = None
+        if isinstance(service_id, str) and service_id:
+            service = ctx.delivery.get_ready_service(service_id)
+        else:
+            grant = ctx.delivery._master_grant_snapshot()
+            ready_list = grant.get('services') or []
+            service = ready_list[0] if ready_list else None
+        if not service:
+            raise Attention('当前没有运行中的文字模型服务可供自检。')
+
+        probe_payload = {
+            'model': service['model'],
+            'messages': [
+                {'role': 'user', 'content': '请调用 get_weather 工具查询 Beijing 的天气，不要直接口头回答。'},
+            ],
+            'tools': [
+                {
+                    'type': 'function',
+                    'function': {
+                        'name': 'get_weather',
+                        'description': '查询指定城市天气',
+                        'parameters': {
+                            'type': 'object',
+                            'properties': {'city': {'type': 'string', 'description': '城市名'}},
+                            'required': ['city'],
+                        },
+                    },
+                }
+            ],
+            'tool_choice': 'auto',
+            'max_tokens': 256,
+            'temperature': 0.0,
+            'stream': False,
+        }
+        headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
+        started = time.perf_counter()
+        try:
+            async with app[ctx.http_client_key].post(
+                service['base_url'].rstrip('/') + '/chat/completions',
+                json=probe_payload,
+                headers=headers,
+                allow_redirects=False,
+            ) as upstream:
+                elapsed_ms = round((time.perf_counter() - started) * 1000)
+                if not 200 <= upstream.status < 300:
+                    detail = await _extract_upstream_error(upstream)
+                    return web.json_response({
+                        'ok': False,
+                        'supported': False,
+                        'service_id': service['id'],
+                        'model': ctx.delivery._service_model_id(service),
+                        'latency_ms': elapsed_ms,
+                        'detail': f'上游返回 HTTP {upstream.status}' + (f': {detail}' if detail else ''),
+                    })
+                data = await upstream.json(content_type=None)
+                choices = data.get('choices') or []
+                msg = choices[0].get('message') if choices and isinstance(choices[0], dict) else {}
+                tcs = msg.get('tool_calls') or []
+                if isinstance(tcs, list) and tcs:
+                    fn = (tcs[0] or {}).get('function') or {}
+                    return web.json_response({
+                        'ok': True,
+                        'supported': True,
+                        'service_id': service['id'],
+                        'model': ctx.delivery._service_model_id(service),
+                        'latency_ms': elapsed_ms,
+                        'tool_name': str(fn.get('name') or ''),
+                        'arguments': str(fn.get('arguments') or ''),
+                        'detail': '正常触发标准结构化工具调用，可直接接入 Claude Code / Codex / OpenClaw',
+                    })
+                raw_text = str(msg.get('content') or '')[:160]
+                return web.json_response({
+                    'ok': True,
+                    'supported': False,
+                    'service_id': service['id'],
+                    'model': ctx.delivery._service_model_id(service),
+                    'latency_ms': elapsed_ms,
+                    'raw_content': raw_text,
+                    'detail': '模型未返回结构化 tool_calls（仅输出纯文本），重度编程 Agent 建议更换带工具调用能力的模型',
+                })
+        except (ClientError, TimeoutError, ValueError) as exc:
+            return web.json_response({
+                'ok': False,
+                'supported': False,
+                'service_id': service['id'],
+                'model': ctx.delivery._service_model_id(service),
+                'latency_ms': round((time.perf_counter() - started) * 1000),
+                'detail': f'探测失败：{type(exc).__name__}',
+            })
+
+    async def _handle_images_endpoint(request, *, is_edit: bool, endpoint_name: str):
+        grant = _authorize(request)
+        if not grant:
+            return _oai_error('Invalid API key', 401)
+        try:
+            spec = await images_compat.parse_image_request(request, is_edit=is_edit)
+        except ValueError as err:
+            return _oai_error(str(err), 400)
+
+        health_services = (ctx.health or {}).get('services') or {}
+        requested_model = spec['requested_model']
+        if not requested_model or requested_model in {'auto', 'default'}:
+            if grant['scope'] == 'master':
+                pool = [
+                    s for s in grant.get('visual_services', [])
+                    if not ctx.delivery._is_unreachable(s['id'], health_services)
+                ] or list(grant.get('visual_services', []))
+                candidates = pool
+                if candidates:
+                    requested_model = requested_model or ctx.delivery._service_model_id(candidates[0])
+                    spec['requested_model'] = requested_model
+            else:
+                svc = grant.get('service')
+                candidates = [svc] if isinstance(svc, dict) and svc.get('kind') in {'webapp', 'image'} else []
+                if candidates:
+                    requested_model = requested_model or ctx.delivery._service_model_id(candidates[0])
+                    spec['requested_model'] = requested_model
+        else:
+            candidates = ctx.delivery.resolve_gateway_candidates(
+                grant,
+                requested_model,
+                health_services,
+                modality='visual',
+            )
+
+        if not candidates:
+            return _oai_error('Visual model unavailable for this key', 404)
+
+        last_err = 'Visual service unavailable'
+        for idx, service in enumerate(candidates):
+            has_next = idx + 1 < len(candidates)
+            started = time.perf_counter()
+            _begin_inflight(service['id'])
+            try:
+                status, result = await images_compat.generate_on_service(
+                    app[ctx.http_client_key],
+                    service,
+                    spec,
+                    ctx.root,
+                )
+            finally:
+                _end_inflight(service['id'])
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            _record_metric(
+                service_id=service['id'],
+                model=spec['requested_model'],
+                endpoint=endpoint_name,
+                status=status,
+                elapsed_ms=elapsed_ms,
+                ttft_ms=elapsed_ms if status == 200 else None,
+            )
+            if status == 200 and isinstance(result, dict):
+                return web.json_response(result)
+            last_err = str(result) if isinstance(result, str) else f'Visual service returned HTTP {status}'
+            if has_next and status in _FAILOVER_STATUSES:
+                continue
+            return _oai_error(last_err, 504 if status == 504 else 502)
+        return _oai_error(last_err, 502)
+
+    async def images_generations_api(request):
+        """OpenAI-compatible /v1/images/generations over Ideogram 4.6 Studio, ComfyUI, or visual WebApps."""
+        return await _handle_images_endpoint(request, is_edit=False, endpoint_name='/v1/images/generations')
+
+    async def images_edits_api(request):
+        """OpenAI-compatible /v1/images/edits (JSON or multipart) supporting multi-reference images."""
+        return await _handle_images_endpoint(request, is_edit=True, endpoint_name='/v1/images/edits')
+
+    async def audio_transcriptions_api(request):
+        """OpenAI-compatible /v1/audio/transcriptions multipart passthrough with failover."""
+        grant = _authorize(request)
+        if not grant:
+            return _oai_error('Invalid API key', 401)
+        try:
+            post_data = await request.post()
+        except Exception:
+            return _oai_error('Invalid multipart payload', 400)
+        requested_model = str(post_data.get('model') or '').strip()
+        audio_field = post_data.get('file')
+        if not requested_model or audio_field is None:
+            return _oai_error('model and file are required', 400)
+        file_bytes = audio_field.file.read() if hasattr(audio_field, 'file') else bytes(audio_field)
+        filename = getattr(audio_field, 'filename', 'audio.wav') or 'audio.wav'
+        content_type = getattr(audio_field, 'content_type', 'application/octet-stream') or 'application/octet-stream'
+
+        health_services = (ctx.health or {}).get('services') or {}
+        candidates = ctx.delivery.resolve_gateway_candidates(grant, requested_model, health_services)
+        if not candidates:
+            return _oai_error('Model unavailable for this key', 404)
+
+        from aiohttp import FormData
+        last_err = 'Audio service unavailable'
+        for idx, service in enumerate(candidates):
+            has_next = idx + 1 < len(candidates)
+            form = FormData()
+            form.add_field('file', file_bytes, filename=filename, content_type=content_type)
+            form.add_field('model', service['model'])
+            for key_name in ('language', 'prompt', 'response_format', 'temperature'):
+                if post_data.get(key_name) is not None:
+                    form.add_field(key_name, str(post_data.get(key_name)))
+            headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
+            started = time.perf_counter()
+            _begin_inflight(service['id'])
+            try:
+                async with app[ctx.http_client_key].post(
+                    service['base_url'].rstrip('/') + '/audio/transcriptions',
+                    data=form,
+                    headers=headers,
+                    allow_redirects=False,
+                ) as upstream:
+                    elapsed_ms = (time.perf_counter() - started) * 1000
+                    if not 200 <= upstream.status < 300:
+                        _record_metric(
+                            service_id=service['id'],
+                            model=requested_model,
+                            endpoint='/v1/audio/transcriptions',
+                            status=upstream.status,
+                            elapsed_ms=elapsed_ms,
+                        )
+                        last_err = 'Audio service returned HTTP ' + str(upstream.status)
+                        if has_next and upstream.status in _FAILOVER_STATUSES:
+                            continue
+                        return _oai_error(last_err, 502)
+                    body_bytes = await upstream.read()
+                    _record_metric(
+                        service_id=service['id'],
+                        model=requested_model,
+                        endpoint='/v1/audio/transcriptions',
+                        status=200,
+                        elapsed_ms=elapsed_ms,
+                    )
+                    return web.Response(body=body_bytes, content_type=upstream.content_type or 'application/json')
+            except (ClientError, TimeoutError):
+                _record_metric(
+                    service_id=service['id'],
+                    model=requested_model,
+                    endpoint='/v1/audio/transcriptions',
+                    status=502,
+                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                )
+                if has_next:
+                    continue
+                return _oai_error('Audio service unavailable', 502)
+            finally:
+                _end_inflight(service['id'])
+        return _oai_error(last_err, 502)
+
+    async def audio_speech_api(request):
+        """OpenAI-compatible /v1/audio/speech passthrough returning synthesized audio bytes."""
+        grant = _authorize(request)
+        if not grant:
+            return _oai_error('Invalid API key', 401)
+        try:
+            payload = await request.json()
+        except ValueError:
+            return _oai_error('Invalid JSON', 400)
+        requested_model = payload.get('model') if isinstance(payload, dict) else None
+        if not isinstance(requested_model, str) or not requested_model:
+            return _oai_error('Model unavailable for this key', 404)
+
+        health_services = (ctx.health or {}).get('services') or {}
+        candidates = ctx.delivery.resolve_gateway_candidates(grant, requested_model, health_services)
+        if not candidates:
+            return _oai_error('Model unavailable for this key', 404)
+
+        last_err = 'TTS service unavailable'
+        for idx, service in enumerate(candidates):
+            has_next = idx + 1 < len(candidates)
+            req_payload = dict(payload, model=service['model'])
+            headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
+            started = time.perf_counter()
+            _begin_inflight(service['id'])
+            try:
+                async with app[ctx.http_client_key].post(
+                    service['base_url'].rstrip('/') + '/audio/speech',
+                    json=req_payload,
+                    headers=headers,
+                    allow_redirects=False,
+                ) as upstream:
+                    elapsed_ms = (time.perf_counter() - started) * 1000
+                    if not 200 <= upstream.status < 300:
+                        _record_metric(
+                            service_id=service['id'],
+                            model=requested_model,
+                            endpoint='/v1/audio/speech',
+                            status=upstream.status,
+                            elapsed_ms=elapsed_ms,
+                        )
+                        last_err = 'TTS service returned HTTP ' + str(upstream.status)
+                        if has_next and upstream.status in _FAILOVER_STATUSES:
+                            continue
+                        return _oai_error(last_err, 502)
+                    audio_bytes = await upstream.read()
+                    _record_metric(
+                        service_id=service['id'],
+                        model=requested_model,
+                        endpoint='/v1/audio/speech',
+                        status=200,
+                        elapsed_ms=elapsed_ms,
+                    )
+                    return web.Response(body=audio_bytes, content_type=upstream.content_type or 'audio/wav')
+            except (ClientError, TimeoutError):
+                _record_metric(
+                    service_id=service['id'],
+                    model=requested_model,
+                    endpoint='/v1/audio/speech',
+                    status=502,
+                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                )
+                if has_next:
+                    continue
+                return _oai_error('TTS service unavailable', 502)
+            finally:
+                _end_inflight(service['id'])
+        return _oai_error(last_err, 502)
+
+    async def videos_generations_api(request):
+        """Async /v1/videos/generations passthrough with alias resolution and failover."""
+        grant = _authorize(request)
+        if not grant:
+            return _oai_error('Invalid API key', 401)
+        try:
+            payload = await request.json()
+        except ValueError:
+            return _oai_error('Invalid JSON', 400)
+        requested_model = payload.get('model') if isinstance(payload, dict) else None
+        if not isinstance(requested_model, str) or not requested_model:
+            return _oai_error('Model unavailable for this key', 404)
+        health_services = (ctx.health or {}).get('services') or {}
+        candidates = ctx.delivery.resolve_gateway_candidates(grant, requested_model, health_services)
+        if not candidates:
+            return _oai_error('Model unavailable for this key', 404)
+
+        last_err = 'Video service unavailable'
+        for idx, service in enumerate(candidates):
+            has_next = idx + 1 < len(candidates)
+            req_payload = dict(payload, model=service['model'])
+            headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
+            started = time.perf_counter()
+            _begin_inflight(service['id'])
+            try:
+                async with app[ctx.http_client_key].post(
+                    service['base_url'].rstrip('/') + '/videos/generations',
+                    json=req_payload,
+                    headers=headers,
+                    allow_redirects=False,
+                ) as upstream:
+                    elapsed_ms = (time.perf_counter() - started) * 1000
+                    if not 200 <= upstream.status < 300:
+                        _record_metric(
+                            service_id=service['id'],
+                            model=requested_model,
+                            endpoint='/v1/videos/generations',
+                            status=upstream.status,
+                            elapsed_ms=elapsed_ms,
+                        )
+                        last_err = 'Video service returned HTTP ' + str(upstream.status)
+                        if has_next and upstream.status in _FAILOVER_STATUSES:
+                            continue
+                        return _oai_error(last_err, 502)
+                    data = await upstream.json(content_type=None)
+                    if isinstance(data, dict):
+                        data['model'] = requested_model
+                        data['service_id'] = service['id']
+                    _record_metric(
+                        service_id=service['id'],
+                        model=requested_model,
+                        endpoint='/v1/videos/generations',
+                        status=upstream.status,
+                        elapsed_ms=elapsed_ms,
+                    )
+                    return web.json_response(data, status=upstream.status)
+            except (ClientError, TimeoutError, ValueError):
+                _record_metric(
+                    service_id=service['id'],
+                    model=requested_model,
+                    endpoint='/v1/videos/generations',
+                    status=502,
+                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                )
+                if has_next:
+                    continue
+                return _oai_error('Video service unavailable', 502)
+            finally:
+                _end_inflight(service['id'])
+        return _oai_error(last_err, 502)
+
+    async def videos_status_api(request):
+        """Poll async video generation job status across active services."""
+        grant = _authorize(request)
+        if not grant:
+            return _oai_error('Invalid API key', 401)
+        job_id = request.match_info.get('job_id', '')
+        model_hint = request.query.get('model', '')
+        health_services = (ctx.health or {}).get('services') or {}
+        if model_hint:
+            candidates = ctx.delivery.resolve_gateway_candidates(grant, model_hint, health_services)
+        else:
+            candidates = [s for s in grant.get('services', []) if s.get('status') == 'ready' and s.get('base_url')]
+        for service in candidates:
+            headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
+            qs = '?' + request.query_string if request.query_string else ''
+            try:
+                async with app[ctx.http_client_key].get(
+                    service['base_url'].rstrip('/') + f'/videos/{job_id}{qs}',
+                    headers=headers,
+                    allow_redirects=False,
+                ) as upstream:
+                    if upstream.status == 404:
+                        continue
+                    if 200 <= upstream.status < 300:
+                        data = await upstream.json(content_type=None)
+                        return web.json_response(data)
+            except (ClientError, TimeoutError, ValueError):
+                continue
+        return _oai_error('Video job not found', 404)
+
+    app.router.add_post('/api/services/chat', service_chat)
+    app.router.add_post('/api/services/test-tools', service_test_tools)
+    app.router.add_get('/v1/models', client_api)
+    app.router.add_post('/v1/chat/completions', client_api)
+    app.router.add_post('/v1/responses', openai_responses_api)
+    app.router.add_post('/v1/embeddings', embeddings_api)
+    app.router.add_post('/v1/rerank', rerank_api)
+    app.router.add_post('/v1/messages', anthropic_messages_api)
+    app.router.add_post('/v1/messages/count_tokens', anthropic_count_tokens_api)
+    app.router.add_post('/v1/images/generations', images_generations_api)
+    app.router.add_post('/v1/images/edits', images_edits_api)
+    app.router.add_post('/v1/audio/transcriptions', audio_transcriptions_api)
+    app.router.add_post('/v1/audio/speech', audio_speech_api)
+    app.router.add_post('/v1/videos/generations', videos_generations_api)
+    app.router.add_get('/v1/videos/{job_id}', videos_status_api)

@@ -1,0 +1,328 @@
+"""ModelScope platform integration: DPAPI store, login import, gateway, and instance stop."""
+import importlib.util
+import json
+from pathlib import Path
+import sys
+
+from gateway import Attention, Notebook, Stopped, browser_cookies
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_image_core(config):
+    name = '_workbench_image_recovery'
+    if name not in sys.modules:
+        candidate = Path(config['image_root']) / 'recovery_core.py' if config.get('image_root') else None
+        if not candidate or not candidate.is_file():
+            candidate = ROOT / 'recipes/modelscope/recovery_core.py'
+        spec = importlib.util.spec_from_file_location(name, candidate)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+def secret_store(config, provider, *, load_image_core_fn=None, root=ROOT):
+    loader = load_image_core_fn or load_image_core
+    base = Path((config or {}).get('workbench_root') or root)
+    store = loader(config).LoginStore(base)
+    store.path = base / 'private' / (provider + '-login.dpapi.json')
+    return store
+
+
+def import_modelscope_login(config, *, load_image_core_fn=None, browser_cookies_fn=None):
+    loader = load_image_core_fn or load_image_core
+    cookies_fn = browser_cookies_fn or browser_cookies
+    cookies = cookies_fn(
+        config['browser_discovery'],
+        ['https://www.modelscope.cn/', 'https://modelscope.cn/'],
+        {'modelscope.cn', 'www.modelscope.cn'},
+    )
+    core = loader(config)
+    client = core.ModelScopeClient(Path(config['image_root']), cookies=cookies)
+    client.notebooks()
+    client.save_login()
+    return {'saved': True, 'provider': 'image', 'storage': 'Windows DPAPI'}
+
+
+def modelscope_target(config, record, *, load_image_core_fn=None):
+    loader = load_image_core_fn or load_image_core
+    connection = json.loads(Path(record['connection_file']).read_text(encoding='utf8'))
+    state = json.loads(Path(connection['gateway_session']).read_text(encoding='utf8'))
+    instance = state.get('instance')
+    if not instance:
+        raise Attention('缺少该部署的实例标识，未操作其他实例。')
+    core = loader(config)
+    client = core.ModelScopeClient(config['image_root'])
+    row = next((n for n in client.notebooks() if n.get('InstanceId') == instance), None)
+    accelerator = 'AMD' if record['provider'] == 'modelscope-amd' else 'GPU'
+    if row and (row.get('AcceleratorType') != accelerator or row.get('ResourceType') != 'free'):
+        raise Attention('实例类型与该部署不一致，未停止云端实例。')
+    return client, row, instance
+
+
+def modelscope_gateway(config, record, client, row, *, root=ROOT):
+    folder = Path(config.get('workbench_root', root)) / 'private/shutdown-gateways' / row['InstanceId']
+    (folder / 'private').mkdir(parents=True, exist_ok=True)
+    client.root = folder
+    state = client.gateway(row).state
+    remote = record.get('remote_root') or (
+        '/mnt/workspace/qwen38-hauhau-download'
+        if record['provider'] == 'modelscope-amd'
+        else '/mnt/workspace/ai-workbench-language-nvidia'
+    )
+    if not remote.startswith('/mnt/workspace/') or '..' in remote.split('/'):
+        raise Attention('模型服务未使用已知持久化目录，未停止实例。')
+    return Notebook(state['api'], state['cookies'], remote.removeprefix('/mnt/workspace/'), remote)
+
+
+def remote_stop_code(remote, kind, processes, port=None):
+    # All executable identities come from the registered deployment, not an HTTP request.
+    return (
+        'ROOT=' + repr(remote)
+        + '\nKIND=' + repr(kind)
+        + '\nPROCESSES=' + repr(processes)
+        + '\nPORT=' + repr(port)
+        + '\n'
+        + r'''
+import os,signal,time,json,socket
+from pathlib import Path
+import requests
+root=Path(ROOT)
+if KIND=='image':
+ s=requests.Session();s.trust_env=False
+ try:
+  q=s.get('http://127.0.0.1:8188/queue',timeout=3).json()
+  if q.get('queue_running') or q.get('queue_pending'):raise RuntimeError('Images are still being generated; wait before stopping')
+ except requests.RequestException:pass
+ status=root/'run/periodic-image-status.json'
+ if status.exists():
+  data=json.loads(status.read_text());pid=data.get('pid')
+  command=Path('/proc')/str(pid)/'cmdline'
+  if command.exists() and b'periodic-image.py' in command.read_bytes():raise RuntimeError('An independent periodic image worker is active; stop it explicitly first')
+result={'stopped':[],'already_stopped':[]}
+for pidfile,expected in PROCESSES:
+ path=root/pidfile
+ if not path.exists():result['already_stopped'].append(pidfile);continue
+ pid=int(path.read_text().strip())
+ if pid<=1:raise RuntimeError('Invalid managed PID')
+ command=Path('/proc')/str(pid)/'cmdline'
+ if not command.exists():result['already_stopped'].append(pidfile);continue
+ raw=command.read_bytes().split(b'\0')
+ # ComfyUI is started with a relative main.py in the persistent project directory.
+ expected_path=(root/expected).resolve()
+ cwd=(Path('/proc')/str(pid)/'cwd').resolve()
+ matched=any((Path(x.decode()) if Path(x.decode()).is_absolute() else cwd/x.decode()).resolve()==expected_path for x in raw if x and not x.startswith(b'-'))
+ if not matched:raise RuntimeError('Recorded PID belongs to another program; left running')
+ stat=Path('/proc')/str(pid)/'stat'
+ identity=stat.read_text().rsplit(')',1)[1].split()[19]
+ os.kill(pid,signal.SIGTERM)
+ deadline=time.monotonic()+10
+ while time.monotonic()<deadline and stat.exists():
+  current=stat.read_text().rsplit(')',1)[1].split()
+  if current[0]=='Z' or current[19]!=identity:break
+  time.sleep(.2)
+ else:
+  if stat.exists():raise RuntimeError('Managed process has not exited; no forced kill was used')
+ result['stopped'].append(pidfile)
+if PORT:
+ with socket.socket() as probe:
+  probe.settimeout(2)
+  if probe.connect_ex(('127.0.0.1',PORT))==0:raise RuntimeError('Model port is still listening; shutdown has not been confirmed')
+'''
+    )
+
+
+def stop_modelscope_service(
+    config,
+    record,
+    emit,
+    cancel,
+    *,
+    modelscope_target_fn=None,
+    modelscope_gateway_fn=None,
+    remote_stop_code_fn=None,
+):
+    target_fn = modelscope_target_fn or modelscope_target
+    gateway_fn = modelscope_gateway_fn or modelscope_gateway
+    stop_code_fn = remote_stop_code_fn or remote_stop_code
+    client, row, instance = target_fn(config, record)
+    if row is None or row.get('Status') in {'Stopped', 'Failed', 'Deleted'}:
+        return {'state': 'already_stopped', 'instance': instance}
+    if row.get('Status') != 'Running':
+        raise Attention('魔搭实例处于过渡状态，未强行关闭，请稍后重试。')
+    gateway = gateway_fn(config, record, client, row)
+    if record['kind'] == 'image':
+        processes = [('run/comfy.pid', 'source/ComfyUI/main.py')]
+    elif record['provider'] == 'modelscope-nvidia':
+        processes = [('server.pid', 'runtime/bin/ollama'), ('worker.pid', 'worker.py')]
+    else:
+        processes = [('server.pid', 'runtime/llama-server')]
+    processes = record.get('remote_processes', processes)
+    connection = json.loads(Path(record['connection_file']).read_text(encoding='utf8'))
+    port = connection.get('remote_port', 18081 if record['kind'] == 'language' else None)
+    result = gateway.run(stop_code_fn(gateway.remote, record['kind'], processes, port), timeout=55)
+    result['state'] = 'stopped'
+    return result
+
+
+def release_modelscope_instance(config, record, records, emit, cancel, *, modelscope_target_fn=None, target=None):
+    target_fn = modelscope_target_fn or modelscope_target
+    provider = record['provider']
+    client, row, instance = target if target is not None else target_fn(config, record)
+    # A busy/unknown service sharing this instance prevents the entire GPU stop.
+    for other in records:
+        if other['provider'] not in {'modelscope-nvidia', 'modelscope-amd'}:
+            continue
+        try:
+            _, _, other_instance = target_fn(config, other)
+        except Exception:
+            if other['provider'] == provider:
+                raise Attention('同平台另一模型的归属未确认，GPU保持运行。')
+            continue
+        if other_instance == instance and other['id'] in config.get('_close_blocked_instances', []):
+            raise Attention('该GPU上仍有未停止的服务，未释放整个实例。')
+    if row is None or row.get('Status') in {'Stopped', 'Failed', 'Deleted'}:
+        return {'instance': instance, 'state': 'already_stopped'}
+    if cancel.is_set():
+        raise Stopped('已取消后续GPU释放。')
+    response = client.session.put(
+        'https://modelscope.cn/api/v1/notebooks/stop',
+        json={'InstanceId': instance, 'AcceleratorType': row['AcceleratorType'], 'Channel': 'dsw'},
+        timeout=25,
+    )
+    response.raise_for_status()
+    if not response.json().get('Success'):
+        raise Attention('魔搭未接受停止请求，未标记GPU已关闭。')
+    emit('已请求停止魔搭实例，等待平台确认；/mnt/workspace中的文件保留。')
+    for _ in range(30):
+        if cancel.wait(3):
+            raise Stopped('已取消等待；平台停止请求仍可能继续完成。')
+        current = next((r for r in client.notebooks() if r.get('InstanceId') == instance), None)
+        if current and current.get('Status') == 'Stopped':
+            return {'instance': instance, 'state': 'stopped'}
+    raise Attention('停止请求已发出，平台仍未确认已停止。')
+
+
+def import_modelscope_cookie_header(config, cookie_input, *, load_image_core_fn=None):
+    """Headless Linux/Muse login import for ModelScope via Cookie header or JSON array."""
+    import os
+    from compute.radeon import parse_cookie_input
+    loader = load_image_core_fn or load_image_core
+    cookies = parse_cookie_input(cookie_input, '.modelscope.cn', {'modelscope.cn', 'www.modelscope.cn'})
+    if not cookies:
+        raise Attention('未解析到有效的魔搭 Cookie，请粘贴浏览器中的 Cookie 请求头（需含 m_session_id）或 Cookie JSON。')
+    core = loader(config)
+    try:
+        client = core.ModelScopeClient(Path(config['image_root']), cookies=cookies)
+        client.notebooks()
+        client.save_login()
+    except core.UserError as err:
+        raise Attention(f'魔搭 Cookie 校验失败：{err}') from None
+    return {
+        'saved': True,
+        'authenticated': True,
+        'via': 'cookie_import',
+        'provider': 'modelscope',
+        'storage': 'Windows DPAPI' if os.name == 'nt' else 'POSIX 0600',
+        'message': '已验证并安全保存魔搭登录会话。',
+    }
+
+
+def interactive_modelscope_login(root, config, *, on_authenticated=None):
+    """Open built-in WebView2 login window (or fallback dedicated Chrome/Edge) and import cookies."""
+    import os
+    import re
+    import subprocess
+    import requests
+    from compute import builtin_browser
+    from gateway import session
+
+    def _verify_and_save(cookies):
+        if not cookies:
+            return False
+        core = load_image_core(config)
+        try:
+            client = core.ModelScopeClient(config['image_root'], cookies=cookies)
+            client.notebooks()
+            client.save_login()
+            return True
+        except core.UserError:
+            return False
+
+    # 1) Prefer AetherHub's zero-bloat built-in WebView2 child window when running desktop shell.
+    if builtin_browser.is_available():
+        ms_domains = {'www.modelscope.cn', 'modelscope.cn'}
+        if builtin_browser.has_open_window('modelscope'):
+            cookies = builtin_browser.extract_window_cookies('modelscope', ms_domains)
+            if _verify_and_save(cookies):
+                builtin_browser.close_window('modelscope')
+                if callable(on_authenticated):
+                    try:
+                        on_authenticated()
+                    except Exception:
+                        pass
+                return {
+                    'authenticated': True,
+                    'via': 'builtin_webview',
+                    'message': '已通过内置窗口验证魔搭账号，正在刷新算力状态。',
+                }
+            builtin_browser.open_platform_window(
+                'modelscope',
+                'https://www.modelscope.cn/my/mynotebook',
+                config=config,
+                use_saved_cookies=False,
+            )
+            raise Attention('请在已打开的内置魔搭窗口完成登录（登录成功后会自动同步，也可完成后再点一次确认）。')
+        if builtin_browser.open_platform_window(
+            'modelscope',
+            'https://www.modelscope.cn/my/mynotebook',
+            config=config,
+            use_saved_cookies=False,
+        ):
+            builtin_browser.start_login_watcher(
+                'modelscope',
+                ms_domains,
+                _verify_and_save,
+                on_success=on_authenticated,
+            )
+            return {
+                'authenticated': False,
+                'via': 'builtin_webview',
+                'message': '已在应用内置窗口打开魔搭登录页；完成登录后会自动同步并关闭窗口。',
+            }
+
+    profile = Path(root) / 'private/modelscope-browser'
+    marker = profile / 'DevToolsActivePort'
+    if marker.is_file():
+        try:
+            port, path = marker.read_text().splitlines()[:2]
+            if port.isdigit() and re.fullmatch(r'/devtools/browser/[\w-]+', path):
+                with session() as client:
+                    version = client.get(f'http://127.0.0.1:{port}/json/version', timeout=2).json()
+                if version.get('webSocketDebuggerUrl', '').endswith(path):
+                    cookies = browser_cookies(
+                        'ws://127.0.0.1:' + port + path,
+                        ['https://www.modelscope.cn/', 'https://modelscope.cn/'],
+                        {'www.modelscope.cn', 'modelscope.cn'},
+                    )
+                    if not _verify_and_save(cookies):
+                        raise Attention('请完成浏览器中的魔搭登录，再点一次「连接魔搭账号」。')
+                    return {'authenticated': True, 'message': '已验证魔搭账号，正在刷新算力状态。'}
+        except Attention:
+            raise
+        except (OSError, ValueError, requests.RequestException):
+            pass
+    from compute.radeon import _find_chromium_browser
+    browser = _find_chromium_browser()
+    if browser is not None and (os.name == 'nt' or os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY') or sys.platform == 'darwin'):
+        profile.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen([
+            str(browser),
+            '--user-data-dir=' + str(profile),
+            '--remote-debugging-port=0',
+            '--no-first-run',
+            'https://www.modelscope.cn/my/mynotebook',
+        ])
+        return {'authenticated': False, 'message': '已打开专用魔搭登录窗口。完成登录后，再点一次「连接账号」。'}
+    raise Attention('当前为无图形界面 Linux/容器环境，请使用「粘贴 Cookie 登录」或运行 `aetherhub login modelscope --cookie-stdin` 导入魔搭会话。')

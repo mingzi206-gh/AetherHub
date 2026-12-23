@@ -1,0 +1,526 @@
+"""Modern CUDA llama.cpp + cloudflared language worker for Colab (H100 / A100 / L4 / T4)."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+
+import requests
+
+from model_artifacts import (
+    build_oom_fallback_plans,
+    ensure_artifact_bundle,
+    is_oom_log,
+    warmup_openai_endpoint,
+)
+
+ROOT = Path('/content/ai-workbench-colab')
+MODEL = 'custom-model'
+CONTEXT = 32768
+PORT = 18500
+API_KEY = 'sk-placeholder'
+ARTIFACT = {}
+DRIVE_CACHE = True
+LLAMA_TAG = 'b13509'
+TASK = 'chat'
+
+
+def _load_hub_tokens():
+    token_file = ROOT / '.hub-tokens.json'
+    if not token_file.is_file():
+        return {}
+    try:
+        data = json.loads(token_file.read_text(encoding='utf8'))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _attach_hub_tokens(artifact, tokens):
+    if not isinstance(artifact, dict) or not tokens:
+        return artifact
+    out = dict(artifact)
+    if tokens.get('hf_token'):
+        out['_hf_token'] = tokens['hf_token']
+    if tokens.get('modelscope_token'):
+        out['_modelscope_token'] = tokens['modelscope_token']
+    return out
+
+
+def _drive_cache_dir():
+    """Return mounted Google Drive cache directory when DRIVE_CACHE is enabled and Drive is mounted."""
+    if not DRIVE_CACHE:
+        return None
+    base = Path('/content/drive/MyDrive')
+    if base.is_dir():
+        cache = base / 'AetherHubCache'
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+            return cache
+        except OSError:
+            return None
+    return None
+
+
+def _start_tunnel_watchdog(cf_bin, base, cf_log, cf_url_file):
+    """Spawn a detached lightweight watchdog that keeps cloudflared alive and refreshes cf_url.txt."""
+    watchdog_script = ROOT / 'tunnel_watchdog.py'
+    watchdog_script.write_text(
+        f"""import os, re, subprocess, time
+from pathlib import Path
+
+WATCH_ROOT = Path({repr(str(ROOT))})
+CF_BIN = {repr(str(cf_bin))}
+BASE = {repr(str(base))}
+CF_LOG = Path({repr(str(cf_log))})
+CF_URL = Path({repr(str(cf_url_file))})
+URL_RE = re.compile(r'https://[a-z0-9-]+\\.trycloudflare\\.com')
+
+def run_once():
+    with CF_LOG.open('wb') as log:
+        p = subprocess.Popen(
+            [CF_BIN, 'tunnel', '--protocol', 'http2', '--no-autoupdate', '--url', BASE],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+        )
+    (WATCH_ROOT / 'cloudflared.pid').write_text(str(p.pid), encoding='utf8')
+    published = ''
+    for _ in range(60):
+        if p.poll() is not None:
+            return
+        text = CF_LOG.read_text(errors='replace') if CF_LOG.exists() else ''
+        m = URL_RE.search(text)
+        if m:
+            published = m.group(0)
+            tmp = CF_URL.with_suffix('.tmp')
+            tmp.write_text(published, encoding='utf8')
+            tmp.replace(CF_URL)
+            break
+        time.sleep(1)
+    p.wait()
+
+while True:
+    if (WATCH_ROOT / 'workbench-stop-receipt.json').exists():
+        break
+    run_once()
+    time.sleep(3)
+""",
+        encoding='utf8',
+    )
+    with (ROOT / 'tunnel_watchdog.log').open('ab') as wlog:
+        wp = subprocess.Popen(
+            [sys.executable, '-u', str(watchdog_script)],
+            stdin=subprocess.DEVNULL, stdout=wlog, stderr=wlog, start_new_session=True,
+        )
+    (ROOT / 'tunnel_watchdog.pid').write_text(str(wp.pid), encoding='utf8')
+    return wp
+
+
+def _save(stage, **extra):
+    ROOT.mkdir(parents=True, exist_ok=True)
+    payload = {'stage': stage, 'model': MODEL, 'context_length': CONTEXT, **extra}
+    tmp = ROOT / 'status.tmp'
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf8')
+    tmp.replace(ROOT / 'status.json')
+    print(f'[colab-worker] {stage}', flush=True)
+
+
+def _llama_env(runtime_dir):
+    env = os.environ.copy()
+    ld_parts = [str(runtime_dir), '/usr/local/cuda/lib64', '/usr/local/cuda/targets/x86_64-linux/lib']
+    if env.get('LD_LIBRARY_PATH'):
+        ld_parts.append(env['LD_LIBRARY_PATH'])
+    env['LD_LIBRARY_PATH'] = ':'.join(ld_parts)
+    return env
+
+
+def _binary_works(binary):
+    if not binary.is_file():
+        return False
+    try:
+        res = subprocess.run(
+            [str(binary), '--version'],
+            capture_output=True, text=True, env=_llama_env(binary.parent), timeout=15,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _copy_llama_files(src_dir, dst_dir):
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for item in Path(src_dir).rglob('*'):
+        if item.is_file() and (item.name == 'llama-server' or '.so' in item.name):
+            target = dst_dir / item.name
+            if not target.exists():
+                shutil.copy2(item, target)
+            if item.name == 'llama-server':
+                target.chmod(0o755)
+
+
+def _download_file(client, url, dest, stage):
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + '.part')
+    with client.get(url, stream=True, timeout=(20, 300), allow_redirects=True) as r:
+        r.raise_for_status()
+        length = r.headers.get('Content-Length', '')
+        total = int(length) if length.isdecimal() and not r.headers.get('Content-Encoding') else None
+        received = 0
+        last = 0
+        with part.open('wb') as out:
+            for block in r.iter_content(1024 * 1024):
+                if not block:
+                    continue
+                out.write(block)
+                received += len(block)
+                if time.monotonic() - last >= 5:
+                    _save(stage, written_bytes=received, total_bytes=total)
+                    last = time.monotonic()
+    part.replace(dest)
+    return dest
+
+
+def ensure_llama_server(client):
+    runtime = ROOT / 'runtime'
+    binary = runtime / 'llama-server'
+    if _binary_works(binary):
+        return binary
+
+    cache_dir = Path('/content/ai-workbench-cache') / f'llama-cuda-{LLAMA_TAG}'
+    if _binary_works(cache_dir / 'llama-server'):
+        _copy_llama_files(cache_dir, runtime)
+        if _binary_works(binary):
+            return binary
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    stage_dir = cache_dir / '_extract'
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    prebuilt_ok = False
+    try:
+        _save('downloading_runtime')
+        for name in (
+            f'llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz',
+            f'cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz',
+        ):
+            url = f'https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/{name}'
+            archive = _download_file(client, url, cache_dir / name, 'downloading_runtime')
+            with tarfile.open(archive) as tar:
+                tar.extractall(stage_dir, filter='data')
+            try:
+                archive.unlink()
+            except OSError:
+                pass
+        _copy_llama_files(stage_dir, cache_dir)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        prebuilt_ok = _binary_works(cache_dir / 'llama-server')
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    if not prebuilt_ok:
+        _save('downloading_engine_source')
+        src_archive = _download_file(
+            client,
+            f'https://codeload.github.com/ggml-org/llama.cpp/tar.gz/{LLAMA_TAG}',
+            cache_dir / f'llama.cpp-{LLAMA_TAG}.tar.gz',
+            'downloading_engine_source',
+        )
+        if not shutil.which('cmake') or not shutil.which('ninja'):
+            subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'cmake', 'ninja'], check=True, timeout=300)
+        work = Path('/tmp') / f'llama-colab-build-{LLAMA_TAG}'
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(src_archive) as tar:
+            tar.extractall(work, filter='data')
+        src_dir = next(p for p in work.iterdir() if (p / 'CMakeLists.txt').is_file())
+        build_dir = work / 'build'
+        cuda_arch = 'native'
+        try:
+            cap = subprocess.check_output(
+                ['nvidia-smi', '--query-gpu=compute_cap', '--format=csv,noheader'], text=True, timeout=10
+            ).strip().splitlines()[0].strip().replace('.', '')
+            if cap.isdigit():
+                cuda_arch = cap
+        except Exception:
+            pass
+        _save('compiling_cuda_engine')
+        env = os.environ.copy()
+        env['PATH'] = '/usr/local/cuda/bin:' + env.get('PATH', '')
+        subprocess.run([
+            'cmake', '-S', str(src_dir), '-B', str(build_dir), '-G', 'Ninja',
+            '-DCMAKE_BUILD_TYPE=Release', '-DGGML_CUDA=ON', f'-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}',
+            '-DLLAMA_CURL=OFF', '-DLLAMA_OPENSSL=OFF',
+            '-DLLAMA_BUILD_TESTS=OFF', '-DLLAMA_BUILD_EXAMPLES=OFF',
+            '-DLLAMA_BUILD_SERVER=ON', '-DLLAMA_BUILD_WEBUI=OFF',
+        ], check=True, env=env, timeout=300)
+        jobs = str(max(2, min(12, os.cpu_count() or 4)))
+        subprocess.run(['cmake', '--build', str(build_dir), '--target', 'llama-server', '-j', jobs],
+                       check=True, env=env, timeout=1800)
+        _copy_llama_files(build_dir / 'bin', cache_dir)
+        shutil.rmtree(work, ignore_errors=True)
+        try:
+            src_archive.unlink()
+        except OSError:
+            pass
+
+    _copy_llama_files(cache_dir, runtime)
+    if not _binary_works(binary):
+        raise RuntimeError('Colab CUDA llama-server failed self-check')
+    return binary
+
+
+def ensure_cloudflared(client):
+    existing = shutil.which('cloudflared')
+    if existing:
+        return Path(existing)
+    target = Path('/content/ai-workbench-cache/cloudflared')
+    if target.is_file():
+        target.chmod(0o755)
+        return target
+    _download_file(
+        client,
+        'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64',
+        target,
+        'downloading_runtime',
+    )
+    target.chmod(0o755)
+    return target
+
+
+def _gpu_vram_mib():
+    raw = subprocess.check_output(
+        ['nvidia-smi', '--query-gpu=name,memory.total,memory.free', '--format=csv,noheader,nounits'],
+        text=True, timeout=15,
+    ).strip().splitlines()
+    cards = []
+    for line in raw:
+        name, total, free = line.rsplit(',', 2)
+        cards.append({'name': name.strip(), 'total_mib': int(total), 'free_mib': int(free)})
+    return cards
+
+
+def main():
+    client = requests.Session()
+    client.trust_env = False
+    server_proc = None
+    tunnel_proc = None
+    try:
+        _save('checking')
+        cards = _gpu_vram_mib()
+        if not cards:
+            raise RuntimeError('No NVIDIA GPU detected on Colab runtime')
+        total_vram_mib = max(c['total_mib'] for c in cards)
+        _save('checking', hardware=cards)
+
+        binary = ensure_llama_server(client)
+        cf_bin = ensure_cloudflared(client)
+        if not shutil.which('aria2c') and shutil.which('apt-get'):
+            try:
+                subprocess.run(
+                    ['apt-get', 'update', '-qq'],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45,
+                )
+                subprocess.run(
+                    ['apt-get', 'install', '-y', '-qq', 'aria2'],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
+                )
+            except Exception:
+                pass
+
+        weights_root = ROOT / 'weights'
+        drive_cache = _drive_cache_dir()
+        cas_dir = (drive_cache / 'cas') if drive_cache is not None else None
+        hub_tokens = _load_hub_tokens()
+        _save('downloading_model')
+        model_path = ensure_artifact_bundle(client, _attach_hub_tokens(ARTIFACT, hub_tokens), weights_root, _save, cache_dir=cas_dir)
+        mmproj_path = None
+        mmproj_art = ARTIFACT.get('mmproj')
+        if isinstance(mmproj_art, dict) and mmproj_art.get('filename') and mmproj_art.get('sha256'):
+            _save('downloading_mmproj')
+            mmproj_path = ensure_artifact_bundle(client, _attach_hub_tokens(mmproj_art, hub_tokens), weights_root, _save, cache_dir=cas_dir)
+
+        keyfile = ROOT / 'api-key'
+        keyfile.write_text(API_KEY, encoding='utf8')
+        keyfile.chmod(0o600)
+
+        with socket.socket() as probe:
+            running = probe.connect_ex(('127.0.0.1', PORT)) == 0
+
+        base = f'http://127.0.0.1:{PORT}'
+        actual_context = CONTEXT
+        fallback_note = ''
+        task_mode = str(TASK or (ARTIFACT or {}).get('task') or 'chat').strip().lower()
+        if not running:
+            args = [
+                str(binary),
+                '--model', str(model_path),
+                '--alias', MODEL,
+                '--host', '127.0.0.1',
+                '--port', str(PORT),
+                '--api-key-file', str(keyfile),
+                '-c', str(CONTEXT),
+                '-np', '1',
+                '-fa', 'on',
+                '-ctk', 'q8_0',
+                '-ctv', 'q8_0',
+                '-ngl', '999',
+            ]
+            if task_mode == 'embedding':
+                args.append('--embedding')
+            elif task_mode == 'rerank':
+                args.extend(['--reranking', '--pooling', 'rank'])
+            else:
+                args.append('--jinja')
+                if mmproj_path is not None:
+                    args.extend(['--mmproj', str(mmproj_path), '--image-max-tokens', '4096'])
+            help_text = ''
+            try:
+                help_text = subprocess.run(
+                    [str(binary), '--help'], capture_output=True, text=True,
+                    env=_llama_env(binary.parent), timeout=15,
+                ).stdout
+            except Exception:
+                pass
+            artifact_bytes = int(ARTIFACT.get('bytes') or 0)
+            if artifact_bytes > int(total_vram_mib * 1024 * 1024 * 0.82):
+                if '--fit' in help_text:
+                    args.extend(['--fit', 'on', '--fit-target', '1536'])
+                    if '--fit-ctx' in help_text:
+                        args.extend(['--fit-ctx', str(CONTEXT)])
+                else:
+                    args.extend(['-ot', '.ffn_.*_exps.=CPU,.per_layer.*=CPU'])
+
+            plans = build_oom_fallback_plans(args, CONTEXT, supports_fit='--fit' in help_text)
+            log_path = ROOT / 'llama-server.log'
+            ready_ok = False
+            for plan_idx, (plan_args, plan_ctx, plan_note) in enumerate(plans):
+                log_offset = log_path.stat().st_size if log_path.exists() else 0
+                _save('loading_model', hardware=cards, fallback_note=plan_note or None, context_length=plan_ctx)
+                with log_path.open('ab') as log:
+                    server_proc = subprocess.Popen(
+                        plan_args, env=_llama_env(binary.parent),
+                        stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                    )
+                (ROOT / 'server.pid').write_text(str(server_proc.pid), encoding='utf8')
+                exited_oom = False
+                for _ in range(300):
+                    if server_proc is not None and server_proc.poll() is not None:
+                        tail = ''
+                        try:
+                            with log_path.open('rb') as lf:
+                                lf.seek(log_offset)
+                                tail = lf.read(65536).decode('utf8', errors='replace')
+                        except OSError:
+                            pass
+                        if is_oom_log(tail) and plan_idx + 1 < len(plans):
+                            exited_oom = True
+                            break
+                        last_line = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), '')
+                        raise RuntimeError(
+                            'llama-server exited during model load'
+                            + (f': {last_line[:160]}' if last_line else '; inspect llama-server.log')
+                        )
+                    try:
+                        if client.get(base + '/health', timeout=3).ok:
+                            actual_context = plan_ctx
+                            fallback_note = plan_note
+                            ready_ok = True
+                            break
+                    except requests.RequestException:
+                        pass
+                    time.sleep(2)
+                if ready_ok:
+                    break
+                if not exited_oom:
+                    raise RuntimeError('llama-server startup timeout on Colab')
+            if not ready_ok:
+                raise RuntimeError('llama-server failed after OOM fallback on Colab')
+        else:
+            for _ in range(60):
+                try:
+                    if client.get(base + '/health', timeout=3).ok:
+                        break
+                except requests.RequestException:
+                    pass
+                time.sleep(2)
+            else:
+                raise RuntimeError('llama-server startup timeout on Colab')
+
+        warmup = warmup_openai_endpoint(client, base, API_KEY, MODEL, timeout=30, task=task_mode)
+
+        # Start self-healing Cloudflare quick tunnel watchdog
+        cf_log = ROOT / 'cloudflared.log'
+        cf_url_file = ROOT / 'cf_url.txt'
+        if cf_url_file.exists():
+            try:
+                cf_url_file.unlink()
+            except OSError:
+                pass
+        tunnel_proc = _start_tunnel_watchdog(cf_bin, base, cf_log, cf_url_file)
+
+        tunnel_url = ''
+        url_re = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com')
+        for _ in range(70):
+            if tunnel_proc.poll() is not None:
+                raise RuntimeError('cloudflared watchdog exited unexpectedly; inspect cloudflared.log')
+            if cf_url_file.exists():
+                candidate_url = cf_url_file.read_text(encoding='utf8', errors='replace').strip()
+                if url_re.fullmatch(candidate_url):
+                    tunnel_url = candidate_url
+                    break
+            text = cf_log.read_text(errors='replace') if cf_log.exists() else ''
+            match = url_re.search(text)
+            if match:
+                tunnel_url = match.group(0)
+                cf_url_file.write_text(tunnel_url, encoding='utf8')
+                break
+            time.sleep(1)
+        if not tunnel_url:
+            raise RuntimeError('cloudflared did not publish a trycloudflare.com URL')
+        _save(
+            'ready',
+            url=tunnel_url,
+            actual_context=actual_context,
+            fallback_note=fallback_note or None,
+            warmup=warmup,
+            hardware=cards,
+        )
+    except Exception as error:
+        if tunnel_proc is not None and tunnel_proc.poll() is None:
+            tunnel_proc.terminate()
+        if server_proc is not None and server_proc.poll() is None:
+            server_proc.terminate()
+        _save('failed', error=str(error)[:300])
+        raise
+    finally:
+        client.close()
+
+
+def stop_runtime():
+    """Safely terminate only processes owned by this worker ROOT directory."""
+    import signal
+
+    root_bytes = str(ROOT).encode('utf8')
+    for pid_name in ('tunnel_watchdog.pid', 'cloudflared.pid', 'server.pid', 'setup.pid'):
+        pidfile = ROOT / pid_name
+        if not pidfile.is_file():
+            continue
+        try:
+            pid = int(pidfile.read_text(encoding='utf8').strip())
+            if pid <= 1 or pid == os.getpid():
+                continue
+            cmd = Path('/proc') / str(pid) / 'cmdline'
+            if cmd.exists() and root_bytes in cmd.read_bytes():
+                os.kill(pid, signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+
+
+if __name__ == '__main__':
+    main()

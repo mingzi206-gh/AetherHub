@@ -1,0 +1,24 @@
+# User-level (rootless) systemd unit for Linux / VPS / WSL.
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/aetherhub.service ~/.config/systemd/user/aetherhub.service
+#   # Edit WorkingDirectory and ExecStart paths if installed elsewhere
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now aetherhub.service
+
+[Unit]
+Description=AetherHub AI Compute Orchestrator & Unified /v1 Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/aetherhub
+Environment=AETHERHUB_HOST=127.0.0.1
+Environment=AETHERHUB_HEADLESS=1
+ExecStart=%h/aetherhub/.venv/bin/python -B -X utf8 %h/aetherhub/desktop.py serve --host 127.0.0.1 --port 18090
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

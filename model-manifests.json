@@ -1,0 +1,99 @@
+{
+  "deepseek9-q4": {
+    "repository": "mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-i1-GGUF",
+    "revision": "c6453f674da4d30f5737092d9371114cae3ca063",
+    "filename": "DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.i1-Q4_K_M.gguf",
+    "bytes": 5780093088,
+    "sha256": "de3fea7a12b793a573df636eb1c16da3f7960af0377f79e04bfc04a8e65dfb4c",
+    "verified_metadata_on": "2026-11-17",
+    "metadata_source": "https://huggingface.co/api/models/mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-i1-GGUF?blobs=true"
+  },
+  "qwen4-heresy-q4": {
+    "repository": "mradermacher/Qwen3.5-4B-SOMPOA-heresy-v2-GGUF",
+    "revision": "cf9a0672d872d5cb0c26d33013868f39d8db7f58",
+    "filename": "Qwen3.5-4B-SOMPOA-heresy-v2.Q4_K_M.gguf",
+    "bytes": 2707514784,
+    "sha256": "e0949e3bb57f790a992b05294c234fa6fc32c74ac139dd5c63e745b4f251ee93",
+    "license": "apache-2.0"
+  },
+  "qwen4-35b-strata-balanced": {
+    "repository": "strata-engine/Qwen4-35B-A3B-Strata",
+    "revision": "be0314cb8e869650794a139c336a62af475ec561",
+    "filename": "Qwen4-35B-A3B-Balanced.strata",
+    "bytes": 22636199936,
+    "sha256": "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7",
+    "license": "apache-2.0"
+  },
+  "qwen4-35b-strata-compact": {
+    "repository": "strata-engine/Qwen4-35B-A3B-Strata",
+    "revision": "be0314cb8e869650794a139c336a62af475ec561",
+    "filename": "Qwen4-35B-A3B-Compact.strata",
+    "bytes": 11489329152,
+    "sha256": "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829",
+    "license": "apache-2.0"
+  },
+  "muse-glimmer-15-heretic-q8": {
+    "repository": "synthetic0x/Muse-Glimmer-1.5-30B-Heretic-GGUF",
+    "revision": "80365b3aefedb605a56026973f8fdb8c0263517e",
+    "filename": "Muse-Glimmer-1.5-30B-Heretic-Q8_0.gguf",
+    "bytes": 29612982720,
+    "sha256": "1cabe262bb5d0d6563c5ae1d2fbf0502ed88c1fbb14a1840fe71f5e8d0e4c9d6",
+    "mmproj": {
+      "repository": "synthetic0x/Muse-Glimmer-1.5-30B-Heretic-GGUF",
+      "revision": "80365b3aefedb605a56026973f8fdb8c0263517e",
+      "filename": "mmproj-Muse-Glimmer-1.5-30B-Heretic-BF16.gguf",
+      "bytes": 3852787104,
+      "sha256": "fd3299fa77e4d63141ced17e8aa608ef75f83adb37a61e8c1f407d69f0386ab1"
+    },
+    "license": "apache-2.0",
+    "verified_metadata_on": "2026-12-19"
+  },
+  "muse-glimmer-15-heretic-q6": {
+    "repository": "synthetic0x/Muse-Glimmer-1.5-30B-Heretic-GGUF",
+    "revision": "80365b3aefedb605a56026973f8fdb8c0263517e",
+    "filename": "Muse-Glimmer-1.5-30B-Heretic-Q6_K_L.gguf",
+    "bytes": 23518642880,
+    "sha256": "d53a71d1bf79f589c14933c503733751ea8ffe6bac74891942a6d91d774c2dee",
+    "mmproj": {
+      "repository": "synthetic0x/Muse-Glimmer-1.5-30B-Heretic-GGUF",
+      "revision": "80365b3aefedb605a56026973f8fdb8c0263517e",
+      "filename": "mmproj-Muse-Glimmer-1.5-30B-Heretic-BF16.gguf",
+      "bytes": 3852787104,
+      "sha256": "fd3299fa77e4d63141ced17e8aa608ef75f83adb37a61e8c1f407d69f0386ab1"
+    },
+    "license": "apache-2.0",
+    "verified_metadata_on": "2026-12-21"
+  },
+  "muse-glimmer-15-q4": {
+    "repository": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+    "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+    "filename": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+    "bytes": 15686273120,
+    "sha256": "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa",
+    "mmproj": {
+      "repository": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
+      "filename": "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+      "bytes": 2055298080,
+      "sha256": "c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48"
+    },
+    "license": "apache-2.0",
+    "verified_metadata_on": "2026-12-21"
+  },
+  "muse-glimmer-15-heretic-q4": {
+    "repository": "synthetic0x/Muse-Glimmer-1.5-30B-Heretic-GGUF",
+    "revision": "80365b3aefedb605a56026973f8fdb8c0263517e",
+    "filename": "Muse-Glimmer-1.5-30B-Heretic-Q4_K_M.gguf",
+    "bytes": 16935316416,
+    "sha256": "e9b5694be23fa282df3104d422de0f094bc5ea2198248f3e4d8ba77af9b76d2c",
+    "mmproj": {
+      "repository": "synthetic0x/Muse-Glimmer-1.5-30B-Heretic-GGUF",
+      "revision": "80365b3aefedb605a56026973f8fdb8c0263517e",
+      "filename": "mmproj-Muse-Glimmer-1.5-30B-Heretic-BF16.gguf",
+      "bytes": 3852787104,
+      "sha256": "fd3299fa77e4d63141ced17e8aa608ef75f83adb37a61e8c1f407d69f0386ab1"
+    },
+    "license": "apache-2.0",
+    "verified_metadata_on": "2026-12-21"
+  }
+}

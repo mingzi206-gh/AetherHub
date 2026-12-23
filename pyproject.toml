@@ -1,0 +1,93 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aetherhub"
+version = "0.1.0"
+description = "Cross-platform AI compute orchestrator, universal multi-engine model deployer (llama.cpp, Strata, vLLM, Audio, Media, HF Spaces), unified OpenAI/Anthropic/Responses /v1 gateway, and local MCP server."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+authors = [
+  {name = "AetherHub Contributors"},
+]
+keywords = ["ai", "llm", "llama.cpp", "strata", "vllm", "openai-gateway", "anthropic", "mcp", "gpu", "self-hosted", "linux", "muse"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "aiohttp>=3.11,<4",
+  "requests>=2.32,<3",
+  "Pillow>=11,<14",
+  "websocket-client>=1.8,<2",
+  "psutil>=6,<8",
+]
+
+[project.optional-dependencies]
+desktop = [
+  "pywebview>=5,<7",
+  "pystray>=0.19,<1",
+]
+kaggle = [
+  "kaggle>=2.2.5,<3",
+]
+colab = [
+  "colab-cli",
+  "google-auth>=2.25",
+  "google-auth-oauthlib>=1.2",
+]
+all = [
+  "aetherhub[desktop,kaggle,colab]",
+]
+
+[project.scripts]
+aetherhub = "desktop:main"
+aetherhub-mcp = "mcp_server:main"
+
+[tool.setuptools]
+include-package-data = true
+py-modules = [
+  "app",
+  "bootstrap",
+  "client_model_ids",
+  "colab_adapter",
+  "colab_llama_worker",
+  "colab_shutdown",
+  "colab_webapp_runner",
+  "compute_status",
+  "deployment_planner",
+  "deployment_progress",
+  "desktop",
+  "gateway",
+  "gateway_metrics",
+  "hf_hub",
+  "jobs",
+  "language_options",
+  "launch",
+  "lifecycle_guardian",
+  "managed_services",
+  "mcp_server",
+  "model_artifacts",
+  "model_capabilities",
+  "model_catalog",
+  "modelscope_adapter",
+  "notebook_model_bridge",
+  "providers",
+  "release",
+  "release_worker",
+  "runtime_download",
+  "runtime_versions",
+  "service_lifecycle",
+  "ssh_compute",
+  "verify",
+]
+
+[tool.setuptools.packages.find]
+include = ["compute*", "engines*", "routes*", "services*", "recipes*"]

@@ -1,0 +1,15 @@
+services:
+  aetherhub:
+    build: .
+    container_name: aetherhub
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18090:18090"
+    environment:
+      - AETHERHUB_HOST=0.0.0.0
+      # Set your own strong admin token before exposing beyond localhost:
+      # - AETHERHUB_ADMIN_TOKEN=change-me-to-a-long-random-token
+      # - AETHERHUB_ALLOWED_HOSTS=localhost:18090,aetherhub.example.com
+    volumes:
+      - ./private:/app/private
+      - ./logs:/app/logs

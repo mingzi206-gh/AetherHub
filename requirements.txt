@@ -1,0 +1,8 @@
+aiohttp>=3.11,<4
+requests>=2.32,<3
+Pillow>=11,<14
+websocket-client>=1.8,<2
+psutil>=6,<8
+kaggle>=2.2.5,<3
+pywebview>=5,<7
+pystray>=0.19,<1

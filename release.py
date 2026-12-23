@@ -1,0 +1,1717 @@
+"""Unified deployment orchestrator, service registry, and built-in OpenAI gateway auth."""
+
+import copy
+from datetime import datetime, timezone
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import secrets
+import threading
+import time
+
+from PIL import Image, ImageStat
+
+import client_model_ids as client_ids
+from compute import colab_apps
+from compute import local as local_compute
+from compute import radeon_apps
+from gateway import Attention, Stopped, atomic_json, session
+import language_options
+import model_catalog as catalog
+import providers
+from services.image import recovery as image_recovery
+import ssh_compute
+
+ROOT = Path(__file__).resolve().parent
+IMAGE = "qwen-image-21-turbo"
+IMAGE_NAME = "Qwen-Image 2.1 Turbo · ComfyUI"
+IMAGE_PROVIDER = "modelscope-nvidia"
+
+
+def stamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Release:
+    def __init__(self, manager):
+        self.manager = manager
+        self.path = manager.root / "private/deployments.json"
+        self.lock = threading.RLock()
+        self.data = (
+            json.loads(self.path.read_text("utf8"))
+            if self.path.exists()
+            else {"machines": {}, "batches": {}, "services": {}}
+        )
+        self.data.setdefault("machines", {})
+        self.data.setdefault("batches", {})
+        self.data.setdefault("services", {})
+        self.data.setdefault("aliases", {})
+        self.data.setdefault("handover_policies", {})
+        dirty = False
+        if not isinstance(self.data.get("gateway_key"), str) or not self.data["gateway_key"].startswith("sk-"):
+            self.data["gateway_key"] = "sk-ah-" + secrets.token_urlsafe(32)
+            dirty = True
+        self.config = manager.config
+        self.inflight = {}
+        self._disk_stamp = self._file_stamp()
+        self._last_saved = copy.deepcopy(self.data)
+        for batch in self.data["batches"].values():
+            for row in batch["rows"]:
+                if row["state"] in {"running", "queued"}:
+                    row.update(state="interrupted", message="本机等待已中断，可继续连接已有任务。")
+                    dirty = True
+                elif row["state"] == "withdrawing":
+                    self.finish_withdrawal(row)
+                    dirty = True
+        migrated = client_ids.migrate(self.data["services"], self.data["batches"], self.client_metadata)
+        if dirty or migrated:
+            self.save()
+        manager.release = self
+        manager.handlers["release_deploy"] = self.deploy
+        manager.handlers["release_stop"] = self.stop_service
+
+    def _file_stamp(self):
+        try:
+            st = self.path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _read_disk_data(self):
+        if not self.path.exists():
+            return None
+        try:
+            parsed = json.loads(self.path.read_text("utf8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        parsed.setdefault("machines", {})
+        parsed.setdefault("batches", {})
+        parsed.setdefault("services", {})
+        parsed.setdefault("aliases", {})
+        parsed.setdefault("handover_policies", {})
+        return parsed
+
+    def _merge_from_disk_locked(self):
+        """3-way merge external disk updates into self.data without losing local edits."""
+        stamp_now = self._file_stamp()
+        if stamp_now is None or stamp_now == self._disk_stamp:
+            return False
+        remote = self._read_disk_data()
+        if remote is None:
+            return False
+        base = self._last_saved or {"machines": {}, "batches": {}, "services": {}}
+        changed = False
+        for section in ("machines", "batches", "services", "aliases", "handover_policies", "gateway_settings"):
+            base_map = base.get(section) or {}
+            local_map = self.data.setdefault(section, {})
+            remote_map = remote.get(section) or {}
+            if not isinstance(remote_map, dict):
+                continue
+            for key, remote_val in remote_map.items():
+                if key not in local_map:
+                    if key not in base_map:
+                        local_map[key] = copy.deepcopy(remote_val)
+                        changed = True
+                elif local_map[key] == base_map.get(key) and remote_val != base_map.get(key):
+                    local_map[key] = copy.deepcopy(remote_val)
+                    changed = True
+            for key in list(local_map.keys()):
+                if key not in remote_map and key in base_map and local_map[key] == base_map.get(key):
+                    del local_map[key]
+                    changed = True
+        remote_key = remote.get("gateway_key")
+        if (
+            isinstance(remote_key, str)
+            and remote_key.startswith("sk-")
+            and self.data.get("gateway_key") == base.get("gateway_key")
+            and remote_key != self.data.get("gateway_key")
+        ):
+            self.data["gateway_key"] = remote_key
+            changed = True
+        self._disk_stamp = stamp_now
+        self._last_saved = copy.deepcopy(remote)
+        return changed
+
+    def sync_from_disk(self, *, notify=False):
+        with self.lock:
+            changed = self._merge_from_disk_locked()
+        if changed and notify:
+            self.manager.notify("release")
+        return changed
+
+    def save(self):
+        with self.lock:
+            self._merge_from_disk_locked()
+            atomic_json(self.path, self.data)
+            self._disk_stamp = self._file_stamp()
+            self._last_saved = copy.deepcopy(self.data)
+        self.manager.notify("release")
+
+    def client_metadata(self):
+        try:
+            return {m["id"]: m for m in catalog._runtime_catalog(self.config)[0]}
+        except (Attention, ValueError, OSError, KeyError, TypeError):
+            return {}
+
+    @property
+    def base(self):
+        return f"http://127.0.0.1:{self.config['port']}/v1"
+
+    def snapshot(self):
+        with self.lock:
+            self._merge_from_disk_locked()
+            batches = sorted(self.data["batches"].values(), key=lambda b: b["created"], reverse=True)
+            services = [
+                {
+                    k: s[k]
+                    for k in (
+                        "id", "kind", "title", "machine", "status", "verified_at",
+                        "ui_url", "bridge_base", "health_path", "entry_links", "space_id",
+                        client_ids.FIELD, "context", "draining",
+                    )
+                    if k in s
+                }
+                for s in self.data["services"].values()
+                if s.get("status") != "verifying"
+            ]
+            return copy.deepcopy(
+                {
+                    "machines": list(self.data["machines"].values()),
+                    "batches": batches,
+                    "services": services,
+                    "portable": bool(self.config.get("portable")),
+                }
+            )
+
+    @staticmethod
+    def _is_unreachable(service_id, health_services):
+        if not isinstance(health_services, dict):
+            return False
+        info = health_services.get(service_id)
+        if not isinstance(info, dict):
+            return False
+        if info.get("ready") is False and (
+            info.get("unreachable") is True or info.get("status_code") in {502, 530}
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _service_model_id(service):
+        if not isinstance(service, dict):
+            return ""
+        mid = service.get(client_ids.FIELD)
+        if isinstance(mid, str) and mid:
+            return mid
+        if service.get("kind") in {"webapp", "image"}:
+            for k in ("preset_id", "slug", "space_id"):
+                val = service.get(k)
+                if isinstance(val, str) and val:
+                    return val
+            if service.get("kind") == "image":
+                return "qwen-image"
+        return service.get("id", "")
+
+    @staticmethod
+    def _supports_vision(service):
+        if not isinstance(service, dict):
+            return False
+        cap = service.get("capabilities")
+        if isinstance(cap, dict) and isinstance(cap.get("vision"), bool):
+            return cap["vision"]
+        import model_capabilities
+        return model_capabilities.resolve_capabilities(service).get("vision", False)
+
+    def gateway_summary(self, health_services=None, metrics_snapshot=None):
+        with self.lock:
+            self._merge_from_disk_locked()
+            ready = []
+            visual_ready = []
+            for s in self.data["services"].values():
+                if s.get("status") != "ready":
+                    continue
+                if s.get("kind") == "language":
+                    unreachable = self._is_unreachable(s["id"], health_services)
+                    ready.append(
+                        {
+                            "id": s["id"],
+                            "model": self._service_model_id(s),
+                            "title": s.get("title", ""),
+                            "machine": s.get("machine", ""),
+                            "context": s.get("context"),
+                            "healthy": not unreachable,
+                        }
+                    )
+                elif s.get("kind") in {"webapp", "image"}:
+                    unreachable = self._is_unreachable(s["id"], health_services)
+                    visual_ready.append(
+                        {
+                            "id": s["id"],
+                            "model": self._service_model_id(s),
+                            "title": s.get("title", ""),
+                            "machine": s.get("machine", ""),
+                            "kind": s.get("kind"),
+                            "healthy": not unreachable,
+                        }
+                    )
+            aliases = dict(self.data.get("aliases") or {})
+            healthy_count = sum(1 for item in ready if item["healthy"])
+            summary = {
+                "base_url": self.base,
+                "active_count": len(ready),
+                "healthy_count": healthy_count,
+                "models": ready,
+                "visual_count": len(visual_ready),
+                "visual_models": visual_ready,
+                "aliases": aliases,
+                "settings": self._gateway_settings_locked(),
+            }
+            if metrics_snapshot is not None:
+                summary["metrics"] = metrics_snapshot
+            return summary
+
+    def set_alias(self, alias, target):
+        if not isinstance(alias, str) or not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", alias):
+            raise Attention("别名仅支持 1-64 位字母、数字、点、下划线或连字符。")
+        if isinstance(target, list):
+            raw_parts = [str(item).strip() for item in target if isinstance(item, str) and item.strip()]
+        elif isinstance(target, str):
+            raw_parts = [part.strip() for part in target.split(",") if part.strip()]
+        else:
+            raw_parts = []
+        dedup_parts = []
+        for part in raw_parts:
+            if any(ord(ch) < 32 for ch in part):
+                raise Attention("别名目标包含无效控制字符。")
+            if part not in dedup_parts:
+                dedup_parts.append(part)
+        if not dedup_parts:
+            raise Attention("请指定别名绑定的目标模型或服务。")
+        if len(dedup_parts) > 8:
+            raise Attention("单个别名最多绑定 8 个优先级回退目标。")
+        clean_target = ", ".join(dedup_parts)[:256]
+        with self.lock:
+            self._merge_from_disk_locked()
+            aliases = self.data.setdefault("aliases", {})
+            if len(aliases) >= 64 and alias not in aliases:
+                raise Attention("最多支持 64 个网关别名。")
+            aliases[alias] = clean_target
+            self.save()
+            return {"alias": alias, "target": clean_target, "aliases": dict(aliases)}
+
+    def delete_alias(self, alias):
+        if not isinstance(alias, str) or not alias:
+            raise Attention("请提供要删除的别名。")
+        with self.lock:
+            self._merge_from_disk_locked()
+            aliases = self.data.setdefault("aliases", {})
+            removed = aliases.pop(alias, None) is not None
+            if removed:
+                self.save()
+            return {"deleted": removed, "alias": alias, "aliases": dict(aliases)}
+
+    def _gateway_settings_locked(self):
+        from routes import context_guard
+        return context_guard.normalize_gateway_settings(self.data.get("gateway_settings"))
+
+    def get_gateway_settings(self):
+        with self.lock:
+            self._merge_from_disk_locked()
+            return self._gateway_settings_locked()
+
+    def set_gateway_settings(self, patch):
+        if not isinstance(patch, dict):
+            raise Attention("网关配置格式无效。")
+        from routes import context_guard
+        with self.lock:
+            self._merge_from_disk_locked()
+            merged = dict(self._gateway_settings_locked())
+            merged.update(patch)
+            clean = context_guard.normalize_gateway_settings(merged)
+            self.data["gateway_settings"] = clean
+            self.save()
+            return dict(clean)
+
+    def get_handover_policies(self):
+        with self.lock:
+            self._merge_from_disk_locked()
+            return copy.deepcopy(self.data.get("handover_policies") or {})
+
+    def set_handover_policy(self, alias, policy):
+        with self.lock:
+            self._merge_from_disk_locked()
+            policies = self.data.setdefault("handover_policies", {})
+            if len(policies) >= 64 and alias not in policies:
+                raise Attention("最多支持 64 条热备接力策略。")
+            policies[alias] = copy.deepcopy(policy)
+            self.save()
+            return copy.deepcopy(policies)
+
+    def delete_handover_policy(self, alias):
+        if not isinstance(alias, str) or not alias:
+            raise Attention("请提供要删除热备策略的别名。")
+        with self.lock:
+            self._merge_from_disk_locked()
+            policies = self.data.setdefault("handover_policies", {})
+            removed = policies.pop(alias, None) is not None
+            if removed:
+                self.save()
+            return removed
+
+    def mark_service_draining(self, identity, *, draining=True, since=None, max_drain_sec=180, alias=""):
+        with self.lock:
+            self._merge_from_disk_locked()
+            svc = self.data["services"].get(identity)
+            if not svc:
+                return False
+            svc["draining"] = bool(draining)
+            if draining:
+                svc["draining_since"] = round(float(since if since is not None else time.time()), 2)
+                svc["max_drain_sec"] = int(max_drain_sec)
+                if alias:
+                    svc["drain_alias"] = alias
+            else:
+                svc.pop("draining_since", None)
+                svc.pop("max_drain_sec", None)
+                svc.pop("drain_alias", None)
+                svc.pop("drain_stop_triggered", None)
+            self.save()
+            return True
+
+    def _master_grant_snapshot(self):
+        with self.lock:
+            self._merge_from_disk_locked()
+            services = [
+                dict(s)
+                for s in self.data["services"].values()
+                if s.get("kind") == "language" and s.get("status") == "ready"
+            ]
+            visual_services = [
+                dict(s)
+                for s in self.data["services"].values()
+                if s.get("kind") in {"webapp", "image"} and s.get("status") == "ready"
+            ]
+            return {"scope": "master", "services": services, "visual_services": visual_services}
+
+    def update_service_endpoint(self, identity, new_base_url):
+        """Hot-swap a ready service's upstream base_url (e.g. after Cloudflare quick-tunnel recovery)."""
+        if not isinstance(identity, str) or not isinstance(new_base_url, str) or not new_base_url:
+            return False
+        with self.lock:
+            self._merge_from_disk_locked()
+            svc = self.data["services"].get(identity)
+            if not svc or svc.get("status") != "ready":
+                return False
+            if svc.get("base_url") == new_base_url:
+                return False
+            svc["base_url"] = new_base_url
+            svc["verified_at"] = stamp()
+            self.save()
+            return True
+
+    def dismiss_service(self, identity):
+        """Force-clear a stale/unreachable ready service locally without calling remote stop."""
+        if not isinstance(identity, str) or not identity:
+            raise Attention("请提供有效的服务 ID。")
+        with self.lock:
+            self._merge_from_disk_locked()
+            svc = self.data["services"].get(identity)
+            if not svc:
+                raise Attention("未找到该服务记录。")
+            svc_copy = dict(svc)
+            svc["status"] = "stopped"
+            for batch in self.data["batches"].values():
+                for item in batch["rows"]:
+                    if item.get("service") == identity and item.get("state") in {"success", "running", "attention", "interrupted"}:
+                        item.update(state="stopped", message="已清理失联本地记录（未操作远端）")
+            self.save()
+        # Keep legacy managed-services.json synchronized so shutdown_all never trips on dismissed ghosts.
+        try:
+            import managed_services
+            managed_services.mark_stopped_by_service(self.config, svc_copy)
+        except Exception:
+            pass
+        return {"dismissed": True, "id": identity}
+
+    def resolve_gateway_candidates(
+        self,
+        grant,
+        requested_model,
+        health_services=None,
+        *,
+        modality="language",
+        min_context=None,
+        require_vision=False,
+        metrics_services=None,
+    ):
+        """Resolve a requested model or priority-chain alias into ordered candidate services."""
+        if not isinstance(requested_model, str) or not requested_model:
+            return []
+        if grant["scope"] != "master":
+            s = grant.get("service")
+            if not isinstance(s, dict):
+                return []
+            if modality == "language" and s.get("kind") != "language":
+                return []
+            if modality == "visual" and s.get("kind") not in {"webapp", "image"}:
+                return []
+            allowed = {self._service_model_id(s), s["id"]}
+            for extra in (s.get("preset_id"), s.get("slug"), s.get("space_id")):
+                if isinstance(extra, str) and extra:
+                    allowed.add(extra)
+            return [s] if requested_model in allowed else []
+
+        services = grant.get("visual_services", []) if modality == "visual" else grant.get("services", [])
+        with self.lock:
+            aliases = dict(self.data.get("aliases") or {})
+            gw_settings = self._gateway_settings_locked()
+
+        def _collect_targets(raw_expr):
+            targets = [t.strip() for t in str(raw_expr or "").split(",") if t.strip()]
+            seen_ids = set()
+            out = []
+            for tier_idx, target in enumerate(targets):
+                exact = [
+                    s for s in services
+                    if target in {
+                        self._service_model_id(s),
+                        s["id"],
+                        s.get("preset_id") or "",
+                        s.get("slug") or "",
+                        s.get("space_id") or "",
+                    }
+                ]
+                matched = exact or [
+                    s for s in services
+                    if (self._service_model_id(s) or "").startswith(target + "-")
+                    or s.get("title") == target
+                ]
+                for s in matched:
+                    if s["id"] not in seen_ids:
+                        seen_ids.add(s["id"])
+                        out.append((tier_idx, s))
+            return out
+
+        raw_target = aliases.get(requested_model, requested_model)
+        tiered = _collect_targets(raw_target)
+
+        # Optional Agent compatibility fallback: map unknown model IDs (e.g. Claude Code haiku/sonnet
+        # or Codex default IDs) to user-configured fast/main model or best available ready service.
+        if not tiered and modality == "language" and gw_settings.get("fallback_enabled") and services:
+            from routes import context_guard
+            preferred_exprs = []
+            if context_guard.is_lightweight_model_name(requested_model) and gw_settings.get("fallback_fast"):
+                preferred_exprs.append(aliases.get(gw_settings["fallback_fast"], gw_settings["fallback_fast"]))
+            if gw_settings.get("fallback_main"):
+                preferred_exprs.append(aliases.get(gw_settings["fallback_main"], gw_settings["fallback_main"]))
+            for expr in preferred_exprs:
+                tiered = _collect_targets(expr)
+                if tiered:
+                    break
+            if not tiered:
+                tiered = [(0, s) for s in services]
+
+        if not tiered:
+            return []
+
+        has_vision_candidate = (
+            modality == "language"
+            and require_vision
+            and any(self._supports_vision(s) and not self._is_unreachable(s["id"], health_services) for _, s in tiered)
+        )
+
+        def _sort_key(item):
+            tier_idx, s = item
+            sid = s["id"]
+            unreachable_rank = 1 if self._is_unreachable(sid, health_services) else 0
+            draining_rank = 1 if s.get("draining") else 0
+            vision_rank = (
+                (0 if self._supports_vision(s) else 1)
+                if has_vision_candidate
+                else 0
+            )
+            ctx_val = s.get("context")
+            if modality == "language" and isinstance(min_context, int) and min_context > 0 and isinstance(ctx_val, int):
+                context_rank = 0 if ctx_val >= min_context else 1
+            else:
+                context_rank = 0
+            m = (metrics_services or {}).get(sid) if isinstance(metrics_services, dict) else None
+            avg_tps = float(m.get("avg_tps") or 0.0) if isinstance(m, dict) else 0.0
+            last_ttft = float(m.get("last_ttft_ms") or 1e9) if isinstance(m, dict) else 1e9
+            return (unreachable_rank, draining_rank, vision_rank, context_rank, tier_idx, -avg_tps, last_ttft)
+
+        tiered.sort(key=_sort_key)
+        return [s for _, s in tiered]
+
+    def gateway_credentials(self):
+        with self.lock:
+            summary = self.gateway_summary()
+            return dict(summary, api_key=self.data["gateway_key"])
+
+    def rotate_gateway_key(self):
+        with self.lock:
+            self.data["gateway_key"] = "sk-ah-" + secrets.token_urlsafe(32)
+            self.save()
+            return self.gateway_credentials()
+
+    def describe_history(self, jobs):
+        legacy = {job["id"]: job for job in jobs if job.get("action") == "release_deploy" and not job.get("deployment")}
+        if not legacy:
+            return jobs
+        matches = {}
+        with self.lock:
+            for batch in self.data["batches"].values():
+                for row in batch["rows"]:
+                    job_id = row.get("job")
+                    if job_id in legacy:
+                        matches.setdefault(job_id, []).append(row)
+            for job_id, rows in matches.items():
+                if len(rows) != 1:
+                    continue
+                row, job = rows[0], legacy[job_id]
+                if row["state"] in {"attention", "failed"} and not any(
+                    stage.get("state") in {"attention", "failed"} and stage.get("message") == row.get("message")
+                    for stage in job.get("stages", ())
+                ):
+                    continue
+                job["deployment"] = {"model": row["title"], "platform": row["machine_name"]}
+        return jobs
+
+    def add_machine(self, alias):
+        value = ssh_compute.inspect(alias)
+        identity = "ssh-" + value.pop("machine")
+        with self.lock:
+            self.data["machines"][identity] = dict(value, id=identity, alias=alias)
+            self.save()
+        return {"id": identity, "machine": copy.deepcopy(self.data["machines"][identity])}
+
+    def remove_machine(self, identity):
+        with self.lock:
+            if identity not in self.data["machines"]:
+                raise Attention("未找到该 SSH 机器。")
+            active = [
+                s["title"]
+                for s in self.data["services"].values()
+                if s.get("machine") == identity and s.get("status") == "ready"
+            ]
+            if active:
+                raise Attention("该机器上仍有运行中的服务（" + "、".join(active) + "），请先停止服务。")
+            del self.data["machines"][identity]
+            self.save()
+        return {"removed": identity}
+
+    def end_wait(self, task):
+        with self.lock:
+            batch = self.data["batches"].get(task["batch"])
+            if not batch or not 0 <= task["index"] < len(batch["rows"]):
+                return
+            row = batch["rows"][task["index"]]
+            if row["state"] == "withdrawing":
+                self.finish_withdrawal(row)
+                self.save()
+            elif row["state"] in {"queued", "running"}:
+                row.update(state="cancelled", message="已结束本机等待，可继续连接云端任务。")
+                self.save()
+
+    @staticmethod
+    def finish_withdrawal(row):
+        message = "已撤销这项部署。"
+        if row.get("job"):
+            message += "如已提交到云端，任务可能继续运行。"
+        row.update(state="withdrawn", message=message)
+
+    def withdraw(self, token, index):
+        with self.manager.lock, self.lock:
+            batch = self.data["batches"].get(token) if isinstance(token, str) else None
+            if not batch or type(index) is not int or not 0 <= index < len(batch["rows"]):
+                raise Attention("未找到这项部署。")
+            row = batch["rows"][index]
+            state = row["state"]
+            if state == "running":
+                run = self.manager.runs.get(row.get("job"))
+                if run and run.value["state"] in {"running", "cancelling"}:
+                    self.manager.stop(row["job"])
+                    row.update(state="withdrawing", message="正在结束本机部署等待。")
+                else:
+                    self.finish_withdrawal(row)
+            elif state in {"attention", "invalid", "queued", "cancelled", "interrupted", "failed"}:
+                self.finish_withdrawal(row)
+            elif state not in {"withdrawn", "withdrawing"}:
+                raise Attention("这项部署已经完成，请直接停止服务。")
+            self.save()
+            return {"state": row["state"]}
+
+    def dismiss(self, token, index):
+        """Remove a non-active, non-ready deployment row from the console list."""
+        with self.lock:
+            batch = self.data["batches"].get(token) if isinstance(token, str) else None
+            if not batch or type(index) is not int or not 0 <= index < len(batch["rows"]):
+                raise Attention("未找到该记录。")
+            row = batch["rows"][index]
+            if row["state"] in {"running", "queued", "withdrawing", "success"}:
+                raise Attention("运行中或已部署的服务不能直接移除。")
+            batch["rows"].pop(index)
+            if not batch["rows"]:
+                del self.data["batches"][token]
+            self.save()
+            return {"dismissed": True}
+
+    def spec(self, row):
+        model, target = row.get("model"), row.get("machine")
+        public = catalog.public(self.config)
+        if not isinstance(target, str) or not isinstance(model, str):
+            raise Attention("请先选择模型与算力节点。")
+        machine = self.data["machines"].get(target)
+        platform = next((p for p in public["providers"] if p["id"] == target), None)
+        if not machine and not platform:
+            raise Attention("未找到目标算力节点。")
+        image = model == IMAGE
+        is_webapp = model in radeon_apps.PRESETS or model.startswith(("space:", "hf-image:"))
+        devices = []
+        space_id = None
+        if image:
+            if not machine and target != IMAGE_PROVIDER:
+                raise Attention("文生图 ComfyUI 需要魔搭 NVIDIA 或自有 SSH NVIDIA 机器。")
+            title, min_mib = IMAGE_NAME, 22 * 1024
+            client_stem = None
+            context = None
+        elif is_webapp:
+            wspec = radeon_apps.webapp_spec(model, existing_services=self.data["services"])
+            expected_provider = wspec.get("provider", "radeon")
+            if machine or target != expected_provider:
+                raise Attention(f"该 WebApp 仅支持部署到「{wspec.get('platform', expected_provider)}」。")
+            title, min_mib = wspec["title"], wspec["min_vram_gib"] * 1024
+            space_id = wspec["space_id"]
+            client_stem = None
+            context = None
+        elif model.startswith("ollama:"):
+            if target != "local-gpu":
+                raise Attention("本机 Ollama 模型仅支持部署到「本机 GPU」。")
+            tag = model.removeprefix("ollama:").strip()
+            if not tag or any(ord(c) < 32 for c in tag):
+                raise Attention("Ollama 模型名称无效。")
+            context = row.get("context", 8192)
+            if isinstance(context, bool) or type(context) is not int or not (1024 <= context <= 1048576):
+                raise Attention("上下文长度需为 1024 至 1048576 之间的整数。")
+            title = f"{tag} · 本机 Ollama"
+            min_mib = 0
+            client_stem = client_ids.model_stem(tag)
+        else:
+            info = next((m for m in public["models"] if m["id"] == model), None)
+            if not info or info.get("deployment_issue"):
+                raise Attention("当前模型缺少文字推理适配。")
+            context = row.get("context", info["default_context"])
+            if isinstance(context, bool) or type(context) is not int or not (1024 <= context <= 1048576):
+                raise Attention("上下文长度需为 1024 至 1048576 之间的整数。")
+            title, min_mib = info["name"], int(info["min_vram_gib"] * 1024)
+            client_stem = client_ids.model_stem(title, info)
+            if not machine:
+                catalog.validate(
+                    dict(provider=target, model=model, context=context), self.config, for_deployment=True
+                )
+            elif model not in (catalog._runtime_catalog(self.config)[2] or catalog.validate_catalog()):
+                raise Attention("SSH 机器部署需要带固定 SHA256 清单的 GGUF 模型。")
+        if machine:
+            devices = row.get("devices")
+            actual = {g["uuid"]: g for g in machine["devices"]}
+            if (
+                not isinstance(devices, list)
+                or not devices
+                or not all(isinstance(d, str) and d in actual for d in devices)
+                or len(set(devices)) != len(devices)
+            ):
+                raise Attention("请选择这台机器上的有效显卡。")
+            if image and len(devices) != 1:
+                raise Attention("ComfyUI 文生图仅支持单卡部署。")
+            if sum(actual[d]["total"] for d in devices) < min_mib:
+                raise Attention("所选显卡总显存不足，请更换机器或更小的量化。")
+        colab_account = None
+        if target in {"colab-a100", "colab-t4"} and row.get("colab_account"):
+            raw_acc = str(row.get("colab_account")).strip()
+            if not re.fullmatch(r"token\.[a-zA-Z0-9._-]{1,40}\.json", raw_acc):
+                raise Attention("指定的 Colab 账号标识无效。")
+            colab_account = raw_acc
+        colab_gpu_order = None
+        if target == "colab-a100" and row.get("colab_gpu_order"):
+            raw_order = row.get("colab_gpu_order")
+            if not isinstance(raw_order, list) or not raw_order:
+                raise Attention("指定的 Colab GPU 列表格式无效。")
+            cleaned_order = []
+            for item in raw_order[:8]:
+                gname = str(item or "").strip().upper()
+                if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,15}", gname):
+                    raise Attention(f"不支持的 Colab GPU 名称：{gname or '(空)'}。")
+                if gname not in cleaned_order:
+                    cleaned_order.append(gname)
+            if cleaned_order:
+                colab_gpu_order = cleaned_order
+        return dict(
+            model=model,
+            title=title,
+            **({"client_model_stem": client_stem} if client_stem else {}),
+            **({"space_id": space_id} if space_id else {}),
+            **({"colab_account": colab_account} if colab_account else {}),
+            **({"colab_gpu_order": colab_gpu_order} if colab_gpu_order else {}),
+            machine=target,
+            machine_name=machine["alias"] if machine else platform["name"],
+            context=context,
+            devices=sorted(devices),
+            min_mib=min_mib,
+            kind="image" if image else ("webapp" if is_webapp else "language"),
+        )
+
+    def submit(self, body):
+        token, rows = body.get("request_id"), body.get("rows")
+        if not token:
+            token = secrets.token_hex(16)
+        if (
+            not isinstance(token, str)
+            or not re.fullmatch("[0-9a-f]{32}", token)
+            or not isinstance(rows, list)
+            or not 1 <= len(rows) <= 24
+            or not all(isinstance(r, dict) for r in rows)
+        ):
+            raise Attention("请选择 1 至 24 项部署。")
+        digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+        with self.lock:
+            previous = self.data["batches"].get(token)
+            if previous:
+                if previous["digest"] != digest:
+                    raise Attention("提交编号冲突，请刷新后重试。")
+                return {"id": token}
+            values = []
+            for raw in rows:
+                try:
+                    row = dict(self.spec(raw), state="queued", message="等待启动")
+                except Attention as err:
+                    row = dict(
+                        title=str(raw.get("model", ""))[:120],
+                        machine_name=str(raw.get("machine", ""))[:120],
+                        state="invalid",
+                        message=str(err),
+                    )
+                values.append(row)
+            self.data["batches"][token] = {"id": token, "digest": digest, "created": stamp(), "rows": values}
+            self.save()
+        for index, row in enumerate(values):
+            if row["state"] == "queued":
+                self.start_row(token, index, initial=True)
+        return {"id": token}
+
+    def start_row(self, token, index, initial=False):
+        with self.manager.lock, self.lock:
+            batch = self.data["batches"].get(token)
+            if not batch or type(index) is not int or not 0 <= index < len(batch["rows"]):
+                raise Attention("未找到这项部署。")
+            row = batch["rows"][index]
+            if initial and row["state"] != "queued":
+                return {"id": token}
+            if (
+                row["state"] not in {"queued", "interrupted", "attention", "stopped", "cancelled", "success", "failed", "withdrawn"}
+                or "model" not in row
+            ):
+                raise Attention("当前状态无法重新提交。")
+            try:
+                for item in self.data["services"].values():
+                    if row["machine"] in {"local-gpu", "radeon"}:
+                        # Local Ollama serves multiple models; Radeon enforces single-GPU auto-replace in deploy()
+                        continue
+                    overlap = not row["devices"] or set(row["devices"]).intersection(
+                        item.get("devices", row["devices"])
+                    )
+                    if (
+                        item.get("status") == "ready"
+                        and item["machine"] == row["machine"]
+                        and overlap
+                        and item["id"] != self.service_id(row)
+                    ):
+                        raise Attention(
+                            "该算力节点上已有服务「" + item["title"] + "」，请先停止或改选其他节点。"
+                        )
+                job = self.manager.start(
+                    "release_deploy",
+                    {
+                        "batch": token,
+                        "index": index,
+                        "devices": row["devices"],
+                        "deployment": {"model": row["title"], "platform": row["machine_name"]},
+                    },
+                    target=row["machine"],
+                )
+                row.update(state="running", job=job["id"], message="正在连接算力节点")
+            except Attention as err:
+                row.pop("job", None)
+                row.update(state="attention", message=str(err))
+            self.save()
+        return {"id": token}
+
+    @staticmethod
+    def service_id(row):
+        return (
+            "wb-"
+            + hashlib.sha256(
+                json.dumps([row["machine"], row["devices"], row["model"], row["context"]]).encode()
+            ).hexdigest()[:20]
+        )
+
+    def _stop_conflicting_radeon_services(self, config, target_identity, emit, cancel):
+        """Enforce single-GPU mutual exclusion on Radeon 48GB before starting a different service."""
+        with self.lock:
+            self._merge_from_disk_locked()
+            conflicts = [
+                (sid, dict(svc), self.find_service_row(sid))
+                for sid, svc in self.data["services"].items()
+                if sid != target_identity and svc.get("machine") == "radeon" and svc.get("status") == "ready"
+            ]
+        stopped_ids = []
+        for sid, svc, svc_row in conflicts:
+            emit(f"Radeon 48GB 为单卡容器，检测到冲突服务「{svc.get('title', sid)}」，自动停旧释放显存（保留权重）…")
+            if svc.get("kind") == "webapp":
+                radeon_apps.stop_radeon_webapp(config, svc, emit, cancel)
+            elif svc_row is not None:
+                import managed_services
+                import service_lifecycle
+
+                record = managed_services.language_record(
+                    config,
+                    dict(provider="radeon", model=svc_row["model"], context=svc_row["context"]),
+                )
+                service_lifecycle.stop_model(config, record, emit, cancel)
+                service_lifecycle.stop_bridges(config, record)
+                managed_services.set_state(config, record, "stopped")
+            with self.lock:
+                if sid in self.data["services"]:
+                    self.data["services"][sid]["status"] = "stopped"
+                for batch in self.data["batches"].values():
+                    for item in batch["rows"]:
+                        if item.get("service") == sid:
+                            item.update(state="stopped", message="已被同卡新服务自动释放（权重保留）")
+                self.save()
+            stopped_ids.append(sid)
+        return stopped_ids
+
+    def deploy(self, config, emit, cancel):
+        token, index = config["release_task"]["batch"], config["release_task"]["index"]
+        with self.lock:
+            row = self.data["batches"][token]["rows"][index]
+            machine = self.data["machines"].get(row["machine"])
+            identity = self.service_id(row)
+
+        def update(message):
+            emit(message)
+            with self.lock:
+                if row["state"] == "running":
+                    row.update(message=getattr(message, "message", str(message)))
+                    self.save()
+
+        try:
+            if row["machine"] == "radeon":
+                self._stop_conflicting_radeon_services(config, identity, update, cancel)
+            if row["machine"] == "local-gpu":
+                endpoint = local_compute.deploy_local(config, identity, row, update, cancel, catalog_module=catalog)
+            elif machine:
+                endpoint = self.ssh_service(machine, identity, row, update, cancel)
+            elif row["kind"] == "image":
+                self.wait_modelscope(config, update, cancel)
+                result = providers.recover_image(config, update, cancel)
+                if not result.get("connected") or not result.get("image"):
+                    raise Attention("ComfyUI 工作流验证尚未通过。")
+                endpoint = {"ui_url": "http://127.0.0.1:18189", "preverified": True}
+            elif row["kind"] == "webapp":
+                if row["machine"] == "colab-a100":
+                    wspec = radeon_apps.webapp_spec(row["model"], existing_services=self.data["services"])
+                    endpoint = colab_apps.deploy_colab_webapp(config, identity, row, wspec, update, cancel)
+                else:
+                    self.wait_radeon(config, update, cancel)
+                    endpoint = radeon_apps.deploy_radeon_webapp(
+                        config,
+                        identity,
+                        row,
+                        update,
+                        cancel,
+                        existing_services=self.data["services"],
+                    )
+            else:
+                selection = dict(provider=row["machine"], model=row["model"], context=row["context"])
+                config["language_selection"] = selection
+                if row.get("colab_account"):
+                    config["_force_colab_account"] = row["colab_account"]
+                if row.get("colab_gpu_order"):
+                    config["_force_colab_gpu_order"] = list(row["colab_gpu_order"])
+                if row["machine"].startswith("modelscope-"):
+                    self.wait_modelscope(config, update, cancel, selection["provider"])
+                elif row["machine"] == "radeon":
+                    self.wait_radeon(config, update, cancel)
+                language_options.prepare(config, update, cancel)
+                check_res = language_options.check_candidate(config, update, cancel, chat=False)
+                conn = language_options.connection(config, selection, cancel)
+                conn_file = language_options.connection_path(config, selection)
+                endpoint = {k: conn.get(k, "") for k in ("base_url", "model", "api_key")}
+                for meta_k in ("colab_endpoint", "colab_account", "remote_root", "remote_port", "deployment_id"):
+                    if conn.get(meta_k):
+                        endpoint[meta_k] = conn[meta_k]
+                if conn.get("runtime_id"):
+                    endpoint["colab_runtime_id"] = conn["runtime_id"]
+                if conn_file.is_file():
+                    endpoint["connection_file"] = str(conn_file)
+                endpoint["selection"] = dict(selection)
+                actual_ctx = check_res.get("context") if isinstance(check_res, dict) else None
+                if isinstance(actual_ctx, int) and actual_ctx >= 1024:
+                    endpoint["actual_context"] = actual_ctx
+            if cancel.is_set():
+                raise Stopped("已结束本机等待。")
+            update("正在验证服务可用性")
+            self.verify(identity, row, endpoint, cancel)
+            update("服务验证通过，已就绪")
+            return {"service": identity, "passed": True}
+        except Exception as err:
+            from jobs import public_error
+
+            with self.lock:
+                if row["state"] == "withdrawing":
+                    self.finish_withdrawal(row)
+                else:
+                    row.update(state="cancelled" if isinstance(err, Stopped) else "attention", message=public_error(err))
+                self.save()
+            raise
+
+    @staticmethod
+    def _find_chromium_binary():
+        import os
+        import shutil
+
+        if os.name == "nt":
+            for env in ("PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"):
+                base = os.environ.get(env, "")
+                if not base:
+                    continue
+                for rel in ("Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"):
+                    cand = Path(base) / rel
+                    if cand.is_file():
+                        return cand
+        for cmd in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge"):
+            found = shutil.which(cmd)
+            if found:
+                return Path(found)
+        return None
+
+    @classmethod
+    def _open_boot_page(cls, config, platform):
+        """Bring the platform's logged-in startup page to the foreground once so the user can click Start."""
+        import os
+        import subprocess
+        import sys
+        import webbrowser
+
+        cfg = config if isinstance(config, dict) else {}
+        if cfg.get("auto_open_boot_page") is False or os.environ.get("AETHERHUB_HEADLESS") == "1":
+            return False
+        if "unittest" in sys.modules and not cfg.get("_allow_boot_page_in_tests"):
+            return False
+        if platform == "radeon":
+            url = "https://developer.amd.com.cn/radeon/"
+            try:
+                from compute import builtin_browser
+                if builtin_browser.is_available() and builtin_browser.open_platform_window(
+                    "radeon", url, config=cfg, use_saved_cookies=True
+                ):
+                    return True
+            except Exception:
+                pass
+            profile = Path(cfg.get("workbench_root", ROOT)) / "private/radeon-browser"
+            if profile.is_dir():
+                browser = cls._find_chromium_binary()
+                if browser is not None:
+                    try:
+                        subprocess.Popen([
+                            str(browser),
+                            "--user-data-dir=" + str(profile),
+                            "--no-first-run",
+                            url,
+                        ])
+                        return True
+                    except OSError:
+                        pass
+            try:
+                return bool(webbrowser.open(url))
+            except Exception:
+                return False
+        if str(platform or "").startswith("modelscope"):
+            url = "https://www.modelscope.cn/my/mynotebook"
+            try:
+                from compute import builtin_browser
+                if builtin_browser.is_available() and builtin_browser.open_platform_window(
+                    "modelscope", url, config=cfg, use_saved_cookies=True
+                ):
+                    return True
+            except Exception:
+                pass
+            try:
+                return bool(webbrowser.open(url))
+            except Exception:
+                return False
+        return False
+
+    def wait_modelscope(self, config, emit, cancel, provider=IMAGE_PROVIDER):
+        from modelscope_adapter import SPECS
+
+        core = providers.load_image_core(config)
+        try:
+            client = core.ModelScopeClient(config["image_root"])
+            until = time.monotonic() + 600
+            last_state = None
+            opened_page = False
+            while True:
+                rows = [
+                    r
+                    for r in client.notebooks()
+                    if r.get("AcceleratorType") == SPECS[provider]["accelerator"]
+                    and r.get("ResourceType") == "free"
+                    and (
+                        not config.get("modelscope_instances", {}).get(provider)
+                        or config["modelscope_instances"][provider] == r.get("InstanceId")
+                    )
+                ]
+                if len(rows) != 1:
+                    raise Attention("请在魔搭选择唯一目标实例后重试。")
+                status = rows[0].get("Status")
+                if status == "Running":
+                    if opened_page:
+                        try:
+                            from compute import builtin_browser
+                            builtin_browser.close_window("modelscope")
+                        except Exception:
+                            pass
+                    if last_state is not None:
+                        emit(f"检测到{SPECS[provider]['name']}已开机就绪，正在自动续接部署…")
+                    return
+                if time.monotonic() >= until:
+                    raise Attention("等待魔搭实例启动超时，启动后点击重试即可。")
+                if status != last_state:
+                    if status == "Starting":
+                        emit(f"检测到{SPECS[provider]['name']}正在启动中，待就绪后本机将自动续接…")
+                    else:
+                        did_open = False
+                        if not opened_page:
+                            did_open = self._open_boot_page(config, provider)
+                            opened_page = True
+                        if did_open:
+                            emit(f"{SPECS[provider]['name']}当前已关机，已自动弹出魔搭开机页；请点击启动并完成验证，本机每 4 秒检测并自动接管。")
+                        else:
+                            emit(f"{SPECS[provider]['name']}当前已关机，请点击「启动魔搭 GPU」完成平台验证开机，本机每 4 秒检测并自动接管。")
+                    last_state = status
+                if cancel.wait(4):
+                    raise Stopped("已结束本机等待。")
+        except core.UserError as err:
+            raise Attention(str(err)) from None
+
+    def wait_radeon(self, config, emit, cancel):
+        from compute import radeon as radeon_mod
+
+        cfg = config if isinstance(config, dict) else {}
+        # 0 means continuous queueing until a GPU is allocated or the user cancels.
+        raw_timeout = cfg.get("radeon_queue_timeout_sec", 0)
+        timeout_sec = int(raw_timeout) if isinstance(raw_timeout, (int, float)) and raw_timeout > 0 else 0
+        retry_sec = max(5, int(cfg.get("radeon_queue_retry_sec", cfg.get("radeon_pool_poll_sec", 12)) or 12))
+        started_at = time.monotonic()
+        until = (started_at + timeout_sec) if timeout_sec > 0 else None
+        last_phase = None
+        last_msg = None
+        opened_page = False
+        manual_fallback = cfg.get("radeon_auto_launch") is False
+        active_job_url = None
+        launch_defaults = None
+        last_launch_attempt = 0.0
+        queue_round = 0
+        retry_attempts = 0
+        api_errors = 0
+
+        def _elapsed_label():
+            mins = max(0, int((time.monotonic() - started_at) // 60))
+            return f"{mins} 分钟" if mins >= 1 else "不足 1 分钟"
+
+        def _emit_once(msg):
+            nonlocal last_msg
+            if msg != last_msg:
+                emit(msg)
+                last_msg = msg
+
+        def _open_manual(reason_msg=None):
+            nonlocal opened_page, manual_fallback
+            manual_fallback = True
+            did_open = False
+            if not opened_page:
+                did_open = self._open_boot_page(config, "radeon")
+                opened_page = True
+            if reason_msg:
+                _emit_once(reason_msg)
+            elif did_open:
+                _emit_once("Radeon Cloud 48GB 当前未开机，已自动弹出平台开机页；请点击启动并完成验证，本机每 5 秒检测并自动接管。")
+            else:
+                _emit_once("Radeon Cloud 48GB 当前未开机，请点击「启动 Radeon GPU」在平台开机并完成验证，本机每 5 秒检测并自动接管。")
+
+        while True:
+            login_state, state, cookies = radeon_mod.radeon_status_with_refresh(
+                config,
+                allow_browser_fallback=False,
+            )
+            if login_state == "unconfigured":
+                raise Attention("尚未导入 Radeon Cloud 登录，请先前往「算力节点」登录后再部署。")
+            if login_state == "expired":
+                raise Attention("Radeon Cloud 登录已失效，请前往「算力节点」重新登录后重试。")
+            if isinstance(state, dict) and state.get("ready"):
+                if opened_page:
+                    try:
+                        from compute import builtin_browser
+                        builtin_browser.close_window("radeon")
+                    except Exception:
+                        pass
+                if last_phase is not None or last_msg is not None:
+                    emit("检测到 Radeon Cloud 48GB 已开机就绪，正在自动续接部署…")
+                return
+            if until is not None and time.monotonic() >= until:
+                raise Attention("等待 Radeon Cloud 实例启动超时，请稍后重试或切换其他节点。")
+
+            # Adopt an already-active official launch job reported by /api/notebook/status.
+            if not active_job_url and isinstance(state, dict):
+                existing_status_url = str(state.get("status_url") or "").strip()
+                existing_job_id = str(state.get("launch_job_id") or "").strip()
+                if existing_status_url:
+                    active_job_url = existing_status_url
+                elif existing_job_id:
+                    active_job_url = f"/radeon/api/launch-jobs/{existing_job_id}"
+
+            raw_status = str((state or {}).get("status") or "").lower()
+            raw_phase = str((state or {}).get("phase") or "").lower()
+            phase = (
+                "starting"
+                if raw_status in {"starting", "creating", "pending", "initializing", "allocating", "queued"}
+                or raw_phase == "waiting_for_gpu"
+                else "stopped"
+            )
+
+            # 1) Track an already-submitted official launch job (waiting_for_gpu / allocating / expired).
+            if active_job_url and cookies:
+                job_data = radeon_mod.poll_radeon_launch_job(cookies, active_job_url)
+                if isinstance(job_data, dict):
+                    jstatus = str(job_data.get("status") or "").lower()
+                    jphase = str(job_data.get("phase") or "").lower()
+                    gpu_allocated = bool(job_data.get("gpu_allocated"))
+                    qpos = job_data.get("queue_position")
+                    qsize = job_data.get("queue_size")
+                    err_code = str(job_data.get("error_code") or "").lower()
+                    if jstatus == "failed":
+                        active_job_url = None
+                        if err_code == "insufficient_credits":
+                            raise Attention("Radeon Cloud 积分不足，无法启动实例，请先补充积分或切换其他节点。")
+                        if err_code in radeon_mod.RADEON_MANUAL_VERIFICATION_CODES:
+                            _open_manual("Radeon Cloud 要求人工验证，已打开内置控制台，请完成验证后自动续接。")
+                            last_phase = "stopped"
+                            if cancel.wait(5):
+                                raise Stopped("已结束本机等待。")
+                            continue
+                        if err_code in radeon_mod.RADEON_RETRYABLE_LAUNCH_CODES or not err_code:
+                            round_txt = f"第 {queue_round} 轮" if queue_round > 0 else "本轮"
+                            _emit_once(
+                                f"Radeon {round_txt}排队未分到 GPU（{err_code or '已过期'}，累计 {_elapsed_label()}），3 秒后自动发起下一轮继续排队…"
+                            )
+                            last_phase = "requeue"
+                            last_launch_attempt = 0.0
+                            if cancel.wait(3):
+                                raise Stopped("已结束本机等待。")
+                            continue
+                        api_errors += 1
+                        if api_errors >= 2:
+                            _open_manual()
+                            last_phase = "stopped"
+                        if cancel.wait(5):
+                            raise Stopped("已结束本机等待。")
+                        continue
+                    if jstatus == "not_found":
+                        active_job_url = None
+                        last_launch_attempt = 0.0
+                        if cancel.wait(2):
+                            raise Stopped("已结束本机等待。")
+                        continue
+                    round_prefix = f"第 {queue_round} 轮 · " if queue_round > 0 else ""
+                    if gpu_allocated:
+                        _emit_once("已排到 Radeon 48GB GPU！正在启动容器与 Jupyter 环境，就绪后自动续接部署…")
+                    elif isinstance(qpos, int) and qpos >= 1:
+                        total_txt = f" / {qsize}" if isinstance(qsize, int) and qsize >= qpos else ""
+                        _emit_once(
+                            f"Radeon 官方排队中（{round_prefix}第 {qpos}{total_txt} 位 · 已等 {_elapsed_label()}），排到 GPU 后将自动开机并部署，随时可取消。"
+                        )
+                    elif jphase == "waiting_for_gpu":
+                        _emit_once(
+                            f"Radeon 官方排队中（{round_prefix}等待空闲 GPU · 已等 {_elapsed_label()}），排到后自动开机并续接部署，随时可取消。"
+                        )
+                    else:
+                        _emit_once(f"Radeon Cloud 正在分配 48GB GPU 实例（{round_prefix}已等 {_elapsed_label()}），就绪后自动续接…")
+                    last_phase = "starting"
+                    if cancel.wait(5):
+                        raise Stopped("已结束本机等待。")
+                    continue
+
+            if phase == "starting":
+                qpos = (state or {}).get("queue_position")
+                qsize = (state or {}).get("queue_size")
+                if isinstance(qpos, int) and qpos >= 1:
+                    total_txt = f" / {qsize}" if isinstance(qsize, int) and qsize >= qpos else ""
+                    _emit_once(f"Radeon 官方排队中（第 {qpos}{total_txt} 位 · 已等 {_elapsed_label()}），排到 GPU 后自动续接部署…")
+                    last_phase = "starting"
+                elif phase != last_phase:
+                    _emit_once("检测到 Radeon Cloud 48GB 正在开机初始化，待就绪后本机将自动续接…")
+                    last_phase = phase
+                if cancel.wait(5):
+                    raise Stopped("已结束本机等待。")
+                continue
+
+            # 2) Stopped: ALWAYS submit POST /api/notebook/request to join AMD's official queue even when pool is full.
+            if cookies and not manual_fallback:
+                now = time.monotonic()
+                wait_left = retry_sec - (now - last_launch_attempt)
+                if last_launch_attempt > 0 and wait_left > 0:
+                    if cancel.wait(min(wait_left, 5.0)):
+                        raise Stopped("已结束本机等待。")
+                    continue
+
+                last_launch_attempt = now
+                res = radeon_mod.request_radeon_notebook_launch(
+                    cookies,
+                    config=config,
+                    defaults=launch_defaults,
+                )
+                if isinstance(res.get("defaults"), dict):
+                    launch_defaults = res["defaults"]
+                outcome = res.get("outcome")
+                if outcome == "started":
+                    api_errors = 0
+                    retry_attempts = 0
+                    queue_round += 1
+                    active_job_url = res.get("status_url") or None
+                    qpos = res.get("queue_position")
+                    qsize = res.get("queue_size")
+                    if isinstance(qpos, int) and qpos >= 1:
+                        total_txt = f" / {qsize}" if isinstance(qsize, int) and qsize >= qpos else ""
+                        _emit_once(
+                            f"已自动加入 Radeon 官方排队（第 {queue_round} 轮 · 第 {qpos}{total_txt} 位），排到 GPU 后自动开机并部署，无需手动刷新。"
+                        )
+                    else:
+                        _emit_once(
+                            f"已自动提交 Radeon Cloud 开机/排队请求（第 {queue_round} 轮），正在等待云端分配 48GB GPU…"
+                        )
+                    last_phase = "starting"
+                    if cancel.wait(5):
+                        raise Stopped("已结束本机等待。")
+                    continue
+                if outcome == "already_active":
+                    api_errors = 0
+                    _emit_once("检测到 Radeon Cloud 实例已在排队或启动中，正在持续跟踪进度…")
+                    last_phase = "starting"
+                    if cancel.wait(5):
+                        raise Stopped("已结束本机等待。")
+                    continue
+                if outcome == "pool_full":
+                    api_errors = 0
+                    retry_attempts += 1
+                    q_extra = ""
+                    if isinstance(res.get("queue_size"), int) and isinstance(res.get("queue_limit"), int):
+                        q_extra = f"（队列 {res['queue_size']}/{res['queue_limit']}）"
+                    _emit_once(
+                        f"Radeon 资源池及排队席位暂满{q_extra}，已连续尝试 {retry_attempts} 次（累计 {_elapsed_label()}）；后台每 {retry_sec} 秒自动继续抢位排队，随时可点取消。"
+                    )
+                    last_phase = "queue_wait"
+                    if cancel.wait(retry_sec):
+                        raise Stopped("已结束本机等待。")
+                    continue
+                if outcome == "insufficient_credits":
+                    raise Attention("Radeon Cloud 积分不足，无法启动实例，请先补充积分或切换其他节点。")
+                if outcome == "manual_required":
+                    _open_manual(
+                        "Radeon Cloud 当前需要平台人工验证，已打开内置控制台；完成验证并启动后本机每 5 秒自动检测续接。"
+                    )
+                    last_phase = "stopped"
+                    if cancel.wait(5):
+                        raise Stopped("已结束本机等待。")
+                    continue
+                if outcome == "auth_expired":
+                    raise Attention("Radeon Cloud 登录已失效，请前往「算力节点」重新登录后重试。")
+                api_errors += 1
+                if api_errors >= 2:
+                    _open_manual()
+                    last_phase = "stopped"
+                if cancel.wait(5):
+                    raise Stopped("已结束本机等待。")
+                continue
+
+            # 3) Legacy / manual verification fallback (also used when cookies are absent).
+            if phase != last_phase:
+                _open_manual()
+                last_phase = phase
+            if cancel.wait(5):
+                raise Stopped("已结束本机等待。")
+
+    def ssh_service(self, machine, identity, row, emit, cancel):
+        details = ssh_compute.inspect(machine["alias"])
+        if "ssh-" + details["machine"] != row["machine"]:
+            raise Attention("SSH 主机标识已变化，请重新添加该机器。")
+        with self.lock:
+            old = self.data["services"].get(identity, {})
+            port = old.get("port", 20000 + int(identity[3:10], 16) % 30000)
+        spec = dict(
+            kind=row["kind"],
+            port=port,
+            devices=row["devices"],
+            context=row["context"],
+            min_mib=row["min_mib"],
+        )
+        if row["kind"] == "language":
+            models, _, manifests, _ = catalog._runtime_catalog(self.config)
+            model = next(m for m in models if m["id"] == row["model"])
+            spec.update(model=model["alias"], artifact=(manifests or catalog.validate_catalog())[model["id"]])
+        else:
+            spec["comfy"] = image_recovery.COMFY
+        ssh_compute.deploy(machine["alias"], identity, spec, emit, cancel)
+        local = ssh_compute.tunnel(
+            machine["alias"], port, self.path.parent / "tunnels" / (identity + ".json")
+        )
+        base = f"http://127.0.0.1:{local}"
+        return (
+            dict(port=port, ui_url=base)
+            if row["kind"] == "image"
+            else dict(port=port, base_url=base + "/v1", model=spec["model"], api_key="")
+        )
+
+    def verify(self, identity, row, endpoint, cancel):
+        candidate = dict(
+            endpoint,
+            id=identity,
+            kind=row["kind"],
+            title=row["title"],
+            machine=row["machine"],
+            context=row.get("context"),
+            devices=row["devices"],
+            status="verifying",
+        )
+        with self.lock:
+            old = self.data["services"].get(identity)
+            candidate["key"] = old["key"] if old and old.get("key") else "sk-" + secrets.token_urlsafe(32)
+            reserved = set(self.data["services"]) | set(self.inflight) | {identity}
+            reserved.update(
+                s[client_ids.FIELD]
+                for registry in (self.data["services"], self.inflight)
+                for sid, s in registry.items()
+                if sid != identity and client_ids.valid(s.get(client_ids.FIELD))
+            )
+            if row["kind"] == "language":
+                alias = old.get(client_ids.FIELD) if old else None
+                if not client_ids.valid(alias) or alias in reserved:
+                    stem = row.get("client_model_stem")
+                    if not stem:
+                        info = self.client_metadata().get(row.get("model"), {})
+                        stem = client_ids.model_stem(row.get("title") or info.get("name") or row.get("model"), info)
+                    alias = client_ids.allocate(stem, identity, reserved)
+                candidate[client_ids.FIELD] = alias
+            else:
+                preset_id = row.get("model") or ("qwen-image" if row["kind"] == "image" else "webapp")
+                candidate["preset_id"] = preset_id
+                alias = old.get(client_ids.FIELD) if old else None
+                if not client_ids.valid(alias) or alias in reserved:
+                    clean_preset = client_ids.slug(preset_id) or "visual"
+                    if client_ids.valid(clean_preset) and clean_preset not in reserved:
+                        alias = clean_preset
+                    else:
+                        alias = client_ids.allocate(clean_preset, identity, reserved)
+                candidate[client_ids.FIELD] = alias
+            self.inflight[identity] = candidate
+        try:
+            if row["kind"] == "language":
+                import model_capabilities
+                actual_ctx = endpoint.get("actual_context")
+                if isinstance(actual_ctx, int) and actual_ctx >= 1024:
+                    candidate["context"] = actual_ctx
+                meta_info = self.client_metadata().get(row.get("model"), {})
+                cap = model_capabilities.resolve_capabilities(
+                    meta_info,
+                    name_hint=f"{candidate.get('model') or ''} {row.get('model') or ''} {row.get('title') or ''}",
+                )
+                candidate["capabilities"] = cap
+                headers = {"Authorization": "Bearer " + candidate["key"]}
+                with session() as client:
+                    payload = {
+                        "model": candidate[client_ids.FIELD],
+                        "messages": [{"role": "user", "content": "17乘19是多少？只回答数字。"}],
+                        "max_tokens": cap["probe_max_tokens"],
+                        "temperature": 0.1,
+                        "stream": False,
+                    }
+                    model_capabilities.apply_thinking(payload, cap, enable=False)
+                    r = client.post(
+                        self.base + "/chat/completions", headers=headers, json=payload, timeout=180
+                    )
+                    r.raise_for_status()
+                    msg_obj = (r.json().get("choices") or [{}])[0].get("message") or {}
+                    answer_text = str(msg_obj.get("content") or "")
+                    reasoning_text = str(msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "")
+                    if not answer_text.strip() and not reasoning_text.strip():
+                        raise Attention("服务接口返回空响应，连通性校验未通过。")
+            elif row["kind"] == "webapp":
+                self.verify_webapp(endpoint, cancel)
+            else:
+                self.verify_image(endpoint, cancel)
+            if cancel.is_set():
+                raise Stopped("已结束本机等待。")
+        except BaseException:
+            with self.lock:
+                self.inflight.pop(identity, None)
+            raise
+        with self.lock:
+            if cancel.is_set():
+                self.inflight.pop(identity, None)
+                raise Stopped("已结束本机等待。")
+            candidate.update(
+                status="ready",
+                verified_at=stamp(),
+                started_at=round(time.time(), 2),
+                draining=False,
+            )
+            candidate.pop("drain_stop_triggered", None)
+            self.data["services"][identity] = candidate
+            row.update(state="success", service=identity, message="服务已就绪")
+            self.inflight.pop(identity, None)
+            self.save()
+
+    @staticmethod
+    def verify_webapp(endpoint, cancel):
+        bridge_base = endpoint.get("bridge_base") or endpoint.get("ui_url")
+        health_path = endpoint.get("health_path", "/")
+        if not bridge_base:
+            raise Attention("WebApp 缺少本地桥接访问地址。")
+        for _ in range(3):
+            if cancel.is_set():
+                raise Stopped("已结束本机等待。")
+            probe = radeon_apps.probe_webapp(bridge_base, health_path)
+            if probe.get("ready"):
+                return
+            cancel.wait(2)
+        raise Attention(f"WebApp 连通性校验未通过（{bridge_base}{health_path} 未返回正常响应）。")
+
+    def adopt_webapp(self, model_id="radeon-pih3", *, http_client=None):
+        """Adopt an already-running local bridge + Radeon WebApp into AetherHub without restarting it."""
+        adopted = radeon_apps.adopt_running_webapp(self.config, model_id, http_client=http_client)
+        spec = adopted["spec"]
+        identity = self.service_id(
+            {"machine": "radeon", "devices": [], "model": spec["id"], "context": None}
+        )
+        with self.lock:
+            old = self.data["services"].get(identity)
+            reserved = set(self.data["services"]) | set(self.inflight) | {identity}
+            reserved.update(
+                s[client_ids.FIELD]
+                for registry in (self.data["services"], self.inflight)
+                for sid, s in registry.items()
+                if sid != identity and client_ids.valid(s.get(client_ids.FIELD))
+            )
+            clean_preset = client_ids.slug(spec["id"]) or "webapp"
+            alias = old.get(client_ids.FIELD) if old else None
+            if not client_ids.valid(alias) or alias in reserved:
+                alias = clean_preset if (client_ids.valid(clean_preset) and clean_preset not in reserved) else client_ids.allocate(clean_preset, identity, reserved)
+            entry = dict(
+                adopted["endpoint"],
+                id=identity,
+                kind="webapp",
+                preset_id=spec["id"],
+                title=spec["title"],
+                machine="radeon",
+                context=None,
+                devices=[],
+                status="ready",
+                key=old["key"] if old and old.get("key") else "sk-" + secrets.token_urlsafe(32),
+                **{client_ids.FIELD: alias},
+                verified_at=stamp(),
+                started_at=round(time.time(), 2),
+                draining=False,
+            )
+            self.data["services"][identity] = entry
+            self.save()
+        return {"id": identity, "service": copy.deepcopy(entry), "bridge_pid": adopted["bridge_pid"]}
+
+    @staticmethod
+    def verify_image(endpoint, cancel):
+        base = endpoint["ui_url"]
+        recipe = ROOT / "recipes/qwen-image"
+        with session() as client:
+            page = client.get(base + "/", timeout=10)
+            page.raise_for_status()
+            if "html" not in page.headers.get("Content-Type", ""):
+                raise Attention("ComfyUI 网页未就绪。")
+            workflow = (
+                "Qwen_Image_21_A10.json" if endpoint.get("preverified") else "AetherHub-Qwen-Image.json"
+            )
+            response = client.get(base + "/userdata/workflows%2F" + workflow, timeout=12)
+            response.raise_for_status()
+            graph_ui = response.json()
+            if not any(
+                n.get("type") == "UNETLoader"
+                and "qwen_image_2.1_turbo_int8_convrot.safetensors" in n.get("widgets_values", [])
+                for n in graph_ui.get("nodes", [])
+            ):
+                raise Attention("基础工作流未加载目标模型，请检查 ComfyUI 工作流目录。")
+            if endpoint.get("preverified"):
+                return
+            graph = json.loads((recipe / "workflow-api.json").read_text("utf8"))
+            graph["488"]["inputs"]["noise_seed"] = secrets.randbelow(2**50)
+            reply = client.post(base + "/prompt", json={"prompt": graph}, timeout=20)
+            reply.raise_for_status()
+            pid = reply.json()["prompt_id"]
+            deadline = time.monotonic() + 900
+            while time.monotonic() < deadline and not cancel.is_set():
+                result = client.get(base + "/history/" + pid, timeout=15)
+                result.raise_for_status()
+                history = result.json().get(pid, {})
+                if history.get("status", {}).get("status_str") == "error":
+                    raise Attention("ComfyUI 基础工作流执行失败。")
+                for output in history.get("outputs", {}).values():
+                    for image in output.get("images", []):
+                        data = client.get(base + "/view", params=image, timeout=30)
+                        data.raise_for_status()
+                        with Image.open(io.BytesIO(data.content)) as pic:
+                            if (
+                                pic.format == "PNG"
+                                and pic.size == (1024, 1024)
+                                and max(ImageStat.Stat(pic.convert("RGB")).stddev) > 1
+                            ):
+                                return
+                        raise Attention("ComfyUI 返回的图片未通过验证。")
+                cancel.wait(2)
+            if cancel.is_set():
+                raise Stopped("已结束本机等待。")
+            raise Attention("等待 ComfyUI 生成验证图超时。")
+
+    def credentials(self, identity):
+        with self.lock:
+            self._merge_from_disk_locked()
+            s = self.data["services"].get(identity, {}) if isinstance(identity, str) else {}
+            if s.get("status") != "ready" or s.get("kind") not in {"language", "webapp", "image"}:
+                raise Attention("该服务尚未就绪。")
+            if not s.get("key"):
+                s["key"] = "sk-" + secrets.token_urlsafe(32)
+                self.save()
+            return dict(
+                base_url=self.base,
+                model=self._service_model_id(s),
+                api_key=s["key"],
+                gateway_key=self.data["gateway_key"],
+            )
+
+    def get_ready_service(self, identity):
+        with self.lock:
+            self._merge_from_disk_locked()
+            s = self.data["services"].get(identity)
+            if not s or s.get("status") != "ready" or s.get("kind") != "language":
+                return None
+            return dict(s)
+
+    def authorize(self, key):
+        """Authorize either the Master Gateway Key (all ready language + visual models) or a single-service key."""
+        if not isinstance(key, str) or not key or not key.isascii():
+            return None
+        with self.lock:
+            self._merge_from_disk_locked()
+            master = self.data.get("gateway_key")
+            if isinstance(master, str) and master and master.isascii() and secrets.compare_digest(key, master):
+                services = [
+                    dict(s)
+                    for s in self.data["services"].values()
+                    if s.get("kind") == "language" and s.get("status") == "ready"
+                ]
+                visual_services = [
+                    dict(s)
+                    for s in self.data["services"].values()
+                    if s.get("kind") in {"webapp", "image"} and s.get("status") == "ready"
+                ]
+                return {"scope": "master", "services": services, "visual_services": visual_services}
+            matched = {}
+            for registry in (self.inflight, self.data["services"]):
+                for identity, s in registry.items():
+                    stored = s.get("key")
+                    if (
+                        s.get("id") == identity
+                        and s.get("kind") in {"language", "webapp", "image"}
+                        and s.get("status") in {"ready", "verifying"}
+                        and isinstance(stored, str)
+                        and stored
+                        and stored.isascii()
+                        and secrets.compare_digest(key, stored)
+                    ):
+                        matched.setdefault(identity, s)
+            if len(matched) == 1:
+                svc = dict(next(iter(matched.values())))
+                return {"scope": "single", "service": svc}
+            return None
+
+    def find_service_row(self, identity):
+        for batch in self.data["batches"].values():
+            for row in batch["rows"]:
+                if row.get("service") == identity:
+                    return row
+        return None
+
+    def stop_service(self, config, emit, cancel):
+        identity = config["release_task"]["service"]
+        with self.lock:
+            self._merge_from_disk_locked()
+            raw_service = self.data["services"].get(identity)
+            if not raw_service:
+                raise Attention("未找到该服务记录。")
+            service = dict(raw_service)
+            machine = self.data["machines"].get(service["machine"])
+            row = self.find_service_row(identity)
+        if service["machine"] == "local-gpu":
+            local_compute.stop_local_service(config, identity, service, emit, cancel)
+        elif service.get("kind") == "webapp" and service.get("machine") == "radeon":
+            radeon_apps.stop_radeon_webapp(config, service, emit, cancel)
+        elif service.get("kind") == "webapp" and service.get("machine") == "colab-a100":
+            colab_apps.stop_colab_webapp(config, service, emit, cancel)
+        elif machine:
+            ssh_compute.remote(
+                machine["alias"],
+                "from pathlib import Path\nimport subprocess,sys\np=Path.home()/'.local/share/aetherhub'/"
+                + repr(identity)
+                + "\nsubprocess.run([sys.executable,str(p/'release_worker.py'),'stop'],check=True)\nprint('true')",
+            )
+            ssh_compute.close_tunnel(self.path.parent / "tunnels" / (identity + ".json"))
+        else:
+            sel = service.get("selection")
+            if row is None and not isinstance(sel, dict) and service.get("kind") != "image":
+                raise Attention("缺少该服务的部署批次信息，无法定位远端停止目标。")
+            import managed_services
+            import service_lifecycle
+
+            if service.get("kind") == "image" or (row and row.get("kind") == "image"):
+                record = managed_services.image_record(config)
+            else:
+                target_sel = (
+                    dict(provider=row["machine"], model=row["model"], context=row["context"])
+                    if row is not None
+                    else dict(sel)
+                )
+                record = managed_services.language_record(config, target_sel)
+                if service.get("connection_file") and not Path(record.get("connection_file", "")).is_file():
+                    record["connection_file"] = service["connection_file"]
+            service_lifecycle.stop_model(config, record, emit, cancel)
+            service_lifecycle.stop_bridges(config, record)
+            managed_services.set_state(config, record, "stopped")
+        with self.lock:
+            if identity in self.data["services"]:
+                self.data["services"][identity]["status"] = "stopped"
+            for batch in self.data["batches"].values():
+                for item in batch["rows"]:
+                    if item.get("service") == identity:
+                        item.update(state="stopped", message="服务已停止，权重保留")
+            self.save()
+        return {"stopped": True}

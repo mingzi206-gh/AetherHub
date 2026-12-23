@@ -1,0 +1,5 @@
+qwen_image_21:
+  base_path: /mnt/workspace/qwen-image-21/models
+  diffusion_models: diffusion_models
+  text_encoders: text_encoders
+  vae: vae
