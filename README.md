@@ -105,8 +105,8 @@ docker compose up -d --build
 | :--- | :--- | :--- |
 | **AMD Radeon Cloud (48GB)** | **官方一次性设备授权链接 (RCC · 免 Cookie)** | `aetherhub auth radeon`（Agent 非交互两步：`--start` 后 `--poll <TX_ID>`） |
 | **魔搭 ModelScope (24G / 192G)** | **零隧道对话扫码 (`--qr`)** / 远程登录窗 (`--web`) / `.ahauth` 同步 | 纯 Muse（免隧道免改权限）：`aetherhub auth modelscope --qr --start`（生成二维码 PNG，扫完自动落盘，过期跑 `--refresh`）<br>跨设备同步：`aetherhub sync-import sync.ahauth --passcode XXXX-XXXX` |
-| **Google Colab 多账号池** | **非交互 OAuth 两步授权** | `aetherhub auth colab --start` → `aetherhub auth colab --code <授权码>` |
-| **Kaggle 双 T4** | **非交互凭据写入 (`0600`)** | `echo "<KEY>" \| aetherhub auth kaggle --username <USER> --key-stdin` |
+| **Google Colab 多账号池** | **官方两步 OAuth 链接授权** | `uvx --with google-colab-cli aetherhub auth colab --start` → `--code <授权码>` |
+| **Kaggle 双 T4** | **官方两步 OAuth 链接授权**（或 `kaggle.json`） | `uvx --with kaggle aetherhub auth kaggle --start` → `--code <验证码>`（也支持 `--key-file kaggle.json`） |
 
 > **为什么魔搭提供「远程登录窗 + `.ahauth` 加密同步」双通道？** 魔搭未公开官方设备授权 API 且 `m_session_id` 为 `HttpOnly` 无法由页面脚本读取。纯 Meta Muse / 手机用户可直接运行 `aetherhub auth modelscope --web --tunnel --start`（首次按需在 `~/.aetherhub/pw-venv` 免 root 准备独立 Chromium，严格锁定魔搭/阿里云登录域名白名单，扫完二维码捕获 `m_session_id` 后毫秒级销毁浏览器与临时隧道）；已有电脑桌面端的用户也可使用 5 分钟临时隧道配对（`aetherhub pair --tunnel`）或离线加密 `.ahauth` 同步包（PBKDF2-HMAC-SHA256 + Encrypt-then-MAC，零明文）。仍保留 `cat cookie.txt | aetherhub login modelscope --cookie-stdin` 作为高级备用通道。
 

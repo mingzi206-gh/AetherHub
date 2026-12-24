@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aetherhub"
-version = "0.2.2"
+version = "0.2.3"
 description = "Cross-platform AI compute orchestrator, universal multi-engine model deployer (llama.cpp, Strata, vLLM), unified OpenAI/Anthropic/Responses /v1 gateway, and local MCP server."
 readme = "README_EN.md"
 license = {text = "Apache-2.0"}
@@ -39,7 +39,7 @@ kaggle = [
   "kaggle>=2.2.5,<3",
 ]
 colab = [
-  "colab-cli",
+  "google-colab-cli>=0.7.5; python_version >= '3.12'",
   "google-auth>=2.25",
   "google-auth-oauthlib>=1.2",
 ]

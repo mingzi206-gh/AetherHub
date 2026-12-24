@@ -1246,7 +1246,13 @@ def _cli_doctor(config, data_dir, *, as_json=False):
     radeon_rcc_ok = radeon_rcc.has_rcc_credential(config, root=data_path)
     radeon_cookie_ok = secret_store(config, 'radeon').path.is_file()
     ms_cookie_ok = secret_store(config, 'modelscope').path.is_file()
-    kaggle_ok = (Path.home() / '.kaggle' / 'kaggle.json').is_file() or bool(os.environ.get('KAGGLE_API_TOKEN'))
+    kaggle_dir = Path.home() / '.kaggle'
+    kaggle_ok = (
+        (kaggle_dir / 'kaggle.json').is_file()
+        or (kaggle_dir / 'oauth.json').is_file()
+        or (kaggle_dir / 'access_token').is_file()
+        or any(kaggle_dir.glob('*oauth*.json')) if kaggle_dir.is_dir() else False
+    ) or bool(os.environ.get('KAGGLE_API_TOKEN'))
     colab_dir = Path.home() / '.config' / 'colab-cli'
     colab_tokens = sorted(p.name for p in colab_dir.glob('token*.json')) if colab_dir.is_dir() else []
 
@@ -1302,7 +1308,7 @@ def _cli_doctor(config, data_dir, *, as_json=False):
     print(f"    - Radeon Cloud : {report['auth']['radeon']}  (recommended headless: aetherhub auth radeon)")
     print(f"    - ModelScope   : {report['auth']['modelscope']}  (zero-tunnel QR: aetherhub auth modelscope --qr --start)")
     print(f"    - Google Colab : {report['auth']['colab']}  (headless: aetherhub auth colab --start)")
-    print(f"    - Kaggle       : {report['auth']['kaggle']}  (headless: aetherhub auth kaggle --username <user> --key-stdin)")
+    print(f"    - Kaggle       : {report['auth']['kaggle']}  (headless OAuth: aetherhub auth kaggle --start)")
     print('  MCP snippet (Claude Code / Cursor / Codex / Meta Muse):')
     print(json.dumps(report['mcp_config'], ensure_ascii=False, indent=2))
     return 0 if report['ok'] else 1
@@ -1450,14 +1456,40 @@ def _cli_auth(config, target, args, data_dir):
         return 0
 
     if provider == 'kaggle':
+        if args.code:
+            res = auth_sync.finish_kaggle_headless_oauth(config, args.code, root=data_dir)
+            print(json.dumps({'ok': True, 'provider': 'kaggle', **res}, ensure_ascii=False, indent=2))
+            return 0
+        if args.start or (not args.username and not args.key_file and not args.key_stdin):
+            res = auth_sync.start_kaggle_headless_oauth(config, root=data_dir)
+            print(json.dumps({'ok': True, 'provider': 'kaggle', **res}, ensure_ascii=False, indent=2))
+            return 0
         username = str(args.username or '').strip()
         key = ''
         if args.key_file:
-            key = Path(args.key_file).read_text(encoding='utf8').strip()
+            raw_kf = Path(args.key_file).read_text(encoding='utf8').strip()
+            try:
+                parsed_kf = json.loads(raw_kf)
+                if isinstance(parsed_kf, dict) and parsed_kf.get('key'):
+                    username = username or str(parsed_kf.get('username') or '').strip()
+                    key = str(parsed_kf['key']).strip()
+                else:
+                    key = raw_kf
+            except ValueError:
+                key = raw_kf
         elif args.key_stdin:
-            key = sys.stdin.read().strip()
+            raw_ks = sys.stdin.read().strip()
+            try:
+                parsed_ks = json.loads(raw_ks)
+                if isinstance(parsed_ks, dict) and parsed_ks.get('key'):
+                    username = username or str(parsed_ks.get('username') or '').strip()
+                    key = str(parsed_ks['key']).strip()
+                else:
+                    key = raw_ks
+            except ValueError:
+                key = raw_ks
         if not username or not key:
-            print('Usage: aetherhub auth kaggle --username <user> --key-stdin (or --key-file <path>)', file=sys.stderr)
+            print('Usage: aetherhub auth kaggle --start (official OAuth) OR --key-file kaggle.json OR --username <user> --key-stdin', file=sys.stderr)
             return 2
         res = auth_sync.configure_kaggle_headless(username=username, api_key=key)
         print(json.dumps({'ok': True, 'provider': 'kaggle', **res}, ensure_ascii=False, indent=2))

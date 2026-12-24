@@ -67,7 +67,7 @@ def ensure_cache(path, url, expected, emit, *, proxy=None):
 _SECRET_LINE_RE = re.compile(
     r'(Bearer\s+[A-Za-z0-9._~+/=-]+|sk-[A-Za-z0-9._~+/=-]{8,}|'
     r'(?:token|api[_-]?key|password|secret|cookie)[=:]\s*[^\s,;]+|'
-    r'https?://[^\s"\'<>]*(?:trycloudflare\.com|pinggy\.link|pinggy\.io|lhr\.life)[^\s"\'<>]*)',
+    r'https?://[^\s"\'<>]*(?:trycloudflare\.com|pinggy(?:-free)?\.link|lhr\.life)[^\s"\'<>]*)',
     re.IGNORECASE,
 )
 

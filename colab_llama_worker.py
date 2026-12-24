@@ -82,7 +82,7 @@ PORT_NUM = int(BASE.rsplit(':', 1)[-1])
 CF_LOG = Path({repr(str(cf_log))})
 CF_URL = Path({repr(str(cf_url_file))})
 CF_RE = re.compile(r'https://[a-z0-9-]+\\.trycloudflare\\.com')
-PINGGY_RE = re.compile(r'https://[a-z0-9-]+\\.[a-z0-9.-]*pinggy\\.(?:link|io)')
+PINGGY_RE = re.compile(r'https://[a-z0-9-]+\\.[a-z0-9.-]*pinggy(?:-free)?\\.link')
 LHR_RE = re.compile(r'https://[a-z0-9-]+\\.lhr\\.life')
 
 
@@ -564,7 +564,7 @@ def main():
         tunnel_proc = _start_tunnel_watchdog(cf_bin, base, cf_log, cf_url_file)
 
         tunnel_url = ''
-        url_re = re.compile(r'https://[a-z0-9.-]+\.(?:trycloudflare\.com|pinggy\.link|pinggy\.io|lhr\.life)')
+        url_re = re.compile(r'https://[a-z0-9.-]+\.(?:trycloudflare\.com|pinggy(?:-free)?\.link|lhr\.life)')
         for _ in range(95):
             if tunnel_proc.poll() is not None:
                 raise RuntimeError('tunnel watchdog exited unexpectedly; inspect cloudflared.log')

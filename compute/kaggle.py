@@ -33,6 +33,10 @@ def _check_cancel(cancel, message='已取消后续模型接入操作。'):
 
 
 def kaggle_api(config):
+    import os
+    ssl_ca = os.environ.get('SSL_CERT_FILE', '').strip()
+    if ssl_ca and Path(ssl_ca).is_file() and not os.environ.get('REQUESTS_CA_BUNDLE'):
+        os.environ['REQUESTS_CA_BUNDLE'] = ssl_ca
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         try:
             from kaggle.api.kaggle_api_extended import KaggleApi

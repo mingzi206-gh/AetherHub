@@ -25,7 +25,7 @@ from gateway import Attention, has_explicit_env_proxy, session as gateway_sessio
 
 CF_RE = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com')
 LHR_RE = re.compile(r'https://[a-z0-9-]+\.lhr\.life')
-PINGGY_RE = re.compile(r'https://[a-z0-9-]+\.[a-z0-9.-]*pinggy\.(?:link|io)')
+PINGGY_RE = re.compile(r'https://[a-z0-9-]+\.[a-z0-9.-]*pinggy(?:-free)?\.link')
 
 _CF_RELEASE_URLS = {
     ('linux', 'x86_64'): 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64',

@@ -358,58 +358,185 @@ def configure_kaggle_headless(username: str, api_key: str, *, home_dir: Path | N
     return {'ok': True, 'provider': 'kaggle', 'username': user, 'path': str(k_path)}
 
 
-def start_colab_headless_oauth(config, *, account_label: str = 'account1', root=ROOT) -> dict[str, Any]:
-    """Generate a non-interactive Google OAuth URL for Colab (compatible with headless SSH / Meta Muse)."""
-    label = re.sub(r'[^a-zA-Z0-9._-]', '', str(account_label or 'account1').strip())[:32] or 'account1'
-    # Try to read official colab-cli client_id/secret if installed
-    client_id = ''
-    client_secret = ''
-    scopes = ['profile', 'email', 'https://www.googleapis.com/auth/colaboratory']
-    try:
-        from colab_cli.core import config as _cc_cfg  # type: ignore
-        client_id = str(getattr(_cc_cfg, 'CLIENT_ID', '') or '')
-        client_secret = str(getattr(_cc_cfg, 'CLIENT_SECRET', '') or '')
-    except Exception:
-        pass
-    if not client_id:
-        try:
-            import colab_cli.client as _cc_cli  # type: ignore
-            client_id = str(getattr(_cc_cli, 'CLIENT_ID', '') or '')
-            client_secret = str(getattr(_cc_cli, 'CLIENT_SECRET', '') or '')
-        except Exception:
-            pass
-    if not client_id:
-        raise Attention('当前环境未安装 colab-cli，请先执行 `pip install "aetherhub[colab]"` 后再发起 Colab 无头授权。')
+def _bridge_ssl_ca_env() -> None:
+    """Ensure requests-based third-party SDKs (kaggle, google-auth) trust sandbox SSL_CERT_FILE MITM CAs."""
+    ssl_ca = os.environ.get('SSL_CERT_FILE', '').strip()
+    if ssl_ca and Path(ssl_ca).is_file() and not os.environ.get('REQUESTS_CA_BUNDLE'):
+        os.environ['REQUESTS_CA_BUNDLE'] = ssl_ca
 
-    verifier = secrets.token_urlsafe(48)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode('ascii')).digest()).rstrip(b'=').decode('ascii')
-    state = secrets.token_urlsafe(24)
-    redirect_uri = 'urn:ietf:wg:oauth:2.0:oob'
-    params = {
-        'client_id': client_id,
-        'redirect_uri': redirect_uri,
-        'response_type': 'code',
-        'scope': ' '.join(scopes),
-        'access_type': 'offline',
-        'prompt': 'consent',
-        'state': state,
-        'code_challenge': challenge,
-        'code_challenge_method': 'S256',
-    }
-    auth_url = 'https://accounts.google.com/o/oauth2/v2/auth?' + urlencode(params)
-    pending_path = _data_root(config, root) / 'private' / 'colab-oauth-pending.json'
+
+def start_kaggle_headless_oauth(config, *, root=ROOT) -> dict[str, Any]:
+    """Non-interactive Step 1 for Kaggle official OAuth (returns clickable auth URL without blocking on input())."""
+    _bridge_ssl_ca_env()
+    try:
+        from kaggle.api.kaggle_api_extended import KaggleApi, KaggleOAuth  # type: ignore
+    except Exception as exc:
+        raise Attention(
+            '当前环境未安装 kaggle SDK，请先执行 `pip install "aetherhub[kaggle]"` 或 `uvx --with kaggle aetherhub auth kaggle --start`。'
+        ) from exc
+
+    scopes = ['resources.admin:*']
+    api = KaggleApi()
+    with api.build_kaggle_client() as kaggle_client:
+        http_client = kaggle_client.http_client()
+        redirect_uri = http_client.get_oauth_default_redirect_url()
+        oauth_state = KaggleOAuth.OAuthState()
+        auth_url = http_client.build_start_oauth_url(
+            client_id=KaggleOAuth.OAUTH_CLIENT_ID,
+            redirect_uri=redirect_uri,
+            scope=scopes,
+            state=oauth_state.state,
+            code_challenge=oauth_state.code_challenge,
+        )
+
+    pending_path = _data_root(config, root) / 'private' / 'kaggle-oauth-pending.json'
     atomic_json(pending_path, {
-        'account_label': label,
-        'state': state,
-        'code_verifier': verifier,
-        'redirect_uri': redirect_uri,
-        'client_id': client_id,
-        'client_secret': client_secret,
+        'state': oauth_state.state,
+        'code_verifier': oauth_state.code_verifier,
+        'code_challenge': oauth_state.code_challenge,
+        'scopes': scopes,
         'created_at': int(time.time()),
     })
     _chmod_private(pending_path)
     return {
         'status': 'authorization_required',
+        'provider': 'kaggle',
+        'auth_url': auth_url,
+        'message': '请在浏览器打开 Kaggle 授权链接并确认，复制页面给出的 verification code 后运行 `aetherhub auth kaggle --code <验证码>`。',
+    }
+
+
+def finish_kaggle_headless_oauth(config, auth_code: str, *, root=ROOT) -> dict[str, Any]:
+    """Non-interactive Step 2 for Kaggle official OAuth: exchange verification code and persist credentials."""
+    code = str(auth_code or '').strip()
+    if not code:
+        raise Attention('请提供 Kaggle 授权页返回的 verification code。')
+    pending_path = _data_root(config, root) / 'private' / 'kaggle-oauth-pending.json'
+    if not pending_path.is_file():
+        raise Attention('未找到待完成的 Kaggle 授权会话，请先运行 `aetherhub auth kaggle --start`。')
+    pending = json.loads(pending_path.read_text(encoding='utf8'))
+    _bridge_ssl_ca_env()
+    try:
+        from kaggle.api.kaggle_api_extended import KaggleApi, KaggleOAuth  # type: ignore
+    except Exception as exc:
+        raise Attention(
+            '当前环境未安装 kaggle SDK，请先执行 `pip install "aetherhub[kaggle]"` 或 `uvx --with kaggle aetherhub auth kaggle --code <验证码>`。'
+        ) from exc
+
+    scopes = list(pending.get('scopes') or ['resources.admin:*'])
+    oauth_state = KaggleOAuth.OAuthState()
+    oauth_state.state = str(pending.get('state') or '')
+    oauth_state.code_verifier = str(pending.get('code_verifier') or '')
+    oauth_state.code_challenge = str(pending.get('code_challenge') or '')
+
+    api = KaggleApi()
+    try:
+        with api.build_kaggle_client() as kaggle_client:
+            oauth = KaggleOAuth(client=kaggle_client)
+            oauth._exchange_oauth_token(code, scopes, oauth_state)
+            creds = oauth._creds
+            if creds is None:
+                raise Attention('Kaggle OAuth 未返回有效凭据，请重新生成授权链接。')
+            username = oauth._ensure_creds_valid(creds)
+            creds.save()
+    except Attention:
+        raise
+    except Exception as exc:
+        raise Attention(f'Kaggle OAuth 验证码换取令牌失败（可能已过期）：{exc}') from exc
+
+    pending_path.unlink(missing_ok=True)
+    return {
+        'ok': True,
+        'provider': 'kaggle',
+        'via': 'kaggle_oauth',
+        'username': username,
+        'message': f'Kaggle 账号 [{username}] 官方 OAuth 授权已完成并落盘。',
+    }
+
+
+def _load_google_colab_oauth_config() -> tuple[dict[str, Any], list[str], str]:
+    """Load official OAuth client config, scopes, and remote redirect URI from `google-colab-cli` (`colab_cli`)."""
+    from importlib import resources
+
+    try:
+        cfg_res = resources.files('colab_cli').joinpath('oauth_config.json')
+    except Exception as exc:
+        raise Attention(
+            '当前环境未安装官方 google-colab-cli（注意 PyPI 包名为 `google-colab-cli`，不是旧版 `colab-cli`）。'
+            '请执行 `pip install "aetherhub[colab]"` 或 `uvx --with google-colab-cli aetherhub auth colab --start`。'
+        ) from exc
+
+    if not cfg_res.is_file():
+        raise Attention(
+            '检测到非官方 `colab-cli` 包（缺少 `oauth_config.json`）。'
+            '请安装官方包 `google-colab-cli`：`pip install "aetherhub[colab]"` 或 `uvx --with google-colab-cli aetherhub auth colab --start`。'
+        )
+    client_config = json.loads(cfg_res.read_text(encoding='utf8'))
+    try:
+        from colab_cli.auth import PUBLIC_SCOPES, REMOTE_REDIRECT_URI  # type: ignore
+        scopes = list(dict.fromkeys([*PUBLIC_SCOPES, 'https://www.googleapis.com/auth/drive.file']))
+        redirect_uri = str(REMOTE_REDIRECT_URI)
+    except Exception:
+        scopes = ['profile', 'email', 'https://www.googleapis.com/auth/colaboratory', 'https://www.googleapis.com/auth/drive.file']
+        redirect_uri = 'https://colab.research.google.com/tun/m/auth-callback'
+    return client_config, scopes, redirect_uri
+
+
+def start_colab_headless_oauth(config, *, account_label: str = 'account1', root=ROOT) -> dict[str, Any]:
+    """Generate a non-interactive Google OAuth URL for Colab using official `google-colab-cli` (works in headless SSH / Meta Muse)."""
+    label = re.sub(r'[^a-zA-Z0-9._-]', '', str(account_label or 'account1').strip())[:32] or 'account1'
+    client_config, scopes, redirect_uri = _load_google_colab_oauth_config()
+
+    installed = client_config.get('installed') or client_config.get('web') or client_config
+    client_id = str(installed.get('client_id') or '').strip()
+    client_secret = str(installed.get('client_secret') or '').strip()
+    token_uri = str(installed.get('token_uri') or 'https://oauth2.googleapis.com/token').strip()
+    auth_uri = str(installed.get('auth_uri') or 'https://accounts.google.com/o/oauth2/v2/auth').strip()
+    if not client_id:
+        raise Attention('google-colab-cli 的 oauth_config.json 缺少 client_id。')
+
+    # Prefer official InstalledAppFlow when available so PKCE & remote token_usage params match Colab exactly.
+    code_verifier = ''
+    auth_url = ''
+    try:
+        from colab_cli.auth import InstalledAppFlow  # type: ignore
+        flow = InstalledAppFlow.from_client_config(client_config, scopes=scopes)
+        flow.redirect_uri = redirect_uri
+        auth_url, _ = flow.authorization_url(access_type='offline', prompt='consent', token_usage='remote')
+        code_verifier = str(getattr(flow, 'code_verifier', '') or '')
+    except Exception:
+        code_verifier = secrets.token_urlsafe(48)
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode('ascii')).digest()).rstrip(b'=').decode('ascii')
+        state = secrets.token_urlsafe(24)
+        params = {
+            'client_id': client_id,
+            'redirect_uri': redirect_uri,
+            'response_type': 'code',
+            'scope': ' '.join(scopes),
+            'access_type': 'offline',
+            'prompt': 'consent',
+            'token_usage': 'remote',
+            'state': state,
+            'code_challenge': challenge,
+            'code_challenge_method': 'S256',
+        }
+        auth_url = auth_uri + '?' + urlencode(params)
+
+    pending_path = _data_root(config, root) / 'private' / 'colab-oauth-pending.json'
+    atomic_json(pending_path, {
+        'account_label': label,
+        'code_verifier': code_verifier,
+        'redirect_uri': redirect_uri,
+        'client_id': client_id,
+        'client_secret': client_secret,
+        'token_uri': token_uri,
+        'scopes': scopes,
+        'created_at': int(time.time()),
+    })
+    _chmod_private(pending_path)
+    return {
+        'status': 'authorization_required',
+        'provider': 'colab',
         'account_label': label,
         'auth_url': auth_url,
         'message': '请在浏览器打开授权链接登录 Google，复制页面给出的授权码后运行 `aetherhub auth colab --code <授权码>`。',
@@ -417,7 +544,7 @@ def start_colab_headless_oauth(config, *, account_label: str = 'account1', root=
 
 
 def finish_colab_headless_oauth(config, auth_code: str, *, root=ROOT, session_factory=session) -> dict[str, Any]:
-    """Exchange a Google OAuth authorization code and save ~/.config/colab-cli/token.<label>.json."""
+    """Exchange a Google OAuth authorization code and save ~/.config/colab-cli/token.<label>.json (proxy/MITM-aware)."""
     code = str(auth_code or '').strip()
     if not code:
         raise Attention('请提供 Google 授权页返回的授权码。')
@@ -425,25 +552,31 @@ def finish_colab_headless_oauth(config, auth_code: str, *, root=ROOT, session_fa
     if not pending_path.is_file():
         raise Attention('未找到待完成的 Colab 授权会话，请先运行 `aetherhub auth colab --start`。')
     pending = json.loads(pending_path.read_text(encoding='utf8'))
+    form_data = {
+        'code': code,
+        'client_id': pending['client_id'],
+        'client_secret': pending.get('client_secret', ''),
+        'redirect_uri': pending['redirect_uri'],
+        'grant_type': 'authorization_code',
+    }
+    if pending.get('code_verifier'):
+        form_data['code_verifier'] = pending['code_verifier']
+
     client = session_factory()
     try:
         r = client.post(
-            'https://oauth2.googleapis.com/token',
-            data={
-                'code': code,
-                'client_id': pending['client_id'],
-                'client_secret': pending.get('client_secret', ''),
-                'redirect_uri': pending['redirect_uri'],
-                'grant_type': 'authorization_code',
-                'code_verifier': pending['code_verifier'],
-            },
-            timeout=20,
+            pending.get('token_uri') or 'https://oauth2.googleapis.com/token',
+            data=form_data,
+            timeout=25,
         )
         if not r.ok:
             raise Attention(f'换取 Colab Google 令牌失败（HTTP {r.status_code}），请重新生成授权链接。')
         tok = r.json()
     finally:
         client.close()
+    if not tok.get('refresh_token'):
+        raise Attention('Google 未返回 refresh_token，请确认在授权页勾选允许并重新生成链接。')
+
     label = pending.get('account_label') or 'account1'
     out_dir = Path.home() / '.config' / 'colab-cli'
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -451,10 +584,10 @@ def finish_colab_headless_oauth(config, auth_code: str, *, root=ROOT, session_fa
     atomic_json(out_path, {
         'token': tok.get('access_token'),
         'refresh_token': tok.get('refresh_token'),
-        'token_uri': 'https://oauth2.googleapis.com/token',
+        'token_uri': pending.get('token_uri') or 'https://oauth2.googleapis.com/token',
         'client_id': pending['client_id'],
         'client_secret': pending.get('client_secret', ''),
-        'scopes': ['profile', 'email', 'https://www.googleapis.com/auth/colaboratory'],
+        'scopes': list(pending.get('scopes') or ['profile', 'email', 'https://www.googleapis.com/auth/colaboratory']),
     })
     _chmod_private(out_path)
     pending_path.unlink(missing_ok=True)
