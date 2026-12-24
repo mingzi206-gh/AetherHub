@@ -93,6 +93,11 @@ export function ComputeView({
   const [cookieText, setCookieText] = useState('');
   const [cookieBusy, setCookieBusy] = useState(false);
 
+  // ModelScope official Access Token login modal (zero-F12, zero-captcha, auto-refresh)
+  const [msTokenModalOpen, setMsTokenModalOpen] = useState(false);
+  const [msTokenText, setMsTokenText] = useState('');
+  const [msTokenBusy, setMsTokenBusy] = useState(false);
+
   // Radeon official RCC device-link authorization modal (cookie-free)
   const [rccModalOpen, setRccModalOpen] = useState(false);
   const [rccBusy, setRccBusy] = useState(false);
@@ -1177,7 +1182,9 @@ export function ComputeView({
                         ? `已登录 ${readyCount}/${accounts.length}`
                         : snap?.auth_mode === 'rcc' && loginInfo.tone === 'ok'
                           ? '已登录 · RCC'
-                          : loginInfo.text}
+                          : snap?.auth_mode === 'token' && loginInfo.tone === 'ok'
+                            ? '已登录 · Token'
+                            : loginInfo.text}
                     </span>
                     <span
                       className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
@@ -1354,23 +1361,27 @@ export function ComputeView({
                     <>
                       <button
                         type="button"
-                        disabled={loginBusy === 'modelscope'}
-                        onClick={() => void triggerLogin('modelscope')}
-                        className={`rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors disabled:opacity-45 ${
+                        onClick={() => {
+                          setMsTokenText('');
+                          setMsTokenModalOpen(true);
+                        }}
+                        className={`rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors ${
                           snap?.login === 'ready'
                             ? 'border-[#E6E8EC] bg-[#FAFAFA] text-[#4A4E5A] hover:border-[#111113] hover:text-[#111113]'
                             : 'border-[#111113] bg-[#111113] text-white hover:bg-neutral-800'
                         }`}
+                        title="推荐：粘贴魔搭官方 Access Token（免 F12、免滑块、过期自动续登）"
                       >
-                        {loginBusy === 'modelscope' ? '验证中…' : snap?.login === 'ready' ? '重新登录' : '登录'}
+                        {snap?.login === 'ready' ? 'Token 续授' : 'Token 登录'}
                       </button>
                       <button
                         type="button"
-                        onClick={() => void startRemoteBrowserLogin('modelscope')}
-                        className="rounded-lg border border-[#E6E8EC] bg-white px-2 py-1 text-[11.5px] text-[#3F434D] hover:border-[#111113] hover:text-[#111113]"
-                        title="适用于无头 Linux / Meta Muse：生成 5 分钟一次性远程登录网页，扫码登录后自动保存并销毁"
+                        disabled={loginBusy === 'modelscope'}
+                        onClick={() => void triggerLogin('modelscope')}
+                        className="rounded-lg border border-[#E6E8EC] bg-white px-2 py-1 text-[11.5px] text-[#646873] hover:border-[#111113] hover:text-[#111113] disabled:opacity-45"
+                        title="桌面内置窗口登录"
                       >
-                        远程登录窗
+                        {loginBusy === 'modelscope' ? '验证中…' : '窗口登录'}
                       </button>
                       <button
                         type="button"
@@ -1711,6 +1722,110 @@ export function ComputeView({
           </form>
         </div>
       )}
+      {/* ModelScope Official Access Token Login Modal */}
+      {msTokenModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+          onClick={() => !msTokenBusy && setMsTokenModalOpen(false)}
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!msTokenText.trim() || msTokenBusy) return;
+              setMsTokenBusy(true);
+              try {
+                const res = await apiRequest<{ authenticated?: boolean; message?: string }>(
+                  '/api/compute/login/modelscope',
+                  { body: { access_token: msTokenText.trim() } },
+                );
+                onNotify(res.message || '魔搭官方 Token 登录成功（已开启过期自动续登）');
+                setMsTokenModalOpen(false);
+                setMsTokenText('');
+                await onRefreshPlatforms(true);
+                await onRefreshState();
+              } catch (err) {
+                onNotify((err as Error).message, 'error');
+              } finally {
+                setMsTokenBusy(false);
+              }
+            }}
+            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-[#E2E5EA] bg-white p-6 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-[#111113]" />
+                <h3 className="text-[15px] font-semibold text-[#111113]">魔搭 ModelScope · 官方 Token 登录</h3>
+              </div>
+              <button
+                type="button"
+                disabled={msTokenBusy}
+                onClick={() => setMsTokenModalOpen(false)}
+                className="text-[#646873] hover:text-[#111113]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-[12.5px] leading-relaxed text-[#646873]">
+              免 F12 抓 Cookie、免滑块验证：使用魔搭官方访问令牌自动换取 Notebook 会话并本地安全保存，会话过期时自动无感续登（同时覆盖 NVIDIA 24G 与 AMD 192G）。
+            </p>
+            <div className="flex items-center justify-between rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] px-3.5 py-2.5 text-[12px]">
+              <span className="text-[#3F434D]">第 1 步：前往魔搭访问令牌页复制令牌</span>
+              <button
+                type="button"
+                onClick={() => openExternalUrl('https://modelscope.cn/my/access/token')}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#111113] hover:border-[#111113]"
+              >
+                打开令牌页
+                <ExternalLink className="h-3 w-3" />
+              </button>
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-[12px] font-medium text-[#3F434D]">第 2 步：粘贴魔搭访问令牌 (Access Token)</label>
+              <input
+                type="password"
+                required
+                autoFocus
+                value={msTokenText}
+                onChange={(e) => setMsTokenText(e.target.value)}
+                placeholder="粘贴 ms-... 或魔搭访问令牌"
+                className="w-full rounded-lg border border-[#DCDFE5] px-3 py-2 font-mono text-[12.5px] outline-none focus:border-[#111113]"
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                disabled={msTokenBusy}
+                onClick={() => {
+                  setMsTokenModalOpen(false);
+                  void startRemoteBrowserLogin('modelscope');
+                }}
+                className="text-[11.5px] text-[#646873] hover:text-[#111113] underline underline-offset-2"
+              >
+                改用远程登录窗
+              </button>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={msTokenBusy}
+                  onClick={() => setMsTokenModalOpen(false)}
+                  className="rounded-lg border border-[#E2E5EA] px-3.5 py-2 text-[12.5px] font-medium text-[#4A4E5A]"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={msTokenBusy || !msTokenText.trim()}
+                  className="rounded-lg bg-[#111113] px-4 py-2 text-[12.5px] font-medium text-white disabled:opacity-40"
+                >
+                  {msTokenBusy ? '正在验证并登录…' : '验证并保存'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Headless Linux / Meta Muse Cookie Import Modal */}
       {cookieModalProvider && (
         <div

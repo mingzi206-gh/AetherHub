@@ -1,12 +1,15 @@
 """ModelScope platform integration: DPAPI store, login import, gateway, and instance stop."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 
-from gateway import Attention, Notebook, Stopped, browser_cookies
+import aetherhub_paths
+from gateway import Attention, Notebook, Stopped, atomic_json, browser_cookies, session
 
 ROOT = Path(__file__).resolve().parent.parent
+MODELSCOPE_LOGIN_API = 'https://www.modelscope.cn/api/v1/login'
 
 
 def load_image_core(config):
@@ -14,12 +17,168 @@ def load_image_core(config):
     if name not in sys.modules:
         candidate = Path(config['image_root']) / 'recovery_core.py' if config.get('image_root') else None
         if not candidate or not candidate.is_file():
-            candidate = ROOT / 'recipes/modelscope/recovery_core.py'
+            candidate = aetherhub_paths.asset_path('recipes', 'modelscope', 'recovery_core.py', code_root=ROOT)
         spec = importlib.util.spec_from_file_location(name, candidate)
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         spec.loader.exec_module(module)
     return sys.modules[name]
+
+
+def modelscope_token_path(config=None, root=ROOT) -> Path:
+    base = Path((config or {}).get('workbench_root') or root)
+    return base / 'private' / 'modelscope-token.json'
+
+
+def load_modelscope_access_token(config=None, *, root=ROOT) -> str:
+    """Read saved ModelScope official SDK AccessToken from private/modelscope-token.json or env."""
+    p = modelscope_token_path(config, root)
+    if p.is_file():
+        try:
+            raw = p.read_text(encoding='utf8').strip()
+            if raw.startswith('{'):
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    for key in ('token', 'access_token', 'AccessToken', 'modelscope_token'):
+                        val = str(data.get(key) or '').strip()
+                        if val:
+                            return val
+            elif raw:
+                return raw
+        except (OSError, ValueError):
+            pass
+    for env_key in ('MODELSCOPE_API_TOKEN', 'MODELSCOPE_SDK_TOKEN'):
+        val = os.environ.get(env_key, '').strip()
+        if val:
+            return val
+    try:
+        import runtime_versions
+        toks = runtime_versions.load_hub_tokens(config or {})
+        val = str((toks or {}).get('modelscope_token') or '').strip()
+        if val:
+            return val
+    except Exception:
+        pass
+    return ''
+
+
+def has_modelscope_access_token(config=None, *, root=ROOT) -> bool:
+    return bool(load_modelscope_access_token(config, root=root))
+
+
+def save_modelscope_access_token(config, access_token: str, *, root=ROOT) -> Path:
+    tok = str(access_token or '').strip()
+    if not tok or any(ord(c) < 32 for c in tok):
+        raise Attention('魔搭 Access Token 不能为空或包含控制字符。')
+    p = modelscope_token_path(config, root)
+    atomic_json(p, {'token': tok, 'source': 'modelscope_access_token'})
+    if os.name != 'nt':
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+    return p
+
+
+def login_modelscope_with_token(
+    config,
+    access_token: str,
+    *,
+    save_token: bool = True,
+    root=ROOT,
+    session_fn=None,
+    load_image_core_fn=None,
+):
+    """Official zero-browser ModelScope login: exchange AccessToken via POST /api/v1/login for m_session_id + Notebook access."""
+    tok = str(access_token or '').strip()
+    if not tok or any(ord(c) < 32 for c in tok):
+        raise Attention('请输入有效的魔搭官方 Access Token（在 https://modelscope.cn/my/access/token 复制）。')
+
+    http = (session_fn or session)()
+    try:
+        resp = http.post(
+            MODELSCOPE_LOGIN_API,
+            json={'AccessToken': tok},
+            headers={'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json'},
+            timeout=25,
+        )
+        if resp.status_code in {401, 403}:
+            raise Attention('魔搭 Access Token 无效或已过期，请在 https://modelscope.cn/my/access/token 重新复制。')
+        if not resp.ok:
+            raise Attention(f'魔搭官方令牌登录失败（HTTP {resp.status_code}），请稍后重试。')
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise Attention('魔搭登录接口未返回有效 JSON，请稍后重试。') from exc
+        if not payload.get('Success', True) and payload.get('Code') not in {200, '200', None}:
+            msg = str(payload.get('Message') or '令牌校验未通过')
+            raise Attention(f'魔搭 Access Token 校验失败：{msg}')
+        cookies = [
+            {
+                'name': c.name,
+                'value': c.value,
+                'domain': c.domain or '.modelscope.cn',
+                'path': c.path or '/',
+                'secure': bool(c.secure),
+                'expires': c.expires,
+            }
+            for c in http.cookies
+            if c.name and c.value
+        ]
+        if not any(c['name'] == 'm_session_id' for c in cookies):
+            raise Attention('魔搭令牌登录未返回 m_session_id 会话 Cookie，请确认使用的是具有完整权限的访问令牌。')
+    except Attention:
+        raise
+    except Exception as exc:
+        raise Attention(f'连接魔搭官方登录接口失败：{exc}') from exc
+    finally:
+        if hasattr(http, 'close'):
+            try:
+                http.close()
+            except Exception:
+                pass
+
+    loader = load_image_core_fn or load_image_core
+    core = loader(config)
+    try:
+        client = core.ModelScopeClient(Path(config['image_root']), cookies=cookies)
+        rows = client.notebooks()
+        client.save_login()
+    except core.UserError as err:
+        raise Attention(f'已换取魔搭会话但 Notebook 接口校验未通过：{err}') from None
+
+    if save_token:
+        save_modelscope_access_token(config, tok, root=root)
+
+    return {
+        'saved': True,
+        'authenticated': True,
+        'via': 'access_token',
+        'auto_refresh': bool(save_token),
+        'provider': 'modelscope',
+        'notebooks_count': len(rows) if isinstance(rows, list) else 0,
+        'storage': 'Windows DPAPI' if os.name == 'nt' else 'POSIX 0600',
+        'message': '已通过魔搭官方 Access Token 完成登录并启用过期自动续登（零 Cookie / 零滑块）。',
+    }
+
+
+def refresh_modelscope_session_from_token(config, *, root=ROOT, session_fn=None, load_image_core_fn=None) -> bool:
+    """Silently re-authenticate ModelScope using saved modelscope-token.json when m_session_id expires."""
+    tok = load_modelscope_access_token(config, root=root)
+    if not tok:
+        return False
+    try:
+        res = login_modelscope_with_token(
+            config,
+            tok,
+            save_token=False,
+            root=root,
+            session_fn=session_fn,
+            load_image_core_fn=load_image_core_fn,
+        )
+        return bool(res.get('authenticated'))
+    except Exception:
+        return False
 
 
 def secret_store(config, provider, *, load_image_core_fn=None, root=ROOT):
@@ -54,7 +213,15 @@ def modelscope_target(config, record, *, load_image_core_fn=None):
         raise Attention('缺少该部署的实例标识，未操作其他实例。')
     core = loader(config)
     client = core.ModelScopeClient(config['image_root'])
-    row = next((n for n in client.notebooks() if n.get('InstanceId') == instance), None)
+    try:
+        rows = client.notebooks()
+    except Exception as exc:
+        if type(exc).__name__ == 'LoginRequired' and refresh_modelscope_session_from_token(config, load_image_core_fn=loader):
+            client = core.ModelScopeClient(config['image_root'])
+            rows = client.notebooks()
+        else:
+            raise
+    row = next((n for n in rows if n.get('InstanceId') == instance), None)
     accelerator = 'AMD' if record['provider'] == 'modelscope-amd' else 'GPU'
     if row and (row.get('AcceleratorType') != accelerator or row.get('ResourceType') != 'free'):
         raise Attention('实例类型与该部署不一致，未停止云端实例。')

@@ -56,13 +56,21 @@ def register(app, ctx):
             except Exception:
                 body = {}
         cookie_payload = body.get('cookie_header') or body.get('cookies')
+        access_token = str(body.get('access_token') or body.get('token') or '').strip()
 
         def _on_auth():
             ctx.compute.invalidate()
             ctx.broadcast('state')
 
         if provider == 'modelscope':
-            if cookie_payload:
+            if access_token:
+                result = await asyncio.to_thread(
+                    compute_modelscope.login_modelscope_with_token,
+                    ctx.config,
+                    access_token,
+                    root=ctx.manager.root,
+                )
+            elif cookie_payload:
                 result = await asyncio.to_thread(
                     compute_modelscope.import_modelscope_cookie_header,
                     ctx.config,

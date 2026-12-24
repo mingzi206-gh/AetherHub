@@ -9,7 +9,7 @@
   powershell -ExecutionPolicy Bypass -File scripts\build-windows-portable.ps1 -Mode Both
 #>
 param(
-  [string]$Version = "0.2.3",
+  [string]$Version = "0.2.4",
   [ValidateSet("Lite", "Standalone", "Both")]
   [string]$Mode = "Lite",
   [string]$PythonVersion = "3.12.10",

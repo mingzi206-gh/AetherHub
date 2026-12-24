@@ -1243,8 +1243,10 @@ def _cli_doctor(config, data_dir, *, as_json=False):
     except requests.RequestException:
         server_running = False
 
+    from compute import modelscope as compute_ms
     radeon_rcc_ok = radeon_rcc.has_rcc_credential(config, root=data_path)
     radeon_cookie_ok = secret_store(config, 'radeon').path.is_file()
+    ms_token_ok = compute_ms.has_modelscope_access_token(config, root=data_path)
     ms_cookie_ok = secret_store(config, 'modelscope').path.is_file()
     kaggle_dir = Path.home() / '.kaggle'
     kaggle_ok = (
@@ -1282,7 +1284,7 @@ def _cli_doctor(config, data_dir, *, as_json=False):
         },
         'auth': {
             'radeon': 'rcc' if radeon_rcc_ok else ('cookie' if radeon_cookie_ok else 'unconfigured'),
-            'modelscope': 'cookie' if ms_cookie_ok else 'unconfigured',
+            'modelscope': 'token (auto-refresh)' if ms_token_ok else ('cookie' if ms_cookie_ok else 'unconfigured'),
             'colab': f'{len(colab_tokens)} account(s)' if colab_tokens else 'unconfigured',
             'kaggle': 'configured' if kaggle_ok else 'unconfigured',
         },
@@ -1306,7 +1308,7 @@ def _cli_doctor(config, data_dir, *, as_json=False):
     print(f"  Desktop: {'native pywebview available' if has_desktop_gui else 'browser/headless mode (install aetherhub[desktop] for native shell)'}")
     print('  Auth   :')
     print(f"    - Radeon Cloud : {report['auth']['radeon']}  (recommended headless: aetherhub auth radeon)")
-    print(f"    - ModelScope   : {report['auth']['modelscope']}  (zero-tunnel QR: aetherhub auth modelscope --qr --start)")
+    print(f"    - ModelScope   : {report['auth']['modelscope']}  (recommended: aetherhub auth modelscope --token-stdin)")
     print(f"    - Google Colab : {report['auth']['colab']}  (headless: aetherhub auth colab --start)")
     print(f"    - Kaggle       : {report['auth']['kaggle']}  (headless OAuth: aetherhub auth kaggle --start)")
     print('  MCP snippet (Claude Code / Cursor / Codex / Meta Muse):')
@@ -1315,10 +1317,48 @@ def _cli_doctor(config, data_dir, *, as_json=False):
 
 
 def _cli_auth(config, target, args, data_dir):
-    from compute import auth_sync, radeon_rcc, remote_browser_auth
+    from compute import auth_sync, modelscope as compute_ms, radeon_rcc, remote_browser_auth
 
     provider = (target or '').strip().lower()
-    # Remote browser / Zero-tunnel QR login (Playwright Chromium; works behind strict HTTPS-only MITM sandboxes)
+
+    # ModelScope official AccessToken login (PRIMARY path: zero browser, zero slider, zero tunnel, auto-refresh!)
+    if provider == 'modelscope' and not any((
+        args.web, args.qr, args.setup, args.status, args.stop,
+        args.refresh, args.click, args.drag, args.type_text, args.press_key,
+    )):
+        tok = ''
+        if args.token_file:
+            raw_tf = Path(args.token_file).read_text(encoding='utf8').strip()
+            if raw_tf.startswith('{'):
+                parsed_tf = json.loads(raw_tf)
+                if isinstance(parsed_tf, dict):
+                    for k in ('token', 'access_token', 'AccessToken', 'modelscope_token'):
+                        if parsed_tf.get(k):
+                            tok = str(parsed_tf[k]).strip()
+                            break
+            else:
+                tok = raw_tf
+        elif args.token_stdin:
+            tok = sys.stdin.read().strip()
+        elif args.token:
+            tok = str(args.token).strip()
+        else:
+            tok = compute_ms.load_modelscope_access_token(config, root=data_dir)
+
+        if not tok:
+            print(
+                'ModelScope 推荐使用官方访问令牌登录（免 F12 / 免滑块 / 免隧道 / 过期自动续登）：\n'
+                '  1. 打开 https://modelscope.cn/my/access/token 复制访问令牌\n'
+                '  2. 执行：echo "<TOKEN>" | aetherhub auth modelscope --token-stdin\n'
+                '  （或使用 --token-file <path> / 环境变量 MODELSCOPE_API_TOKEN；备用远程登录窗：--web --tunnel --start）',
+                file=sys.stderr,
+            )
+            return 2
+        res = compute_ms.login_modelscope_with_token(config, tok, save_token=True, root=data_dir)
+        print(json.dumps({'ok': True, **res}, ensure_ascii=False, indent=2))
+        return 0
+
+    # Remote browser / Zero-tunnel QR login fallback (Playwright Chromium)
     if provider == 'modelscope' or (provider == 'radeon' and (args.web or args.qr or args.setup or args.status or args.stop)):
         if args.setup:
             py = remote_browser_auth.ensure_playwright_runtime(
@@ -1702,6 +1742,9 @@ def main(argv=None):
     parser.add_argument('--cookie-file', type=str, default='', help='login 模式从本地文件读取 Cookie 请求头或 JSON')
     # Headless auth & sync options
     parser.add_argument('--site', type=str, default='china', choices=['china', 'global'], help='Radeon Cloud 站点（默认 china）')
+    parser.add_argument('--token', type=str, default='', help='auth modelscope 官方 Access Token（更推荐用 --token-stdin 或 --token-file 避免进命令历史）')
+    parser.add_argument('--token-stdin', action='store_true', help='auth modelscope 从标准输入读取官方 Access Token')
+    parser.add_argument('--token-file', type=str, default='', help='auth modelscope 从本地文件读取官方 Access Token（支持纯文本或 JSON）')
     parser.add_argument('--qr', action='store_true', help='auth 启用零隧道纯对话二维码扫码登录（推荐用于 Meta Muse 等纯 HTTPS 代理沙盒）')
     parser.add_argument('--web', action='store_true', help='auth 启用按需无头 Playwright 远程交互登录窗（免 F12）')
     parser.add_argument('--refresh', action='store_true', help='auth --qr 刷新当前二维码并重新截图')

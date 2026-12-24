@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-APP_VERSION = '0.2.3'
+APP_VERSION = '0.2.4'
 CODE_ROOT = Path(__file__).resolve().parent
 
 

@@ -105,11 +105,11 @@ No desktop browser or DevTools F12 cookie hunting required in headless container
 | Platform | Recommended Headless Auth | Command |
 | :--- | :--- | :--- |
 | **AMD Radeon Cloud (48GB)** | **Official One-Time Device Link (RCC, cookie-free)** | `aetherhub auth radeon` (Non-interactive agents: `--start` then `--poll <TX_ID>`) |
-| **ModelScope (24G / 192G)** | **Zero-Tunnel Chat QR (`--qr`)** / Remote Browser (`--web`) / `.ahauth` Sync | Pure Muse (zero tunnel, works behind HTTPS-only proxy): `aetherhub auth modelscope --qr --start` (captures QR PNG, auto-destructs on scan; `--refresh` if expired)<br>Cross-device: `aetherhub sync-import sync.ahauth --passcode XXXX-XXXX` |
+| **ModelScope (24G / 192G)** | **Official Access Token (Zero-F12, Zero-Captcha, Auto-Refresh)** | Copy token from [modelscope.cn/my/access/token](https://modelscope.cn/my/access/token):<br>`echo "<TOKEN>" \| aetherhub auth modelscope --token-stdin` (or `--token-file`) |
 | **Google Colab Pool** | **Official Two-Step OAuth** | `uvx --with google-colab-cli aetherhub auth colab --start` → `--code <CODE>` |
 | **Kaggle Dual T4** | **Official Two-Step OAuth** (or `kaggle.json`) | `uvx --with kaggle aetherhub auth kaggle --start` → `--code <CODE>` (or `--key-file kaggle.json`) |
 
-> For pure-headless Linux & Meta Muse users with no desktop companion, `aetherhub auth modelscope --web --tunnel --start` lazily bootstraps an isolated rootless Playwright Chromium inside `~/.aetherhub/pw-venv`, streams a live interactive canvas over an ephemeral 256-bit signed HTTPS link (strictly locked to ModelScope/Aliyun login domains), captures `HttpOnly` `m_session_id` automatically on login, and immediately destroys the browser & tunnel. Desktop users can also sync via `aetherhub pair --tunnel` or offline encrypted `.ahauth` bundles (PBKDF2-HMAC-SHA256 + Encrypt-then-MAC). `cat cookie.txt | aetherhub login modelscope --cookie-stdin` remains supported as a fallback.
+> **All 4 cloud GPU platforms now support 100% official, zero-F12, zero-tunnel headless auth.** ModelScope exchanges your official Access Token via `/api/v1/login` for Notebook session cookies and saves the token (`0600`) in `~/.aetherhub/private/modelscope-token.json` for silent automatic re-login whenever sessions expire. Interactive remote browser (`--web`), offline encrypted `.ahauth` bundles, and 5-minute pairing codes remain available as optional fallbacks.
 
 ---
 

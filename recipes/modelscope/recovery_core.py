@@ -60,9 +60,22 @@ def atomic_json(path, data):
 
 
 def http_session():
-    session = requests.Session()
-    session.trust_env = False
-    return session
+    try:
+        from gateway import session as _gw_session
+        return _gw_session()
+    except Exception:
+        pass
+    has_proxy = any(
+        os.environ.get(k, '').strip()
+        for k in ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')
+    )
+    sess = requests.Session()
+    sess.trust_env = has_proxy
+    if has_proxy:
+        ssl_ca = os.environ.get('SSL_CERT_FILE', '').strip()
+        if ssl_ca and Path(ssl_ca).is_file() and not os.environ.get('REQUESTS_CA_BUNDLE'):
+            sess.verify = ssl_ca
+    return sess
 
 
 class _Blob(ctypes.Structure):

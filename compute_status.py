@@ -53,17 +53,30 @@ def error_login(error):
 
 
 def modelscope(config):
+    from compute import modelscope as compute_modelscope
     import modelscope_adapter
     import providers
 
     root = config.get('image_root')
-    if not root or not (Path(root) / 'private/modelscope-login.dpapi.json').is_file():
-        return {key: snapshot('unconfigured', quota_state='unavailable') for key in GROUPS['modelscope']}
+    has_token = compute_modelscope.has_modelscope_access_token(config)
+    login_file = (Path(root) / 'private/modelscope-login.dpapi.json') if root else None
+    if not root or (login_file and not login_file.is_file()):
+        if root and has_token and compute_modelscope.refresh_modelscope_session_from_token(config):
+            pass
+        else:
+            return {key: snapshot('unconfigured', quota_state='unavailable') for key in GROUPS['modelscope']}
     try:
         core = providers.load_image_core(config)
         rows = core.ModelScopeClient(root).notebooks()
     except Exception as error:
-        return {key: snapshot(error_login(error), quota_state='unavailable') for key in GROUPS['modelscope']}
+        if error_login(error) == 'expired' and has_token and compute_modelscope.refresh_modelscope_session_from_token(config):
+            try:
+                core = providers.load_image_core(config)
+                rows = core.ModelScopeClient(root).notebooks()
+            except Exception as retry_err:
+                return {key: snapshot(error_login(retry_err), quota_state='unavailable') for key in GROUPS['modelscope']}
+        else:
+            return {key: snapshot(error_login(error), quota_state='unavailable') for key in GROUPS['modelscope']}
 
     selected = config.get('modelscope_instances') or {}
     values = {}
@@ -77,7 +90,10 @@ def modelscope(config):
             runtime = 'stopped'
         else:
             runtime = 'unknown'
-        values[key] = snapshot('ready', runtime, quota_state='unavailable')
+        snap = snapshot('ready', runtime, quota_state='unavailable')
+        if has_token:
+            snap['auth_mode'] = 'token'
+        values[key] = snap
     return values
 
 
