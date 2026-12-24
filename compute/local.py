@@ -1,7 +1,10 @@
 """Local GPU runtime adapter: auto-detect GPUs, Ollama, and managed llama-server."""
+import ctypes
+import ctypes.util
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import socket
@@ -48,8 +51,190 @@ def runtime_settings(config):
     }
 
 
+def _darwin_sysctl_str(key):
+    try:
+        proc = subprocess.run(
+            ['sysctl', '-n', key],
+            capture_output=True, text=True, timeout=3,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ''
+
+
+def _darwin_sysctl_int(key):
+    raw = _darwin_sysctl_str(key)
+    try:
+        val = int(raw)
+        return val if val > 0 else 0
+    except ValueError:
+        return 0
+
+
+def _default_apple_metal_budget_mib(unified_total_mib):
+    if unified_total_mib <= 0:
+        return 0
+    ratio = 0.75 if unified_total_mib > 36864 else (2.0 / 3.0)
+    return max(1, int(unified_total_mib * ratio))
+
+
+def _resolve_apple_unified_budget_mib(unified_total_mib, recommended_mib=0, wired_limit_mib=0):
+    if 0 < wired_limit_mib <= unified_total_mib:
+        return int(wired_limit_mib)
+    if 0 < recommended_mib <= unified_total_mib:
+        return int(recommended_mib)
+    return _default_apple_metal_budget_mib(unified_total_mib)
+
+
+def _probe_macos_metal_devices():
+    """Query macOS Metal.framework for GPU names, unified memory flags, and working-set budgets."""
+    if sys.platform != 'darwin':
+        return []
+    try:
+        metal = ctypes.cdll.LoadLibrary('/System/Library/Frameworks/Metal.framework/Metal')
+        objc_path = ctypes.util.find_library('objc') or '/usr/lib/libobjc.A.dylib'
+        objc = ctypes.cdll.LoadLibrary(objc_path)
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+
+        msg_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+        msg_u64 = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+        msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+        msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
+        msg_idx = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(('objc_msgSend', objc))
+
+        sel_release = objc.sel_registerName(b'release')
+        sel_name = objc.sel_registerName(b'name')
+        sel_utf8 = objc.sel_registerName(b'UTF8String')
+        sel_unified = objc.sel_registerName(b'hasUnifiedMemory')
+        sel_rec = objc.sel_registerName(b'recommendedMaxWorkingSetSize')
+        sel_alloc = objc.sel_registerName(b'currentAllocatedSize')
+        sel_low_power = objc.sel_registerName(b'isLowPower')
+
+        def _read_dev(dev):
+            ns_name = msg_ptr(dev, sel_name)
+            raw_name = msg_cstr(ns_name, sel_utf8) if ns_name else None
+            name = raw_name.decode('utf8', errors='replace').strip() if raw_name else 'Apple Metal GPU'
+            rec_bytes = int(msg_u64(dev, sel_rec) or 0)
+            alloc_bytes = int(msg_u64(dev, sel_alloc) or 0)
+            return {
+                'name': name,
+                'unified': bool(msg_bool(dev, sel_unified)),
+                'recommended_mib': rec_bytes // (1024 * 1024),
+                'allocated_mib': alloc_bytes // (1024 * 1024),
+                'low_power': bool(msg_bool(dev, sel_low_power)),
+            }
+
+        devices = []
+        arr = None
+        if hasattr(metal, 'MTLCopyAllDevices'):
+            metal.MTLCopyAllDevices.restype = ctypes.c_void_p
+            metal.MTLCopyAllDevices.argtypes = []
+            arr = metal.MTLCopyAllDevices()
+        if arr:
+            try:
+                count = int(msg_u64(arr, objc.sel_registerName(b'count')) or 0)
+                sel_at = objc.sel_registerName(b'objectAtIndex:')
+                for i in range(count):
+                    dev = msg_idx(arr, sel_at, i)
+                    if dev:
+                        devices.append(_read_dev(dev))
+            finally:
+                msg_ptr(arr, sel_release)
+        elif hasattr(metal, 'MTLCreateSystemDefaultDevice'):
+            metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+            metal.MTLCreateSystemDefaultDevice.argtypes = []
+            dev = metal.MTLCreateSystemDefaultDevice()
+            if dev:
+                try:
+                    devices.append(_read_dev(dev))
+                finally:
+                    msg_ptr(dev, sel_release)
+        return devices
+    except Exception:
+        return []
+
+
+def _detect_macos_gpus():
+    """Detect Apple Silicon unified memory GPUs and Intel Mac Metal GPUs on macOS."""
+    vm = psutil.virtual_memory()
+    sys_total_mib = int(vm.total // (1024 * 1024))
+    sys_avail_mib = int(vm.available // (1024 * 1024))
+    wired_limit_mib = _darwin_sysctl_int('iogpu.wired_limit_mb')
+
+    metal_devs = _probe_macos_metal_devices()
+    if metal_devs:
+        has_primary = any(d.get('unified') or not d.get('low_power') for d in metal_devs)
+        gpus = []
+        for dev in metal_devs:
+            if len(metal_devs) > 1 and has_primary and not dev.get('unified') and dev.get('low_power'):
+                continue
+            name = str(dev.get('name') or 'Apple Metal GPU').strip()
+            idx = len(gpus)
+            if dev.get('unified'):
+                total_mib = sys_total_mib or int(dev.get('recommended_mib') or 0)
+                budget_mib = _resolve_apple_unified_budget_mib(
+                    total_mib,
+                    int(dev.get('recommended_mib') or 0),
+                    wired_limit_mib,
+                )
+                if budget_mib <= 0:
+                    continue
+                alloc_mib = max(0, int(dev.get('allocated_mib') or 0))
+                free_mib = min(max(0, budget_mib - alloc_mib), sys_avail_mib)
+                gpus.append({
+                    'index': idx,
+                    'uuid': f'apple-metal-{idx}',
+                    'name': name,
+                    'vendor': 'Apple',
+                    'total_mib': budget_mib,
+                    'free_mib': free_mib,
+                    'unified_memory': True,
+                    'unified_total_mib': total_mib,
+                })
+            else:
+                rec_mib = int(dev.get('recommended_mib') or 0)
+                if rec_mib <= 0:
+                    continue
+                alloc_mib = max(0, int(dev.get('allocated_mib') or 0))
+                low = name.lower()
+                vendor = 'AMD' if ('amd' in low or 'radeon' in low) else 'Intel' if 'intel' in low else 'Apple'
+                gpus.append({
+                    'index': idx,
+                    'uuid': f'mac-metal-{idx}',
+                    'name': name,
+                    'vendor': vendor,
+                    'total_mib': rec_mib,
+                    'free_mib': max(0, rec_mib - alloc_mib),
+                    'unified_memory': False,
+                })
+        if gpus:
+            return gpus
+
+    brand = _darwin_sysctl_str('machdep.cpu.brand_string')
+    arch = platform.machine().lower()
+    if 'apple' in brand.lower() or arch in {'arm64', 'aarch64'}:
+        hw_bytes = _darwin_sysctl_int('hw.memsize')
+        total_mib = int(hw_bytes // (1024 * 1024)) if hw_bytes > 0 else sys_total_mib
+        if total_mib > 0:
+            budget_mib = _resolve_apple_unified_budget_mib(total_mib, 0, wired_limit_mib)
+            return [{
+                'index': 0,
+                'uuid': 'apple-metal-0',
+                'name': brand or 'Apple Silicon GPU',
+                'vendor': 'Apple',
+                'total_mib': budget_mib,
+                'free_mib': min(budget_mib, sys_avail_mib),
+                'unified_memory': True,
+                'unified_total_mib': total_mib,
+            }]
+    return []
+
+
 def detect_gpus():
-    """Detect local GPUs via nvidia-smi first, falling back to Windows CIM video controllers."""
+    """Detect local GPUs via nvidia-smi, Windows CIM, macOS Metal unified memory, or Linux DRM."""
     gpus = []
     nvidia_smi = shutil.which('nvidia-smi')
     if nvidia_smi:
@@ -112,6 +297,8 @@ def detect_gpus():
                     })
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
+    elif sys.platform == 'darwin':
+        return _detect_macos_gpus()
     else:
         # Linux AMD ROCm / DRM fallback for workstations & cloud Linux hosts.
         for card_idx, vram_file in enumerate(sorted(Path('/sys/class/drm').glob('card*/device/mem_info_vram_total'))):
@@ -230,6 +417,8 @@ def inspect_local(config):
     llama = probe_llama(settings)
     any_runtime = ollama['running'] or llama['running'] or bool(llama['binary'])
     max_vram_gib = max((round(g['total_mib'] / 1024, 1) for g in gpus if g.get('total_mib')), default=0)
+    unified_memory = any(bool(g.get('unified_memory')) for g in gpus)
+    system_ram_gib = round(psutil.virtual_memory().total / (1024 ** 3), 1)
     runtime_state = 'running' if (ollama['running'] or llama['running']) else ('ready' if llama['binary'] else 'not_running')
     return {
         'login': 'ready' if any_runtime or gpus else 'unconfigured',
@@ -238,6 +427,8 @@ def inspect_local(config):
         'quota_state': 'unavailable',
         'gpus': gpus,
         'vram_gib': max_vram_gib,
+        'unified_memory': unified_memory,
+        'system_ram_gib': system_ram_gib,
         'ollama': ollama,
         'llama': llama,
         'settings': settings,

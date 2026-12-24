@@ -726,7 +726,11 @@ export function ComputeView({
                     >
                       <span className="font-medium">{g.name}</span>
                       {g.total_mib > 0 && (
-                        <span className="font-mono text-[#646873]">{Math.round(g.total_mib / 1024)}G</span>
+                        <span className="font-mono text-[#646873]">
+                          {g.unified_memory && g.unified_total_mib
+                            ? `统一内存 ${Math.round(g.unified_total_mib / 1024)}G (Metal ${(g.total_mib / 1024).toFixed(1).replace(/\.0$/, '')}G)`
+                            : `${Math.round(g.total_mib / 1024)}G`}
+                        </span>
                       )}
                     </span>
                   ))

@@ -402,12 +402,21 @@ def plan_deployment(
         prof = GPU_PROFILES.get(pid, GPU_PROFILES['modelscope-nvidia'])
         if pid == 'local-gpu':
             vram = float(local_snapshot.get('vram_gib') or 0)
+            unified = bool(local_snapshot.get('unified_memory'))
+            sys_ram = float(local_snapshot.get('system_ram_gib') or 0)
+            if unified and sys_ram > 0:
+                # Unified memory shares physical RAM between Metal GPU and CPU; prevent double-counting in hybrid offload.
+                host_ram_budget = max(0.0, round(sys_ram - vram - 2.0, 1))
+            elif sys_ram > 0:
+                host_ram_budget = sys_ram
+            else:
+                host_ram_budget = prof['ram_gib']
             nodes.append({
                 'id': pid,
                 'name': p.get('name', '本机 GPU'),
                 'kind': 'local',
                 'vram_gib': vram,
-                'ram_gib': prof['ram_gib'],
+                'ram_gib': host_ram_budget,
                 'logged_in': local_ready,
                 'running': local_ready and vram > 0,
                 'profile': prof,

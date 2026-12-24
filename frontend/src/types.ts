@@ -5,6 +5,8 @@ export interface LocalGpu {
   vendor: string;
   total_mib: number;
   free_mib: number | null;
+  unified_memory?: boolean;
+  unified_total_mib?: number;
 }
 
 export interface LocalOllamaModel {
@@ -27,6 +29,8 @@ export interface LocalSnapshot {
   login: string;
   runtime: string;
   vram_gib: number;
+  unified_memory?: boolean;
+  system_ram_gib?: number;
   gpus: LocalGpu[];
   ollama: {
     url: string;
