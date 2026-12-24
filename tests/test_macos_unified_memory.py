@@ -117,6 +117,50 @@ class MacOsUnifiedMemoryTests(unittest.TestCase):
         )
         self.assertIsNone(oversized_moe['best'])
 
+    def test_planner_enforces_unified_total_physical_ram_invariant(self):
+        providers = [{'id': 'local-gpu', 'name': '本机 GPU', 'vram_gib': 0}]
+        # Even if wired_limit_mb is artificially lowered to 6 GiB on a 16 GiB Mac,
+        # combined GPU+CPU offload must never exceed physical RAM minus 2 GiB OS reserve (14 GiB).
+        local_snap = {
+            'vram_gib': 6.0,
+            'unified_memory': True,
+            'system_ram_gib': 16.0,
+            'ollama': {'running': True},
+            'llama': {'running': False, 'binary': ''},
+        }
+        over_total = deployment_planner.plan_deployment(
+            files=[{'filename': 'Oversized-MoE.gguf', 'quant': 'Q4_K_M', 'download_gib': 13.5, 'params': 24.0, 'min_vram_gib': 16.0}],
+            arch_spec={'architecture': 'qwen3moe', 'is_moe': True, 'max_context': 32768},
+            providers_catalog=providers,
+            local_snapshot=local_snap,
+        )
+        self.assertIsNone(over_total['best'])
+
+    def test_mcp_compute_status_exposes_unified_memory_fields(self):
+        import mcp_server
+
+        class _FakeClient:
+            def get(self, path):
+                if path.startswith('/api/compute/status'):
+                    return {'refreshing': False, 'platforms': {}}
+                return {
+                    'local': {
+                        'vram_gib': 10.7,
+                        'unified_memory': True,
+                        'system_ram_gib': 16.0,
+                        'gpus': [{'name': 'Apple M4', 'total_mib': 10922, 'unified_memory': True, 'unified_total_mib': 16384}],
+                        'ollama': {'running': True, 'models': []},
+                        'llama': {'running': False, 'binary': ''},
+                    },
+                    'release': {'machines': []},
+                }
+
+        srv = mcp_server.AetherHubMcpServer(_FakeClient())
+        out = srv._tool_compute_status({})
+        self.assertTrue(out['local']['unified_memory'])
+        self.assertEqual(out['local']['system_ram_gib'], 16.0)
+        self.assertEqual(out['local']['vram_gib'], 10.7)
+
 
 if __name__ == '__main__':
     unittest.main()

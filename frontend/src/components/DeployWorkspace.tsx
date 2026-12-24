@@ -432,7 +432,11 @@ export function DeployWorkspace({
         const usable = localEngineReady && (fits || spec.isOllama);
         let reason: string | undefined;
         if (!localEngineReady) reason = '未检测到 Ollama / llama.cpp';
-        else if (!fits && !spec.isOllama) reason = `显存不足（需 ~${est.totalGib}G / 本机 ${vram}G）`;
+        else if (!fits && !spec.isOllama) {
+          reason = state.local?.unified_memory
+            ? `Metal 显存预算不足（需 ~${est.totalGib}G / Metal ${vram}G${state.local.system_ram_gib ? ` · 统一内存 ${state.local.system_ram_gib}G` : ''}）`
+            : `显存不足（需 ~${est.totalGib}G / 本机 ${vram}G）`;
+        }
         list.push({
           id: p.id,
           name: p.name,

@@ -285,6 +285,8 @@ class AetherHubMcpServer:
             'refreshing': bool(comp.get('refreshing')),
             'local': {
                 'vram_gib': local.get('vram_gib', 0),
+                'unified_memory': bool(local.get('unified_memory')),
+                'system_ram_gib': local.get('system_ram_gib'),
                 'gpus': local.get('gpus') or [],
                 'ollama_running': bool((local.get('ollama') or {}).get('running')),
                 'ollama_model_count': len((local.get('ollama') or {}).get('models') or []),

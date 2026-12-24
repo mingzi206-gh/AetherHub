@@ -417,6 +417,8 @@ def plan_deployment(
                 'kind': 'local',
                 'vram_gib': vram,
                 'ram_gib': host_ram_budget,
+                'unified_memory': unified,
+                'system_ram_gib': sys_ram,
                 'logged_in': local_ready,
                 'running': local_ready and vram > 0,
                 'profile': prof,
@@ -495,11 +497,17 @@ def plan_deployment(
                     ctx = requested_context or recommend_context(w, vram, arch, params_b=p_b, kv_type='q8_0', offload_mode='moe_cpu')
                     ctx = min(ctx, max_ctx_limit)
                     est = estimate_memory_budget(w, ctx, arch, kv_type='q8_0', params_b=p_b, offload_mode='moe_cpu')
-                    if est['total_vram_gib'] <= vram * 0.95 and est['ram_offload_gib'] <= node['ram_gib'] * 0.72:
+                    unified_total_ok = (
+                        not node.get('unified_memory')
+                        or node.get('system_ram_gib', 0) <= 0
+                        or (est['total_vram_gib'] + est['ram_offload_gib']) <= max(0.0, node['system_ram_gib'] - 2.0)
+                    )
+                    if unified_total_ok and est['total_vram_gib'] <= vram * 0.95 and est['ram_offload_gib'] <= node['ram_gib'] * 0.72:
                         fit_grade = 'hybrid'
                         reasons.append(
-                            'MoE 专家层内存卸载（高速混合模式）' if arch.get('is_moe')
-                            else '混合显存+内存自动卸载（--fit on）'
+                            '统一内存分层混合装载' if node.get('unified_memory')
+                            else ('MoE 专家层内存卸载（高速混合模式）' if arch.get('is_moe')
+                                  else '混合显存+内存自动卸载（--fit on）')
                         )
 
             if fit_grade is None:

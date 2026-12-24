@@ -99,11 +99,22 @@ def _probe_macos_metal_devices():
         objc.sel_registerName.restype = ctypes.c_void_p
         objc.sel_registerName.argtypes = [ctypes.c_char_p]
 
+        msg_void = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
         msg_ptr = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
         msg_u64 = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
         msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
         msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))
-        msg_idx = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(('objc_msgSend', objc))
+        msg_idx = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)(('objc_msgSend', objc))
+
+        pool = None
+        pool_push = getattr(objc, 'objc_autoreleasePoolPush', None)
+        pool_pop = getattr(objc, 'objc_autoreleasePoolPop', None)
+        if pool_push is not None and pool_pop is not None:
+            pool_push.restype = ctypes.c_void_p
+            pool_push.argtypes = []
+            pool_pop.restype = None
+            pool_pop.argtypes = [ctypes.c_void_p]
+            pool = pool_push()
 
         sel_release = objc.sel_registerName(b'release')
         sel_name = objc.sel_registerName(b'name')
@@ -128,30 +139,34 @@ def _probe_macos_metal_devices():
             }
 
         devices = []
-        arr = None
-        if hasattr(metal, 'MTLCopyAllDevices'):
-            metal.MTLCopyAllDevices.restype = ctypes.c_void_p
-            metal.MTLCopyAllDevices.argtypes = []
-            arr = metal.MTLCopyAllDevices()
-        if arr:
-            try:
-                count = int(msg_u64(arr, objc.sel_registerName(b'count')) or 0)
-                sel_at = objc.sel_registerName(b'objectAtIndex:')
-                for i in range(count):
-                    dev = msg_idx(arr, sel_at, i)
-                    if dev:
-                        devices.append(_read_dev(dev))
-            finally:
-                msg_ptr(arr, sel_release)
-        elif hasattr(metal, 'MTLCreateSystemDefaultDevice'):
-            metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
-            metal.MTLCreateSystemDefaultDevice.argtypes = []
-            dev = metal.MTLCreateSystemDefaultDevice()
-            if dev:
+        try:
+            arr = None
+            if hasattr(metal, 'MTLCopyAllDevices'):
+                metal.MTLCopyAllDevices.restype = ctypes.c_void_p
+                metal.MTLCopyAllDevices.argtypes = []
+                arr = metal.MTLCopyAllDevices()
+            if arr:
                 try:
-                    devices.append(_read_dev(dev))
+                    count = int(msg_u64(arr, objc.sel_registerName(b'count')) or 0)
+                    sel_at = objc.sel_registerName(b'objectAtIndex:')
+                    for i in range(count):
+                        dev = msg_idx(arr, sel_at, i)
+                        if dev:
+                            devices.append(_read_dev(dev))
                 finally:
-                    msg_ptr(dev, sel_release)
+                    msg_void(arr, sel_release)
+            elif hasattr(metal, 'MTLCreateSystemDefaultDevice'):
+                metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+                metal.MTLCreateSystemDefaultDevice.argtypes = []
+                dev = metal.MTLCreateSystemDefaultDevice()
+                if dev:
+                    try:
+                        devices.append(_read_dev(dev))
+                    finally:
+                        msg_void(dev, sel_release)
+        finally:
+            if pool is not None:
+                pool_pop(pool)
         return devices
     except Exception:
         return []
