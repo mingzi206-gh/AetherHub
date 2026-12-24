@@ -1,6 +1,7 @@
 """Authenticated Notebook operations for the user's two deployment providers."""
 import base64
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -21,7 +22,37 @@ class Stopped(Exception):
     pass
 
 
+_ENV_PROXY_KEYS = ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')
+_LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
+
+
+def has_explicit_env_proxy() -> bool:
+    return any(bool(os.environ.get(k, '').strip()) for k in _ENV_PROXY_KEYS)
+
+
+class _LoopbackBypassSession(requests.Session):
+    """Requests Session that honors explicit sandbox HTTP(S)_PROXY & SSL_CERT_FILE while keeping loopback direct."""
+
+    def merge_environment_settings(self, url, proxies, stream, verify, cert):
+        settings = super().merge_environment_settings(url, proxies, stream, verify, cert)
+        host = (urlsplit(str(url or '')).hostname or '').strip().lower()
+        if host in _LOOPBACK_HOSTS:
+            settings['proxies'] = {'http': None, 'https': None, 'all': None}
+            return settings
+        # requests checks REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE, not SSL_CERT_FILE; bridge SSL_CERT_FILE cleanly.
+        if settings.get('verify') is True:
+            ssl_ca = os.environ.get('SSL_CERT_FILE', '').strip()
+            if ssl_ca and Path(ssl_ca).is_file():
+                settings['verify'] = ssl_ca
+        return settings
+
+
 def session():
+    """Return an HTTP session: keeps trust_env=False on desktops without env proxies, and honors explicit sandbox proxies."""
+    if has_explicit_env_proxy():
+        value = _LoopbackBypassSession()
+        value.trust_env = True
+        return value
     value = requests.Session()
     value.trust_env = False
     return value

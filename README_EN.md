@@ -105,7 +105,7 @@ No desktop browser or DevTools F12 cookie hunting required in headless container
 | Platform | Recommended Headless Auth | Command |
 | :--- | :--- | :--- |
 | **AMD Radeon Cloud (48GB)** | **Official One-Time Device Link (RCC, cookie-free)** | `aetherhub auth radeon` (Non-interactive agents: `--start` then `--poll <TX_ID>`) |
-| **ModelScope (24G / 192G)** | **One-Time Remote Login Browser (Zero-F12, Zero-PC)** or **`.ahauth` Sync** | Pure Headless / Muse: `aetherhub auth modelscope --web --tunnel --start` (check `--status`, auto-destructs after QR/SMS login)<br>Cross-device: `aetherhub pair --tunnel` or `aetherhub sync-import sync.ahauth --passcode XXXX-XXXX` |
+| **ModelScope (24G / 192G)** | **Zero-Tunnel Chat QR (`--qr`)** / Remote Browser (`--web`) / `.ahauth` Sync | Pure Muse (zero tunnel, works behind HTTPS-only proxy): `aetherhub auth modelscope --qr --start` (captures QR PNG, auto-destructs on scan; `--refresh` if expired)<br>Cross-device: `aetherhub sync-import sync.ahauth --passcode XXXX-XXXX` |
 | **Google Colab Pool** | **Two-Step Non-Interactive OAuth** | `aetherhub auth colab --start` → `aetherhub auth colab --code <CODE>` |
 | **Kaggle Dual T4** | **Non-Interactive `0600` Credential Setup** | `echo "<KEY>" \| aetherhub auth kaggle --username <USER> --key-stdin` |
 

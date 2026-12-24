@@ -104,7 +104,7 @@ docker compose up -d --build
 | 平台 | 推荐登录方式 | 一行命令 |
 | :--- | :--- | :--- |
 | **AMD Radeon Cloud (48GB)** | **官方一次性设备授权链接 (RCC · 免 Cookie)** | `aetherhub auth radeon`（Agent 非交互两步：`--start` 后 `--poll <TX_ID>`） |
-| **魔搭 ModelScope (24G / 192G)** | **一次性远程登录窗 (免 F12 / 免桌面版)** 或 **`.ahauth` 加密同步** | 纯 Muse / 手机：`aetherhub auth modelscope --web --tunnel --start`（点链接扫码即焚，查状态 `--status`）<br>跨设备同步：`aetherhub pair --tunnel` 或 `aetherhub sync-import sync.ahauth --passcode XXXX-XXXX` |
+| **魔搭 ModelScope (24G / 192G)** | **零隧道对话扫码 (`--qr`)** / 远程登录窗 (`--web`) / `.ahauth` 同步 | 纯 Muse（免隧道免改权限）：`aetherhub auth modelscope --qr --start`（生成二维码 PNG，扫完自动落盘，过期跑 `--refresh`）<br>跨设备同步：`aetherhub sync-import sync.ahauth --passcode XXXX-XXXX` |
 | **Google Colab 多账号池** | **非交互 OAuth 两步授权** | `aetherhub auth colab --start` → `aetherhub auth colab --code <授权码>` |
 | **Kaggle 双 T4** | **非交互凭据写入 (`0600`)** | `echo "<KEY>" \| aetherhub auth kaggle --username <USER> --key-stdin` |
 

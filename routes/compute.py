@@ -330,12 +330,14 @@ def register(app, ctx):
         except Exception:
             body = {}
         provider = str((body or {}).get('provider') or 'modelscope').strip().lower()
-        use_tunnel = bool((body or {}).get('tunnel', True))
+        mode = str((body or {}).get('mode') or 'web').strip().lower()
+        use_tunnel = False if mode == 'qr' else bool((body or {}).get('tunnel', True))
         ttl_sec = int((body or {}).get('ttl_sec') or 300)
         res = await asyncio.to_thread(
             remote_browser_auth.start_remote_auth_daemon,
             ctx.config,
             provider,
+            mode=mode,
             use_tunnel=use_tunnel,
             ttl_sec=ttl_sec,
             root=ctx.root,
@@ -348,6 +350,39 @@ def register(app, ctx):
         if res.get('authenticated'):
             ctx.compute.invalidate()
             ctx.broadcast('state')
+        return web.json_response(res)
+
+    async def remote_browser_qr_image(request):
+        from pathlib import Path
+        from compute import remote_browser_auth
+        st = await asyncio.to_thread(remote_browser_auth.read_remote_auth_status, ctx.config, root=ctx.root)
+        field = 'page_image' if request.query.get('full') == '1' else 'qr_image'
+        img_str = str(st.get(field) or st.get('qr_image') or '').strip()
+        if not img_str or not Path(img_str).is_file():
+            raise web.HTTPNotFound()
+        return web.Response(
+            body=Path(img_str).read_bytes(),
+            content_type='image/png',
+            headers={'Cache-Control': 'no-store'},
+        )
+
+    async def remote_browser_action(request):
+        from compute import remote_browser_auth
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise Attention('操作参数无效。')
+        res = await asyncio.to_thread(
+            remote_browser_auth.send_remote_auth_action,
+            ctx.config,
+            str(body.get('action') or 'refresh'),
+            x=body.get('x'),
+            y=body.get('y'),
+            x2=body.get('x2'),
+            y2=body.get('y2'),
+            text=str(body.get('text') or ''),
+            key=str(body.get('key') or ''),
+            root=ctx.root,
+        )
         return web.json_response(res)
 
     async def remote_browser_stop(request):
@@ -369,6 +404,8 @@ def register(app, ctx):
     app.router.add_post('/api/compute/auth/sync-import', auth_sync_import)
     app.router.add_post('/api/compute/auth/remote-browser/start', remote_browser_start)
     app.router.add_get('/api/compute/auth/remote-browser/status', remote_browser_status)
+    app.router.add_get('/api/compute/auth/remote-browser/qr', remote_browser_qr_image)
+    app.router.add_post('/api/compute/auth/remote-browser/action', remote_browser_action)
     app.router.add_post('/api/compute/auth/remote-browser/stop', remote_browser_stop)
     app.router.add_post('/api/compute/kaggle/configure', kaggle_configure)
     app.router.add_post('/api/compute/ssh', ssh_add)

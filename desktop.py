@@ -1300,7 +1300,7 @@ def _cli_doctor(config, data_dir, *, as_json=False):
     print(f"  Desktop: {'native pywebview available' if has_desktop_gui else 'browser/headless mode (install aetherhub[desktop] for native shell)'}")
     print('  Auth   :')
     print(f"    - Radeon Cloud : {report['auth']['radeon']}  (recommended headless: aetherhub auth radeon)")
-    print(f"    - ModelScope   : {report['auth']['modelscope']}  (headless remote browser: aetherhub auth modelscope --web --tunnel --start)")
+    print(f"    - ModelScope   : {report['auth']['modelscope']}  (zero-tunnel QR: aetherhub auth modelscope --qr --start)")
     print(f"    - Google Colab : {report['auth']['colab']}  (headless: aetherhub auth colab --start)")
     print(f"    - Kaggle       : {report['auth']['kaggle']}  (headless: aetherhub auth kaggle --username <user> --key-stdin)")
     print('  MCP snippet (Claude Code / Cursor / Codex / Meta Muse):')
@@ -1312,8 +1312,8 @@ def _cli_auth(config, target, args, data_dir):
     from compute import auth_sync, radeon_rcc, remote_browser_auth
 
     provider = (target or '').strip().lower()
-    # Remote browser login window (Playwright Chromium + live canvas over one-time HTTPS link)
-    if provider == 'modelscope' or (provider == 'radeon' and (args.web or args.setup or args.status or args.stop)):
+    # Remote browser / Zero-tunnel QR login (Playwright Chromium; works behind strict HTTPS-only MITM sandboxes)
+    if provider == 'modelscope' or (provider == 'radeon' and (args.web or args.qr or args.setup or args.status or args.stop)):
         if args.setup:
             py = remote_browser_auth.ensure_playwright_runtime(
                 config,
@@ -1330,28 +1330,66 @@ def _cli_auth(config, target, args, data_dir):
             res = remote_browser_auth.read_remote_auth_status(config, root=data_dir)
             print(json.dumps({'ok': bool(res.get('authenticated')), **res}, ensure_ascii=False, indent=2))
             return 0 if res.get('authenticated') or res.get('status') in {'waiting', 'starting', 'idle'} else 1
-        use_tunnel = bool(args.tunnel) or (not args.no_tunnel)
+        if args.refresh:
+            res = remote_browser_auth.send_remote_auth_action(config, 'refresh', root=data_dir)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get('ok') else 1
+        if args.click:
+            parts = [p.strip() for p in str(args.click).split(',')]
+            if len(parts) != 2:
+                print('Usage: --click X,Y (e.g. --click 640,360)', file=sys.stderr)
+                return 2
+            res = remote_browser_auth.send_remote_auth_action(config, 'click', x=float(parts[0]), y=float(parts[1]), root=data_dir)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get('ok') else 1
+        if args.drag:
+            parts = [p.strip() for p in str(args.drag).split(',')]
+            if len(parts) != 4:
+                print('Usage: --drag X1,Y1,X2,Y2 (e.g. --drag 420,460,680,460)', file=sys.stderr)
+                return 2
+            res = remote_browser_auth.send_remote_auth_action(
+                config, 'drag', x=float(parts[0]), y=float(parts[1]), x2=float(parts[2]), y2=float(parts[3]), root=data_dir,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get('ok') else 1
+        if args.type_text:
+            res = remote_browser_auth.send_remote_auth_action(config, 'type', text=args.type_text, root=data_dir)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get('ok') else 1
+        if args.press_key:
+            res = remote_browser_auth.send_remote_auth_action(config, 'key', key=args.press_key, root=data_dir)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get('ok') else 1
+
+        run_mode = 'qr' if (args.qr or not args.web) else 'web'
+        use_tunnel = False if run_mode == 'qr' else (bool(args.tunnel) or (not args.no_tunnel))
         ttl_sec = int(args.ttl or remote_browser_auth.DEFAULT_TTL_SEC)
         if args.start:
             res = remote_browser_auth.start_remote_auth_daemon(
                 config,
                 provider,
+                mode=run_mode,
                 use_tunnel=use_tunnel,
                 ttl_sec=ttl_sec,
                 root=data_dir,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res.get('ok') else 1
-        # Interactive foreground mode: start daemon and print link immediately, wait until completed/expired
+        # Interactive foreground mode: start daemon and print link or QR path immediately, wait until completed/expired
         started = remote_browser_auth.start_remote_auth_daemon(
             config,
             provider,
+            mode=run_mode,
             use_tunnel=use_tunnel,
             ttl_sec=ttl_sec,
             root=data_dir,
         )
-        print(f'\n=== {provider} 一次性安全远程登录窗 (免 F12 · 登完自动销毁) ===', flush=True)
-        print(f'请在任意浏览器打开链接完成登录：\n  {started.get("login_url")}\n', flush=True)
+        if run_mode == 'qr':
+            print(f'\n=== {provider} 零隧道扫码登录 (免公网隧道 · 登完自动销毁) ===', flush=True)
+            print(f'二维码截图：{started.get("qr_image")}\n整页截图：{started.get("page_image")}\n', flush=True)
+        else:
+            print(f'\n=== {provider} 一次性安全远程登录窗 (免 F12 · 登完自动销毁) ===', flush=True)
+            print(f'请在任意浏览器打开链接完成登录：\n  {started.get("login_url")}\n', flush=True)
         deadline = time.time() + ttl_sec + 5
         try:
             while time.time() < deadline:
@@ -1632,7 +1670,13 @@ def main(argv=None):
     parser.add_argument('--cookie-file', type=str, default='', help='login 模式从本地文件读取 Cookie 请求头或 JSON')
     # Headless auth & sync options
     parser.add_argument('--site', type=str, default='china', choices=['china', 'global'], help='Radeon Cloud 站点（默认 china）')
+    parser.add_argument('--qr', action='store_true', help='auth 启用零隧道纯对话二维码扫码登录（推荐用于 Meta Muse 等纯 HTTPS 代理沙盒）')
     parser.add_argument('--web', action='store_true', help='auth 启用按需无头 Playwright 远程交互登录窗（免 F12）')
+    parser.add_argument('--refresh', action='store_true', help='auth --qr 刷新当前二维码并重新截图')
+    parser.add_argument('--click', type=str, default='', help='auth --qr 点击登录页面坐标 X,Y 并重新截图')
+    parser.add_argument('--drag', type=str, default='', help='auth --qr 拖拽页面坐标 X1,Y1,X2,Y2（滑块）并重新截图')
+    parser.add_argument('--type', dest='type_text', type=str, default='', help='auth --qr 向当前焦点输入框写入文本并重新截图')
+    parser.add_argument('--key', dest='press_key', type=str, default='', help='auth --qr 发送按键（如 Enter / Backspace）并重新截图')
     parser.add_argument('--tunnel', action='store_true', help='auth --web 或 pair 自动建立 5 分钟一次性公网 HTTPS 隧道')
     parser.add_argument('--no-tunnel', action='store_true', help='auth --web 仅监听本机回环端口，不开临时公网隧道')
     parser.add_argument('--setup', action='store_true', help='auth --web 仅预安装独立 Playwright + Chromium 运行时')

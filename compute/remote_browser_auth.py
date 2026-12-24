@@ -28,12 +28,12 @@ import sys
 import tempfile
 import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from aiohttp import WSMsgType, web
 
 from compute.ephemeral_tunnel import EphemeralTunnel
-from gateway import Attention, atomic_json
+from gateway import Attention, atomic_json, has_explicit_env_proxy
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -95,6 +95,60 @@ def status_file_path(config=None, root=ROOT) -> Path:
 
 def pid_file_path(config=None, root=ROOT) -> Path:
     return _data_root(config, root) / 'private' / 'remote-browser-auth.pid'
+
+
+def cmd_file_path(config=None, root=ROOT) -> Path:
+    return _data_root(config, root) / 'private' / 'remote-browser-cmd.json'
+
+
+def qr_image_path(config=None, provider: str = 'modelscope', root=ROOT) -> Path:
+    safe = ''.join(ch for ch in str(provider or 'modelscope').lower() if ch.isalnum() or ch in '-_') or 'modelscope'
+    return _data_root(config, root) / 'private' / f'{safe}-qr.png'
+
+
+def page_image_path(config=None, provider: str = 'modelscope', root=ROOT) -> Path:
+    safe = ''.join(ch for ch in str(provider or 'modelscope').lower() if ch.isalnum() or ch in '-_') or 'modelscope'
+    return _data_root(config, root) / 'private' / f'{safe}-page.png'
+
+
+def resolve_playwright_proxy() -> dict[str, str] | None:
+    """Parse explicit HTTP(S)_PROXY env vars into a Playwright `proxy` dict (with optional auth & bypass)."""
+    raw = ''
+    for key in ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy'):
+        val = os.environ.get(key, '').strip()
+        if val:
+            raw = val
+            break
+    if not raw:
+        return None
+    parsed = urlsplit(raw if '://' in raw else f'http://{raw}')
+    if not parsed.hostname:
+        return None
+    scheme = parsed.scheme or 'http'
+    port_part = f':{parsed.port}' if parsed.port else ''
+    cfg: dict[str, str] = {'server': f'{scheme}://{parsed.hostname}{port_part}'}
+    if parsed.username:
+        cfg['username'] = unquote(parsed.username)
+    if parsed.password:
+        cfg['password'] = unquote(parsed.password)
+    no_proxy = (os.environ.get('NO_PROXY') or os.environ.get('no_proxy') or '').strip()
+    cfg['bypass'] = no_proxy or '127.0.0.1,localhost,::1'
+    return cfg
+
+
+def should_ignore_https_errors() -> bool:
+    """Enable ignore_https_errors for ephemeral login contexts behind sandbox MITM proxies (e.g. Meta Muse)."""
+    explicit = os.environ.get('AETHERHUB_IGNORE_HTTPS_ERRORS', '').strip().lower()
+    if explicit in {'1', 'true', 'yes'}:
+        return True
+    if explicit in {'0', 'false', 'no'}:
+        return False
+    if has_explicit_env_proxy():
+        return True
+    for ca_var in ('SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS'):
+        if os.environ.get(ca_var, '').strip():
+            return True
+    return False
 
 
 def pw_venv_dir(config=None, root=ROOT) -> Path:
@@ -200,8 +254,27 @@ def ensure_playwright_runtime(config=None, *, root=ROOT, progress_cb=None) -> Pa
         subprocess.run([str(vpy), '-m', 'pip', 'install', '--quiet', 'playwright>=1.49', 'aiohttp>=3.11', 'requests>=2.32'], check=True, timeout=300)
 
     if callable(progress_cb):
-        progress_cb('正在下载 Chromium 浏览器本体（约 150 MB，仅首次需要）…')
-    subprocess.run([str(vpy), '-m', 'playwright', 'install', 'chromium'], check=True, timeout=600)
+        progress_cb('正在下载 Chromium 浏览器本体（约 150 MB，仅首次需要，支持代理与自动重试）…')
+    dl_env = os.environ.copy()
+    ssl_ca = dl_env.get('SSL_CERT_FILE', '').strip()
+    if ssl_ca and Path(ssl_ca).is_file() and not dl_env.get('NODE_EXTRA_CA_CERTS'):
+        dl_env['NODE_EXTRA_CA_CERTS'] = ssl_ca
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            subprocess.run([str(vpy), '-m', 'playwright', 'install', 'chromium'], check=True, env=dl_env, timeout=600)
+            last_err = None
+            break
+        except subprocess.CalledProcessError as exc:
+            last_err = exc
+            if callable(progress_cb):
+                progress_cb(f'Chromium 下载第 {attempt}/3 次中断（可能因代理闪断），2 秒后重试…')
+            time.sleep(2)
+    if last_err is not None:
+        raise Attention(
+            f'Playwright Chromium 下载连续 3 次失败（退出码 {last_err.returncode}）；'
+            '如沙盒代理频繁掐断大文件，可先用 curl -C - 续传浏览器包后重跑。'
+        ) from last_err
 
     probe = _probe_playwright_python(vpy)
     if not probe.get('available'):
@@ -509,23 +582,34 @@ async def run_remote_login_server(
             self._cdp = None
             self._tmp_dir = Path(tempfile.mkdtemp(prefix='aetherhub-rba-'))
 
-        async def start(self, on_frame):
+        async def start(self, on_frame=None, *, enable_screencast: bool = True):
             from playwright.async_api import async_playwright
             self._pw = await async_playwright().start()
-            self._ctx = await self._pw.chromium.launch_persistent_context(
-                str(self._tmp_dir),
-                headless=True,
-                viewport={'width': VIEWPORT_W, 'height': VIEWPORT_H},
-                locale='zh-CN',
-                user_agent=(
+            proxy_cfg = resolve_playwright_proxy()
+            ignore_https = should_ignore_https_errors()
+            launch_args = [
+                '--disable-blink-features=AutomationControlled',
+                '--no-sandbox',
+                '--disable-dev-shm-usage',
+            ]
+            if ignore_https:
+                launch_args.append('--ignore-certificate-errors')
+            ctx_kwargs: dict[str, Any] = {
+                'headless': True,
+                'viewport': {'width': VIEWPORT_W, 'height': VIEWPORT_H},
+                'locale': 'zh-CN',
+                'ignore_https_errors': ignore_https,
+                'user_agent': (
                     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
                     '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
                 ),
-                args=[
-                    '--disable-blink-features=AutomationControlled',
-                    '--no-sandbox',
-                    '--disable-dev-shm-usage',
-                ],
+                'args': launch_args,
+            }
+            if proxy_cfg:
+                ctx_kwargs['proxy'] = proxy_cfg
+            self._ctx = await self._pw.chromium.launch_persistent_context(
+                str(self._tmp_dir),
+                **ctx_kwargs,
             )
             self._page = self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page()
 
@@ -536,24 +620,25 @@ async def run_remote_login_server(
                     await route.abort('blockedbyclient')
 
             await self._ctx.route('**/*', _route_guard)
-            self._cdp = await self._ctx.new_cdp_session(self._page)
+            if enable_screencast and on_frame is not None:
+                self._cdp = await self._ctx.new_cdp_session(self._page)
 
-            def _on_screencast(params):
-                data = params.get('data') or ''
-                sid = params.get('sessionId')
-                if sid is not None:
-                    asyncio.create_task(self._cdp.send('Page.screencastFrameAck', {'sessionId': sid}))
-                if data:
-                    asyncio.create_task(on_frame(data))
+                def _on_screencast(params):
+                    data = params.get('data') or ''
+                    sid = params.get('sessionId')
+                    if sid is not None:
+                        asyncio.create_task(self._cdp.send('Page.screencastFrameAck', {'sessionId': sid}))
+                    if data:
+                        asyncio.create_task(on_frame(data))
 
-            self._cdp.on('Page.screencastFrame', _on_screencast)
-            await self._cdp.send('Page.startScreencast', {
-                'format': 'jpeg',
-                'quality': 72,
-                'maxWidth': VIEWPORT_W,
-                'maxHeight': VIEWPORT_H,
-                'everyNthFrame': 1,
-            })
+                self._cdp.on('Page.screencastFrame', _on_screencast)
+                await self._cdp.send('Page.startScreencast', {
+                    'format': 'jpeg',
+                    'quality': 72,
+                    'maxWidth': VIEWPORT_W,
+                    'maxHeight': VIEWPORT_H,
+                    'everyNthFrame': 1,
+                })
             await self._page.goto(spec['login_url'], wait_until='domcontentloaded', timeout=30000)
 
         async def handle_input(self, msg: dict[str, Any]):
@@ -770,18 +855,444 @@ async def run_remote_login_server(
         pid_file_path(config, root).unlink(missing_ok=True)
 
 
+def _cleanup_qr_artifacts(data_dir: Path, provider: str) -> None:
+    for p in (
+        qr_image_path({'workbench_root': str(data_dir)}, provider, data_dir),
+        page_image_path({'workbench_root': str(data_dir)}, provider, data_dir),
+        cmd_file_path({'workbench_root': str(data_dir)}, data_dir),
+    ):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+async def run_qr_login_session(
+    config: dict,
+    provider: str,
+    *,
+    ttl_sec: int = DEFAULT_TTL_SEC,
+    root: Path = ROOT,
+    driver_factory=None,
+) -> dict[str, Any]:
+    """Zero-tunnel chat-native QR/screenshot login session (works behind strict HTTPS-only MITM sandboxes like Meta Muse)."""
+    spec = PROVIDER_SPECS.get(provider)
+    if not spec:
+        raise Attention(f'不支持远程浏览器登录平台：{provider}（可选：modelscope、radeon）')
+
+    data_dir = _data_root(config, root)
+    ttl = max(30, min(MAX_TTL_SEC, int(ttl_sec or DEFAULT_TTL_SEC)))
+    session_id = f'qr_{secrets.token_hex(6)}'
+    expires_at = int(time.time()) + ttl
+    qr_path = qr_image_path(config, provider, data_dir)
+    page_path = page_image_path(config, provider, data_dir)
+    cmd_path = cmd_file_path(config, data_dir)
+    qr_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd_path.unlink(missing_ok=True)
+
+    _write_status(data_dir, {
+        'session_id': session_id,
+        'provider': provider,
+        'mode': 'qr',
+        'status': 'starting',
+        'authenticated': False,
+        'expires_at': expires_at,
+        'message': f'正在沙盒内无隧道启动 {spec["label"]} 扫码登录浏览器…',
+    })
+
+    class _PlaywrightQrDriver:
+        def __init__(self):
+            self._pw = None
+            self._ctx = None
+            self._page = None
+            self._tmp_dir = Path(tempfile.mkdtemp(prefix='aetherhub-qr-'))
+
+        async def start(self):
+            from playwright.async_api import async_playwright
+            self._pw = await async_playwright().start()
+            proxy_cfg = resolve_playwright_proxy()
+            ignore_https = should_ignore_https_errors()
+            launch_args = [
+                '--disable-blink-features=AutomationControlled',
+                '--no-sandbox',
+                '--disable-dev-shm-usage',
+            ]
+            if ignore_https:
+                launch_args.append('--ignore-certificate-errors')
+            ctx_kwargs: dict[str, Any] = {
+                'headless': True,
+                'viewport': {'width': VIEWPORT_W, 'height': VIEWPORT_H},
+                'locale': 'zh-CN',
+                'ignore_https_errors': ignore_https,
+                'user_agent': (
+                    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                    '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+                ),
+                'args': launch_args,
+            }
+            if proxy_cfg:
+                ctx_kwargs['proxy'] = proxy_cfg
+            self._ctx = await self._pw.chromium.launch_persistent_context(str(self._tmp_dir), **ctx_kwargs)
+            self._page = self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page()
+
+            async def _route_guard(route):
+                if is_url_allowed(provider, route.request.url):
+                    await route.continue_()
+                else:
+                    await route.abort('blockedbyclient')
+
+            await self._ctx.route('**/*', _route_guard)
+            await self._page.goto(spec['login_url'], wait_until='domcontentloaded', timeout=35000)
+            try:
+                await self._page.wait_for_load_state('networkidle', timeout=8000)
+            except Exception:
+                pass
+            await asyncio.sleep(1.8)
+
+        async def activate_qr_view(self):
+            """Best-effort click on QR-login tab/toggle across main page and login iframes."""
+            if self._page is None:
+                return
+            toggle_selectors = (
+                '.icon-qrcode',
+                '[class*="qrcode-switch"]',
+                '[class*="qr-switch"]',
+                '[class*="login-switch"]',
+                'text=扫码登录',
+                'text=二维码登录',
+                'text=微信登录',
+                'text=支付宝登录',
+            )
+            frames = [self._page] + [f for f in self._page.frames if f != self._page.main_frame]
+            # If a prominent square QR canvas/image is already visible, don't toggle away from it.
+            for frame in frames:
+                try:
+                    existing_qr = await frame.locator('canvas, img[src*="qr"], img[alt*="二维码"], [class*="qrcode"] img').first.bounding_box(timeout=600)
+                    if existing_qr and existing_qr['width'] >= 110 and existing_qr['height'] >= 110:
+                        return
+                except Exception:
+                    pass
+            for frame in frames:
+                for sel in toggle_selectors:
+                    try:
+                        loc = frame.locator(sel).first
+                        if await loc.is_visible(timeout=500):
+                            await loc.click(timeout=2000)
+                            await asyncio.sleep(1.8)
+                            return
+                    except Exception:
+                        continue
+
+        async def capture_qr(self, out_qr: Path, out_page: Path) -> dict[str, Any]:
+            if self._page is None:
+                return {'cropped': False, 'url': ''}
+            await self._page.screenshot(path=str(out_page), type='png')
+            qr_box = None
+            qr_selectors = (
+                '[class*="qrcode"] canvas',
+                '[class*="qrcode"] img',
+                '[class*="qr-code"] canvas',
+                '[class*="qr-code"] img',
+                'img[src*="qr"]',
+                'img[alt*="二维码"]',
+                'canvas',
+            )
+            frames = [self._page] + [f for f in self._page.frames if f != self._page.main_frame]
+            for frame in frames:
+                for sel in qr_selectors:
+                    try:
+                        loc = frame.locator(sel).first
+                        box = await loc.bounding_box(timeout=500)
+                        if box and 100 <= box['width'] <= 520 and 100 <= box['height'] <= 520:
+                            ratio = box['width'] / max(1.0, box['height'])
+                            if 0.75 <= ratio <= 1.35:
+                                qr_box = box
+                                break
+                    except Exception:
+                        continue
+                if qr_box:
+                    break
+            cropped = False
+            if qr_box:
+                pad_x, pad_y = 48, 56
+                x = max(0, qr_box['x'] - pad_x)
+                y = max(0, qr_box['y'] - pad_y)
+                w = min(VIEWPORT_W - x, qr_box['width'] + pad_x * 2)
+                h = min(VIEWPORT_H - y, qr_box['height'] + pad_y * 2)
+                try:
+                    await self._page.screenshot(path=str(out_qr), type='png', clip={'x': x, 'y': y, 'width': w, 'height': h})
+                    cropped = True
+                except Exception:
+                    shutil.copy2(out_page, out_qr)
+            else:
+                shutil.copy2(out_page, out_qr)
+            if os.name != 'nt':
+                for fpath in (out_qr, out_page):
+                    try:
+                        os.chmod(fpath, 0o600)
+                    except OSError:
+                        pass
+            return {'cropped': cropped, 'url': str(self._page.url or '')}
+
+        async def perform_action(self, cmd: dict[str, Any]) -> None:
+            if self._page is None:
+                return
+            act = str(cmd.get('action') or '').strip().lower()
+            if act == 'refresh':
+                clicked = False
+                frames = [self._page] + [f for f in self._page.frames if f != self._page.main_frame]
+                for frame in frames:
+                    for sel in ('text=刷新', 'text=重新获取', '[class*="refresh"]'):
+                        try:
+                            loc = frame.locator(sel).first
+                            if await loc.is_visible(timeout=400):
+                                await loc.click(timeout=1500)
+                                clicked = True
+                                break
+                        except Exception:
+                            continue
+                    if clicked:
+                        break
+                if not clicked:
+                    await self._page.reload(wait_until='domcontentloaded', timeout=25000)
+                await asyncio.sleep(1.8)
+                await self.activate_qr_view()
+            elif act == 'click':
+                await self._page.mouse.click(float(cmd.get('x', 0)), float(cmd.get('y', 0)))
+                await asyncio.sleep(1.5)
+            elif act == 'drag':
+                x1, y1 = float(cmd.get('x', 0)), float(cmd.get('y', 0))
+                x2, y2 = float(cmd.get('x2', x1)), float(cmd.get('y2', y1))
+                await self._page.mouse.move(x1, y1)
+                await self._page.mouse.down()
+                steps = 16
+                for i in range(1, steps + 1):
+                    await self._page.mouse.move(x1 + (x2 - x1) * (i / steps), y1 + (y2 - y1) * (i / steps))
+                    await asyncio.sleep(0.025)
+                await self._page.mouse.up()
+                await asyncio.sleep(1.2)
+            elif act == 'type' and cmd.get('text'):
+                await self._page.keyboard.insert_text(str(cmd['text']))
+                await asyncio.sleep(0.5)
+            elif act == 'key' and cmd.get('key'):
+                await self._page.keyboard.press(str(cmd['key']))
+                await asyncio.sleep(0.8)
+
+        async def get_cookies(self) -> list[dict]:
+            if self._ctx is None:
+                return []
+            return await self._ctx.cookies(spec['cookie_urls'])
+
+        async def close(self):
+            try:
+                if self._ctx is not None:
+                    await self._ctx.close()
+            except Exception:
+                pass
+            try:
+                if self._pw is not None:
+                    await self._pw.stop()
+            except Exception:
+                pass
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+    driver = driver_factory() if callable(driver_factory) else _PlaywrightQrDriver()
+    result_holder: dict[str, Any] = {
+        'ok': False,
+        'status': 'expired',
+        'mode': 'qr',
+        'provider': provider,
+        'authenticated': False,
+        'message': '一次性扫码登录会话已超时自动销毁。',
+    }
+    try:
+        await driver.start()
+        await driver.activate_qr_view()
+        cap = await driver.capture_qr(qr_path, page_path)
+        last_cmd_id = ''
+        qr_updated_at = int(time.time())
+        _write_status(data_dir, {
+            'session_id': session_id,
+            'provider': provider,
+            'mode': 'qr',
+            'status': 'waiting',
+            'authenticated': False,
+            'qr_image': str(qr_path),
+            'page_image': str(page_path),
+            'qr_cropped': bool(cap.get('cropped')),
+            'page_url': cap.get('url', ''),
+            'qr_updated_at': qr_updated_at,
+            'last_cmd_id': last_cmd_id,
+            'expires_at': expires_at,
+            'message': f'已生成 {spec["label"]} 扫码登录截图（零公网隧道），请在对话展示 qr_image 供手机扫码；完成后自动保存并销毁。',
+        })
+
+        required_names = set(spec['required_cookies'])
+        seen_sig = ''
+        deadline = time.monotonic() + ttl
+        while time.monotonic() < deadline:
+            # 1) Process any incoming chat-driven action (refresh / click / drag / type / key / cancel)
+            if cmd_path.is_file():
+                try:
+                    cmd = json.loads(cmd_path.read_text(encoding='utf8'))
+                except (OSError, ValueError):
+                    cmd = None
+                cmd_path.unlink(missing_ok=True)
+                if isinstance(cmd, dict):
+                    cid = str(cmd.get('cmd_id') or '')
+                    if str(cmd.get('action') or '').lower() == 'cancel':
+                        result_holder.update({
+                            'ok': False,
+                            'status': 'cancelled',
+                            'authenticated': False,
+                            'message': '已手动取消并销毁扫码登录会话。',
+                        })
+                        break
+                    try:
+                        await driver.perform_action(cmd)
+                        cap = await driver.capture_qr(qr_path, page_path)
+                        last_cmd_id = cid
+                        qr_updated_at = int(time.time())
+                        _write_status(data_dir, {
+                            'session_id': session_id,
+                            'provider': provider,
+                            'mode': 'qr',
+                            'status': 'waiting',
+                            'authenticated': False,
+                            'qr_image': str(qr_path),
+                            'page_image': str(page_path),
+                            'qr_cropped': bool(cap.get('cropped')),
+                            'page_url': cap.get('url', ''),
+                            'qr_updated_at': qr_updated_at,
+                            'last_cmd_id': last_cmd_id,
+                            'expires_at': expires_at,
+                            'message': f'已执行操作（{cmd.get("action")}）并刷新扫码截图。',
+                        })
+                    except Exception as exc:
+                        last_cmd_id = cid
+                        _write_status(data_dir, {
+                            'session_id': session_id,
+                            'provider': provider,
+                            'mode': 'qr',
+                            'status': 'waiting',
+                            'authenticated': False,
+                            'qr_image': str(qr_path),
+                            'page_image': str(page_path),
+                            'qr_updated_at': qr_updated_at,
+                            'last_cmd_id': last_cmd_id,
+                            'expires_at': expires_at,
+                            'message': f'页面交互提示：{str(exc)[:120]}',
+                        })
+
+            # 2) Poll HttpOnly cookies
+            try:
+                cookies = await driver.get_cookies()
+                present = {c.get('name'): c.get('value') for c in cookies if isinstance(c, dict) and c.get('value')}
+                if required_names.issubset(present.keys()):
+                    sig = '|'.join(f'{k}:{present[k][:8]}' for k in sorted(required_names))
+                    if sig != seen_sig:
+                        seen_sig = sig
+                        try:
+                            saved = await asyncio.to_thread(_save_captured_cookies, config, provider, cookies, root=data_dir)
+                            result_holder.update({
+                                'ok': True,
+                                'status': 'authorized',
+                                'mode': 'qr',
+                                'authenticated': True,
+                                'provider': provider,
+                                'storage': saved.get('storage'),
+                                'message': saved.get('message') or f'{spec["label"]} 扫码登录成功，凭据已加密保存并销毁临时浏览器。',
+                            })
+                            break
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            await asyncio.sleep(1.2)
+
+        _write_status(data_dir, {
+            'session_id': session_id,
+            'provider': provider,
+            'mode': 'qr',
+            'status': result_holder['status'],
+            'authenticated': bool(result_holder.get('authenticated')),
+            'expires_at': expires_at,
+            'message': result_holder['message'],
+        })
+        return result_holder
+    except Exception as exc:
+        _write_status(data_dir, {
+            'session_id': session_id,
+            'provider': provider,
+            'mode': 'qr',
+            'status': 'failed',
+            'authenticated': False,
+            'expires_at': expires_at,
+            'message': f'无隧道扫码登录启动失败：{exc}',
+        })
+        raise
+    finally:
+        await driver.close()
+        _cleanup_qr_artifacts(data_dir, provider)
+        pid_file_path(config, root).unlink(missing_ok=True)
+
+
+def send_remote_auth_action(
+    config: dict,
+    action: str,
+    *,
+    x: float | None = None,
+    y: float | None = None,
+    x2: float | None = None,
+    y2: float | None = None,
+    text: str = '',
+    key: str = '',
+    root: Path = ROOT,
+    timeout_sec: float = 15.0,
+) -> dict[str, Any]:
+    """Send a refresh/click/drag/type/key action to a live `--qr` daemon and wait for the refreshed screenshot."""
+    data_dir = _data_root(config, root)
+    st = read_remote_auth_status(config, root=data_dir)
+    if st.get('status') not in {'waiting', 'starting'}:
+        raise Attention('当前没有等待中的扫码登录会话，请先运行 `aetherhub auth modelscope --qr --start`。')
+    cmd_id = f'cmd_{secrets.token_hex(4)}'
+    payload: dict[str, Any] = {'cmd_id': cmd_id, 'action': str(action).strip().lower()}
+    if x is not None:
+        payload['x'] = float(x)
+    if y is not None:
+        payload['y'] = float(y)
+    if x2 is not None:
+        payload['x2'] = float(x2)
+    if y2 is not None:
+        payload['y2'] = float(y2)
+    if text:
+        payload['text'] = str(text)
+    if key:
+        payload['key'] = str(key)
+    atomic_json(cmd_file_path(config, data_dir), payload)
+    deadline = time.monotonic() + max(3.0, timeout_sec)
+    while time.monotonic() < deadline:
+        cur = read_remote_auth_status(config, root=data_dir)
+        if cur.get('last_cmd_id') == cmd_id or cur.get('status') not in {'waiting', 'starting'}:
+            return {'ok': cur.get('status') in {'waiting', 'authorized'}, **cur}
+        time.sleep(0.35)
+    raise Attention('等待扫码登录会话响应操作超时，请检查 --status 或重新发起。')
+
+
 def start_remote_auth_daemon(
     config: dict,
     provider: str,
     *,
+    mode: str = 'web',
     use_tunnel: bool = True,
     ttl_sec: int = DEFAULT_TTL_SEC,
     root: Path = ROOT,
     wait_ready_sec: float = 45.0,
 ) -> dict[str, Any]:
-    """Non-blocking daemon launcher for AI agents (Meta Muse) & web UI: returns login_url immediately."""
+    """Non-blocking daemon launcher for AI agents (Meta Muse) & web UI: returns login_url (`web`) or qr_image (`qr`) immediately."""
     if provider not in PROVIDER_SPECS:
         raise Attention(f'不支持远程浏览器登录平台：{provider}')
+    run_mode = 'qr' if str(mode or '').strip().lower() == 'qr' else 'web'
     data_dir = _data_root(config, root)
     stop_remote_auth_session(config, root=data_dir)
 
@@ -792,20 +1303,32 @@ def start_remote_auth_daemon(
     # Clear stale status before launching
     status_file_path(config, data_dir).unlink(missing_ok=True)
 
-    runner_code = (
-        "import asyncio, json, sys; from pathlib import Path; "
-        "sys.path.insert(0, sys.argv[1]); "
-        "from bootstrap import configuration; "
-        "from compute.remote_browser_auth import run_remote_login_server; "
-        "data_dir = Path(sys.argv[2]); provider = sys.argv[3]; "
-        "use_tunnel = sys.argv[4] == '1'; ttl = int(sys.argv[5]); "
-        "cfg = configuration(data_dir); "
-        "asyncio.run(run_remote_login_server(cfg, provider, use_tunnel=use_tunnel, ttl_sec=ttl, root=data_dir))"
-    )
-    cmd = [
-        str(pw_py), '-B', '-X', 'utf8', '-c', runner_code,
-        str(ROOT), str(data_dir), provider, '1' if use_tunnel else '0', str(int(ttl_sec or DEFAULT_TTL_SEC)),
-    ]
+    if run_mode == 'qr':
+        runner_code = (
+            "import asyncio, sys; from pathlib import Path; "
+            "sys.path.insert(0, sys.argv[1]); "
+            "from bootstrap import configuration; "
+            "from compute.remote_browser_auth import run_qr_login_session; "
+            "data_dir = Path(sys.argv[2]); provider = sys.argv[3]; ttl = int(sys.argv[4]); "
+            "cfg = configuration(data_dir); "
+            "asyncio.run(run_qr_login_session(cfg, provider, ttl_sec=ttl, root=data_dir))"
+        )
+        cmd = [str(pw_py), '-B', '-X', 'utf8', '-c', runner_code, str(ROOT), str(data_dir), provider, str(int(ttl_sec or DEFAULT_TTL_SEC))]
+    else:
+        runner_code = (
+            "import asyncio, json, sys; from pathlib import Path; "
+            "sys.path.insert(0, sys.argv[1]); "
+            "from bootstrap import configuration; "
+            "from compute.remote_browser_auth import run_remote_login_server; "
+            "data_dir = Path(sys.argv[2]); provider = sys.argv[3]; "
+            "use_tunnel = sys.argv[4] == '1'; ttl = int(sys.argv[5]); "
+            "cfg = configuration(data_dir); "
+            "asyncio.run(run_remote_login_server(cfg, provider, use_tunnel=use_tunnel, ttl_sec=ttl, root=data_dir))"
+        )
+        cmd = [
+            str(pw_py), '-B', '-X', 'utf8', '-c', runner_code,
+            str(ROOT), str(data_dir), provider, '1' if use_tunnel else '0', str(int(ttl_sec or DEFAULT_TTL_SEC)),
+        ]
     kwargs: dict[str, Any] = {'stdin': subprocess.DEVNULL}
     if os.name == 'nt':
         kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'DETACHED_PROCESS', 0)
@@ -821,7 +1344,8 @@ def start_remote_auth_daemon(
     deadline = time.monotonic() + max(10.0, wait_ready_sec)
     while time.monotonic() < deadline:
         st = read_remote_auth_status(config, root=data_dir)
-        if st.get('status') == 'waiting' and st.get('login_url'):
+        ready_field = st.get('qr_image') if run_mode == 'qr' else st.get('login_url')
+        if st.get('status') == 'waiting' and ready_field:
             return {'ok': True, **st}
         if st.get('status') in {'failed', 'authorized', 'cancelled'}:
             return {'ok': st.get('status') == 'authorized', **st}

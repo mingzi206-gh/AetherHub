@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from gateway import Attention
+from gateway import Attention, has_explicit_env_proxy, session as gateway_session
 
 CF_RE = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com')
 LHR_RE = re.compile(r'https://[a-z0-9-]+\.lhr\.life')
@@ -63,8 +63,7 @@ def download_cloudflared(data_root: Path) -> Path | None:
     target = bin_dir / ('cloudflared.exe' if sys_name == 'windows' else 'cloudflared')
     part = target.with_suffix(target.suffix + '.part')
     try:
-        s = requests.Session()
-        s.trust_env = False
+        s = gateway_session()
         with s.get(url, stream=True, timeout=(15, 90), allow_redirects=True) as r:
             if not r.ok:
                 return None
@@ -86,22 +85,22 @@ def _is_url_reachable(url: str, probe_path: str = '/healthz', wait_sec: float = 
     if not host:
         return False
     deadline = time.monotonic() + max(3.0, wait_sec)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     target = url.rstrip('/') + probe_path
-    while time.monotonic() < deadline:
-        try:
-            socket.getaddrinfo(host, 443)
-            req = urllib.request.Request(target, headers={'User-Agent': 'AetherHub/0.2.1'})
-            with opener.open(req, timeout=4.0) as resp:
-                if 200 <= resp.status < 500:
+    use_env_proxy = has_explicit_env_proxy()
+    sess = gateway_session()
+    try:
+        while time.monotonic() < deadline:
+            try:
+                if not use_env_proxy:
+                    socket.getaddrinfo(host, 443)
+                resp = sess.get(target, headers={'User-Agent': 'AetherHub/0.2.2'}, timeout=4.0, allow_redirects=False)
+                if 200 <= resp.status_code < 500:
                     return True
-        except urllib.error.HTTPError as exc:
-            # 401/403/404 from our own server still proves the tunnel routes cleanly to loopback!
-            if 400 <= exc.code < 500:
-                return True
-        except Exception:
-            pass
-        time.sleep(1.2)
+            except Exception:
+                pass
+            time.sleep(1.2)
+    finally:
+        sess.close()
     return False
 
 
