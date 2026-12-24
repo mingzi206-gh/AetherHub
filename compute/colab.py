@@ -379,7 +379,7 @@ if mode in ('kernel', 'recover_url') and target_proxy and getattr(target_proxy, 
                 cr = sess.get(f'{p_url}/api/contents/content/{rel}/cf_url.txt', params=params, headers=hdrs, timeout=10)
                 if cr.status_code == 200:
                     val = str(cr.json().get('content') or '').strip()
-                    if val.startswith('https://') and '.trycloudflare.com' in val:
+                    if val.startswith('https://') and ('.trycloudflare.com' in val or '.pinggy.' in val or '.lhr.life' in val):
                         out['cf_url'] = val
             except Exception:
                 pass

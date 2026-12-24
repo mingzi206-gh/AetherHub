@@ -102,6 +102,23 @@ def radeon(config):
         session_fn=session,
     )
     if login_state != 'ready' or not isinstance(data, dict):
+        from compute import radeon_rcc
+        if radeon_rcc.has_rcc_credential(config):
+            rcc_info = radeon_rcc.rcc_probe_account_and_instance(config, session_factory=session)
+            if rcc_info.get('authenticated'):
+                inst = rcc_info.get('instance') or {}
+                if inst.get('ready') is True:
+                    runtime = 'running'
+                else:
+                    parsed = notebook_state(inst.get('status'))
+                    runtime = parsed if parsed != 'unknown' else 'stopped'
+                quota = quota_value(rcc_info.get('credits'), 'credits')
+                res = snapshot('ready', runtime, quota, quota_state='unavailable')
+                res['auth_mode'] = 'rcc'
+                res['auto_launch'] = True
+                if rcc_info.get('unlimited_credits'):
+                    res['unlimited_credits'] = True
+                return res
         return snapshot(login_state, quota_state='unavailable')
     if data.get('ready') is True:
         runtime = 'running'

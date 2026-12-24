@@ -1109,6 +1109,71 @@ class Release:
         except core.UserError as err:
             raise Attention(str(err)) from None
 
+    def _wait_radeon_via_rcc(self, config, emit, cancel, *, retry_sec=12, until=None, started_at=None):
+        """Auto-queue & wait for Radeon Cloud 48GB via official RCC /api/cli/instances (cookie-free)."""
+        from compute import radeon_rcc
+
+        t0 = started_at if started_at is not None else time.monotonic()
+        last_msg = None
+        last_attempt = 0.0
+        queue_round = 0
+
+        def _emit_once(msg):
+            nonlocal last_msg
+            if msg != last_msg:
+                emit(msg)
+                last_msg = msg
+
+        def _elapsed():
+            mins = max(0, int((time.monotonic() - t0) // 60))
+            return f"{mins} 分钟" if mins >= 1 else "不足 1 分钟"
+
+        while True:
+            probe = radeon_rcc.rcc_probe_account_and_instance(config)
+            if not probe.get("authenticated"):
+                raise Attention("Radeon Cloud 官方 RCC 令牌已失效，请运行「官方链接授权」或 `aetherhub auth radeon` 后重试。")
+            inst = probe.get("instance") or {}
+            st = str(inst.get("status") or "").strip().lower()
+            if inst.get("ready") or st in {"running", "ready"}:
+                if last_msg is not None:
+                    emit("检测到 Radeon Cloud 48GB 已通过官方 RCC 通道就绪，正在自动续接部署…")
+                return
+            if until is not None and time.monotonic() >= until:
+                raise Attention("等待 Radeon Cloud (RCC) 实例启动超时，请稍后重试或切换其他节点。")
+            if st in {"starting", "creating", "pending", "initializing", "allocating", "queued"}:
+                _emit_once(f"Radeon Cloud (RCC) 正在分配/启动 GPU（状态：{st}，已等待 {_elapsed()}），每 5 秒自动探测…")
+                if cancel.wait(5):
+                    raise Stopped("已结束本机等待。")
+                continue
+            now = time.monotonic()
+            if now - last_attempt >= retry_sec:
+                last_attempt = now
+                queue_round += 1
+                res = radeon_rcc.rcc_create_instance(config)
+                rst = res.get("status")
+                if rst in {"ready", "queued", "already_active"}:
+                    _emit_once(
+                        f"已通过官方 RCC API 提交 Radeon Cloud 第 {queue_round} 轮开机/排队请求，每 5 秒监测就绪状态…"
+                    )
+                    if cancel.wait(5):
+                        raise Stopped("已结束本机等待。")
+                    continue
+                if rst == "auth_required":
+                    raise Attention(res.get("message") or "Radeon Cloud RCC 令牌已失效，请重新授权。")
+                if rst == "queue_full":
+                    _emit_once(
+                        f"Radeon Cloud 资源池暂满（第 {queue_round} 轮，累计 {_elapsed()}），每 {retry_sec} 秒自动重试官方 RCC 排队…"
+                    )
+                else:
+                    code = str(res.get("code") or "").lower()
+                    if "credit" in code or "insufficient" in code:
+                        raise Attention("Radeon Cloud 积分不足，无法启动实例，请先补充积分或切换其他节点。")
+                    _emit_once(
+                        f"Radeon Cloud (RCC) 开机暂未成功（{res.get('message') or '等待重试'}），{retry_sec} 秒后继续重试…"
+                    )
+            if cancel.wait(min(5, retry_sec)):
+                raise Stopped("已结束本机等待。")
+
     def wait_radeon(self, config, emit, cancel):
         from compute import radeon as radeon_mod
 
@@ -1160,7 +1225,10 @@ class Release:
                 allow_browser_fallback=False,
             )
             if login_state == "unconfigured":
-                raise Attention("尚未导入 Radeon Cloud 登录，请先前往「算力节点」登录后再部署。")
+                from compute import radeon_rcc
+                if radeon_rcc.has_rcc_credential(config):
+                    return self._wait_radeon_via_rcc(config, emit, cancel, retry_sec=retry_sec, until=until, started_at=started_at)
+                raise Attention("尚未导入 Radeon Cloud 登录，请先前往「算力节点」完成官方链接授权或登录后再部署。")
             if login_state == "expired":
                 raise Attention("Radeon Cloud 登录已失效，请前往「算力节点」重新登录后重试。")
             if isinstance(state, dict) and state.get("ready"):

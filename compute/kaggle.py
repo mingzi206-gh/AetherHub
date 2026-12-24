@@ -191,7 +191,8 @@ def kaggle_llama_service_source(key, selection, config=None, *, root=ROOT):
 
     _, _, model = catalog.details(selection, config=config)
     artifact = catalog.manifest(selection, config=config)
-    template = (Path(root) / 'recipes/kaggle/llama_service.py').read_text(encoding='utf8')
+    import aetherhub_paths
+    template = aetherhub_paths.asset_path('recipes', 'kaggle', 'llama_service.py', code_root=Path(root)).read_text(encoding='utf8')
     helper = (Path(root) / 'model_artifacts.py').read_text(encoding='utf8')
     inject = 'exec(compile(' + repr(helper) + ', "model_artifacts.py", "exec"), globals())\n'
     source = template.replace("MODEL = '__MODEL_ALIAS__'", inject + 'MODEL = ' + repr(model['alias']), 1)
@@ -207,7 +208,8 @@ def kaggle_strata_service_source(key, selection, config=None, *, root=ROOT):
     """Build self-contained Strata CUDA (sm_75+) Kaggle Dual-T4 script with /kaggle/input auto-mount."""
     _, _, model = catalog.details(selection, config=config)
     artifact = catalog.manifest(selection, config=config)
-    template = (Path(root) / 'recipes/kaggle/strata_service.py').read_text(encoding='utf8')
+    import aetherhub_paths
+    template = aetherhub_paths.asset_path('recipes', 'kaggle', 'strata_service.py', code_root=Path(root)).read_text(encoding='utf8')
     source = template.replace("MODEL = '__MODEL_ALIAS__'", 'MODEL = ' + repr(model['alias']), 1)
     source = source.replace('CONTEXT = 65536', 'CONTEXT = ' + str(int(selection['context'])), 1)
     source = source.replace("KEY = '__WORKBENCH_KEY__'", 'KEY = ' + repr(key), 1)
@@ -253,7 +255,8 @@ def prepare_kaggle(
     old_root = Path(config.get('kaggle_root', Path(config.get('workbench_root', root)) / 'private/kaggle'))
     if config.get('portable') or config.get('release_task'):
         old = {'api_key': '__WORKBENCH_KEY__'}
-        source = (Path(root) / 'recipes/kaggle/service.py').read_text(encoding='utf8')
+        import aetherhub_paths
+        source = aetherhub_paths.asset_path('recipes', 'kaggle', 'service.py', code_root=Path(root)).read_text(encoding='utf8')
         metadata = dict(
             code_file='service.py',
             language='python',

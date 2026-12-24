@@ -352,7 +352,8 @@ def _read_catalog_json(filename):
             result[name] = value
         return result
     try:
-        path = ROOT / filename
+        import aetherhub_paths
+        path = aetherhub_paths.asset_path(filename, code_root=ROOT)
         stat = path.stat()
         stamp = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
         cached = _JSON_CACHE.get(path)

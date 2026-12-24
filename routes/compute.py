@@ -207,10 +207,134 @@ def register(app, ctx):
     app.router.add_get('/api/compute/runtime-versions', runtime_versions_get)
     app.router.add_post('/api/compute/runtime-versions', runtime_versions_save)
     app.router.add_get('/api/compute/colab/settings', colab_settings_get)
+    from compute import auth_sync as compute_auth_sync
+    from compute import radeon_rcc as compute_radeon_rcc
+
+    pairing_mgr = compute_auth_sync.PairingManager()
+
+    async def radeon_rcc_start(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        site = str((body or {}).get('site') or 'china').strip().lower()
+        base_url = str((body or {}).get('base_url') or '').strip() or None
+        res = await asyncio.to_thread(
+            compute_radeon_rcc.start_rcc_auth,
+            ctx.config,
+            site=site,
+            base_url=base_url,
+            root=ctx.root,
+        )
+        return web.json_response(res)
+
+    async def radeon_rcc_poll(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        tx_id = str((body or {}).get('transaction_id') or '').strip() or None
+        res = await asyncio.to_thread(
+            compute_radeon_rcc.poll_rcc_auth,
+            ctx.config,
+            transaction_id=tx_id,
+            root=ctx.root,
+        )
+        if res.get('authenticated'):
+            ctx.compute.invalidate()
+            ctx.broadcast('state')
+        return web.json_response(res)
+
+    async def radeon_rcc_logout(request):
+        res = await asyncio.to_thread(compute_radeon_rcc.rcc_logout, ctx.config, root=ctx.root)
+        ctx.compute.invalidate()
+        ctx.broadcast('state')
+        return web.json_response(res)
+
+    async def auth_pair_start(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        ttl = int((body or {}).get('ttl_sec') or 300)
+        provs = (body or {}).get('providers') if isinstance((body or {}).get('providers'), list) else None
+        res = pairing_mgr.start(ttl_sec=ttl, providers=provs)
+        return web.json_response(res)
+
+    async def auth_pair_push(request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise Attention('配对推送格式无效。')
+        res = await asyncio.to_thread(
+            pairing_mgr.consume_push,
+            ctx.config,
+            pair_id=str(body.get('pair_id') or ''),
+            code=str(body.get('code') or ''),
+            envelope=body.get('envelope') or {},
+            root=ctx.root,
+        )
+        ctx.compute.invalidate()
+        ctx.broadcast('state')
+        return web.json_response(res)
+
+    async def auth_sync_export(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        provs = (body or {}).get('providers') if isinstance((body or {}).get('providers'), list) else None
+        passcode = str((body or {}).get('passcode') or '').strip() or None
+        ttl = int((body or {}).get('ttl_sec') or 900)
+        res = await asyncio.to_thread(
+            compute_auth_sync.export_encrypted_sync_bundle,
+            ctx.config,
+            providers=provs,
+            passcode=passcode,
+            ttl_sec=ttl,
+            root=ctx.root,
+        )
+        return web.json_response(res)
+
+    async def auth_sync_import(request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise Attention('加密同步导入请求格式无效。')
+        res = await asyncio.to_thread(
+            compute_auth_sync.import_encrypted_sync_bundle,
+            ctx.config,
+            body.get('envelope') or {},
+            str(body.get('passcode') or ''),
+            root=ctx.root,
+        )
+        ctx.compute.invalidate()
+        ctx.broadcast('state')
+        return web.json_response(res)
+
+    async def kaggle_configure(request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise Attention('Kaggle 配置格式无效。')
+        res = await asyncio.to_thread(
+            compute_auth_sync.configure_kaggle_headless,
+            str(body.get('username') or ''),
+            str(body.get('key') or ''),
+        )
+        ctx.compute.invalidate()
+        ctx.broadcast('state')
+        return web.json_response(res)
+
     app.router.add_post('/api/compute/colab/settings', colab_settings_save)
     app.router.add_post('/api/compute/colab/oauth/start', colab_oauth_start)
     app.router.add_post('/api/compute/colab/oauth/complete', colab_oauth_complete)
     app.router.add_delete('/api/compute/colab/accounts/{account}', colab_account_delete)
     app.router.add_post('/api/compute/login/{provider:modelscope|kaggle|radeon}', compute_login)
+    app.router.add_post('/api/compute/radeon/rcc/start', radeon_rcc_start)
+    app.router.add_post('/api/compute/radeon/rcc/poll', radeon_rcc_poll)
+    app.router.add_post('/api/compute/radeon/rcc/logout', radeon_rcc_logout)
+    app.router.add_post('/api/compute/auth/pair/start', auth_pair_start)
+    app.router.add_post('/api/compute/auth/pair/push', auth_pair_push)
+    app.router.add_post('/api/compute/auth/sync-export', auth_sync_export)
+    app.router.add_post('/api/compute/auth/sync-import', auth_sync_import)
+    app.router.add_post('/api/compute/kaggle/configure', kaggle_configure)
     app.router.add_post('/api/compute/ssh', ssh_add)
     app.router.add_delete('/api/compute/ssh/{identity}', ssh_remove)

@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
 from bootstrap import configuration
+import aetherhub_paths
 from compute import colab as compute_colab
 from compute import local as compute_local
 from compute import radeon_apps as compute_radeon_apps
@@ -94,9 +95,13 @@ document.getElementById('f').addEventListener('submit',async function(ev){
 
 
 def create_app(config=None, jobs=None):
-    config = config or configuration(ROOT)
+    data_root = aetherhub_paths.default_data_root(code_root=ROOT)
+    config = config or configuration(data_root)
+    data_dir = Path(config.get('workbench_root') or data_root)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    config.setdefault('workbench_root', str(data_dir))
     token = secrets.token_urlsafe(32)
-    manager = jobs or JobManager(ROOT, config)
+    manager = jobs or JobManager(data_dir, config)
     delivery = release.Release(manager)
     bind_host = str(config.get('host') or '127.0.0.1').strip()
     bind_port = int(config['port'])
@@ -155,7 +160,7 @@ def create_app(config=None, jobs=None):
             raise web.HTTPForbidden()
 
         is_v1 = request.path.startswith('/v1/')
-        is_auth_route = request.path in {'/api/auth/login', '/api/auth/status'}
+        is_auth_route = request.path in {'/api/auth/login', '/api/auth/status', '/api/compute/auth/pair/push'}
         if admin_token and not is_v1 and not is_auth_route and not request.path.startswith(('/assets/', '/static/')):
             if not _admin_authorized(request):
                 if request.path == '/' and request.method == 'GET':
@@ -279,9 +284,17 @@ def create_app(config=None, jobs=None):
         catalog_data['webapps'] = list(compute_radeon_apps.PRESETS.values())
         gw_summary = delivery.gateway_summary(health.get('services'), metrics.snapshot())
         gw_summary['lifecycle'] = guardian.snapshot(health_services=health.get('services'))
+        assets_web = aetherhub_paths.web_dir(ROOT)
+        dist_status = (
+            {'built': (assets_web / 'index.html').is_file(), 'stale': False, 'stale_files': []}
+            if aetherhub_paths.is_site_packages_install(ROOT)
+            else verifier.frontend_dist_status(ROOT)
+        )
         return web.json_response({
             'app': 'aetherhub',
             'brand': 'AetherHub',
+            'app_version': aetherhub_paths.APP_VERSION,
+            'data_root': str(manager.root),
             'version': 4,
             'installation': hashlib.sha256(str(manager.root.resolve()).casefold().encode()).hexdigest()[:20],
             'csrf': token,
@@ -296,7 +309,7 @@ def create_app(config=None, jobs=None):
             'jobs': manager.recent(),
             'latest_job': manager.latest(),
             'catalog': catalog_data,
-            'frontend_dist': verifier.frontend_dist_status(ROOT),
+            'frontend_dist': dist_status,
             'status_probes_paused': probe_state['paused'],
             'runtime_env': {
                 'os': os.name,
@@ -347,9 +360,9 @@ def create_app(config=None, jobs=None):
         return response
 
     async def page(request):
-        index = ROOT / 'web/index.html'
+        index = aetherhub_paths.web_dir(ROOT) / 'index.html'
         if not index.is_file():
-            return web.Response(text='AetherHub frontend not built yet. Run `bun run build` in frontend/.', status=503)
+            return web.Response(text='AetherHub frontend not built yet. Run `npm run build` in frontend/.', status=503)
         return web.FileResponse(index)
 
     app.router.add_get('/api/auth/status', auth_status)
@@ -358,7 +371,7 @@ def create_app(config=None, jobs=None):
     app.router.add_get('/api/events', events)
 
     ctx = AppContext(
-        root=ROOT,
+        root=manager.root,
         config=config,
         token=token,
         manager=manager,
@@ -377,15 +390,15 @@ def create_app(config=None, jobs=None):
 
     # SPA frontend
     app.router.add_get('/', page)
-    assets_dir = ROOT / 'web/assets'
+    web_dir = aetherhub_paths.web_dir(ROOT)
+    assets_dir = web_dir / 'assets'
     if assets_dir.is_dir():
         app.router.add_static('/assets', assets_dir, show_index=False)
-    web_dir = ROOT / 'web'
     if web_dir.is_dir():
         app.router.add_static('/static', web_dir, show_index=False)
     return app
 
 
 if __name__ == '__main__':
-    settings = configuration(ROOT)
+    settings = configuration(aetherhub_paths.default_data_root(code_root=ROOT))
     web.run_app(create_app(settings), host=settings['host'], port=settings['port'], access_log=None)

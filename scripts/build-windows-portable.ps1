@@ -9,7 +9,7 @@
   powershell -ExecutionPolicy Bypass -File scripts\build-windows-portable.ps1 -Mode Both
 #>
 param(
-  [string]$Version = "0.1.0",
+  [string]$Version = "0.2.0",
   [ValidateSet("Lite", "Standalone", "Both")]
   [string]$Mode = "Lite",
   [string]$PythonVersion = "3.12.10",
@@ -62,12 +62,14 @@ function Copy-AetherHubAppFiles {
     Copy-Item -Path $_.FullName -Destination $StageDir -Force
   }
 
-  $DirsToCopy = @("compute", "engines", "routes", "services", "recipes", "web", "deploy")
+  $DirsToCopy = @("aetherhub_assets", "compute", "engines", "routes", "services", "recipes", "web", "deploy")
   foreach ($d in $DirsToCopy) {
     $srcDir = Join-Path $RepoRoot $d
     if (Test-Path $srcDir) {
       $dstDir = Join-Path $StageDir $d
       Copy-Item -Path $srcDir -Destination $dstDir -Recurse -Force
+      $bundleDir = Join-Path $dstDir "bundle"
+      if ($d -eq "aetherhub_assets" -and (Test-Path $bundleDir)) { Remove-Item -Recurse -Force $bundleDir -ErrorAction SilentlyContinue }
       Get-ChildItem -Path $dstDir -Directory -Recurse -Filter "__pycache__" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
       Get-ChildItem -Path $dstDir -File -Recurse -Filter "*.pyc" | Remove-Item -Force -ErrorAction SilentlyContinue
     }

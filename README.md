@@ -40,16 +40,46 @@ flowchart LR
 
 ---
 
-## 快速开始
+## 快速开始（一条命令启动）
 
-### 1. Windows 独立桌面端
+### 方式 1：PyPI / `uvx` 一条命令零克隆启动（推荐，全平台 / Meta Muse / Linux / macOS / Windows）
 
-**方式 A（推荐，免装 Python，解压双击秒开）**：
+```bash
+# 零克隆直接启动（自动隔离数据到 ~/.aetherhub）
+uvx aetherhub
+
+# 或持久化安装
+pip install aetherhub
+aetherhub up
+
+# Windows 需要原生桌面窗口与系统托盘时：
+pip install "aetherhub[desktop]"
+aetherhub up
+
+# 一键环境与账号自检（含 MCP 配置代码片段）
+aetherhub doctor
+```
+
+> **无头 Linux / Meta Muse / Docker 后台启动**：
+> ```bash
+> aetherhub serve --daemon --port 18090
+> aetherhub status
+> aetherhub stop
+> ```
+> 如需跨网络访问，请绑定 `0.0.0.0` 并指定口令：
+> ```bash
+> export AETHERHUB_ADMIN_TOKEN="replace-with-a-long-random-secret"
+> aetherhub serve --host 0.0.0.0 --port 18090
+> ```
+> 绑定非本机回环地址时，AetherHub 会**强制启用管理员口令保护**（未设置环境变量时自动在 `~/.aetherhub/private/admin-token` 生成 `0600` 权限随机口令），绝不暴露无鉴权控制面。
+
+### 方式 2：Windows 免 Python 一体便携包（解压双击秒开）
+
 从 **[GitHub Releases](https://github.com/mingzi206-gh/AetherHub/releases)** 下载：
-- **`AetherHub-vX.Y.Z-Windows-Standalone.zip`（约 30–40 MB）**：内置官方签名版 Python 3.12 嵌入式运行时与全部桌面依赖（`pywebview` / `pystray` / `aiohttp` 等），无需安装 Python 或 Node.js，解压后双击 `Start-AetherHub.bat`（或 `启动工作台.cmd`）即可打开原生 WebView2 桌面窗口，同时附带 `aetherhub-mcp.cmd`。
+- **`AetherHub-vX.Y.Z-Windows-Standalone.zip`（约 21 MB）**：内置官方签名版 Python 3.12 嵌入式运行时与全部桌面依赖（`pywebview` / `pystray` / `aiohttp` 等），无需安装 Python 或 Node.js，解压后双击 `Start-AetherHub.bat`（或 `启动工作台.cmd`）即可打开原生 WebView2 桌面窗口，同时附带 `aetherhub-mcp.cmd`。
 - **`AetherHub-vX.Y.Z-Windows-Lite.zip`（约 0.6 MB）**：适合已安装 Python 3.11+ 的开发者，首次双击自动建 `.venv` 并拉取依赖。
 
-**方式 B（源码运行 / 本地自建便携包）**：
+### 方式 3：源码运行 / Docker
 
 ```powershell
 git clone https://github.com/mingzi206-gh/AetherHub.git
@@ -58,44 +88,27 @@ python -m venv .venv
 .venv\Scripts\pip install -e ".[desktop]"
 cd frontend && npm install && npm run build && cd ..
 .venv\Scripts\pythonw.exe -B -X utf8 launch.py
-
-# 本地自行生成双版 Windows 便携包（Standalone + Lite + SHA256SUMS.txt）
-powershell -ExecutionPolicy Bypass -File scripts\build-windows-portable.ps1 -Mode Both
 ```
 
-### 2. Linux / Meta Muse 持久化容器（无 root）
-
 ```bash
-git clone https://github.com/mingzi206-gh/AetherHub.git
-cd AetherHub
-bash scripts/install-linux.sh
-
-# 后台无头启动（默认仅监听 127.0.0.1:18090）
-aetherhub serve --daemon --port 18090
-
-# 检查运行状态 / 停止
-aetherhub status
-aetherhub stop
-
-# 无图形界面环境导入云平台 Cookie（通过 stdin，不进入命令行历史）
-cat cookie.txt | aetherhub login modelscope --cookie-stdin
-cat radeon-cookie.txt | aetherhub login radeon --cookie-stdin
-```
-
-如需在 Linux VPS 或容器端口转发中开启远端访问：
-
-```bash
-export AETHERHUB_ADMIN_TOKEN="replace-with-a-long-random-secret"
-aetherhub serve --host 0.0.0.0 --port 18090
-```
-
-> 绑定非本机回环地址时，AetherHub 会**强制启用管理员口令保护**（未设置环境变量时自动在 `private/admin-token` 生成 `0600` 权限随机口令），绝不暴露无鉴权控制面。
-
-### 3. Docker 部署
-
-```bash
+# Docker Compose
 docker compose up -d --build
 ```
+
+---
+
+## 无头环境 / Meta Muse 零 F12 登录指南
+
+在没有桌面窗口的 Linux 服务器、Docker 或 **Meta Muse** 容器里，无需打开 F12 开发者工具抠 Cookie：
+
+| 平台 | 推荐登录方式 | 一行命令 |
+| :--- | :--- | :--- |
+| **AMD Radeon Cloud (48GB)** | **官方一次性设备授权链接 (RCC · 免 Cookie)** | `aetherhub auth radeon`（Agent 非交互两步：`--start` 后 `--poll <TX_ID>`） |
+| **魔搭 ModelScope (24G / 192G)** | **加密同步包 (`.ahauth`)** 或 **5 分钟配对码** | PC 端：`aetherhub sync-export --out sync.ahauth`<br>无头端：`aetherhub sync-import sync.ahauth --passcode XXXX-XXXX` |
+| **Google Colab 多账号池** | **非交互 OAuth 两步授权** | `aetherhub auth colab --start` → `aetherhub auth colab --code <授权码>` |
+| **Kaggle 双 T4** | **非交互凭据写入 (`0600`)** | `echo "<KEY>" \| aetherhub auth kaggle --username <USER> --key-stdin` |
+
+> **为什么魔搭提供 `.ahauth` 加密同步包？** 魔搭未公开官方设备授权 API 且 `m_session_id` 为 `HttpOnly` 无法由页面脚本读取；同时 Meta Muse 等容器常处于 NAT 后无入站端口。AetherHub 使用零外部依赖的 PBKDF2-HMAC-SHA256 + Encrypt-then-MAC 生成 15 分钟有效的加密 `.ahauth` 文件（不含明文），也可通过 Web 控制台顶部 **「跨设备同步」** 一键导出或使用 5 分钟在线配对码（`aetherhub pair`）。仍保留 `cat cookie.txt | aetherhub login modelscope --cookie-stdin` 作为高级备用通道。
 
 ---
 

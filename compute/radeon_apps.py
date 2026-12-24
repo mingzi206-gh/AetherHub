@@ -567,8 +567,9 @@ result = {'pid': proc.pid}
         )
         emit('上传 h3-ncnn-vulkan Linux 便携包与部署脚本至 Radeon…')
         gateway.put('h3-ncnn-vulkan-20261127-linux.zip', zip_path.read_bytes(), binary=True, missing_only=True)
-        gateway.put('setup-worker.py', (ROOT / 'recipes/h3-ncnn/setup_worker.py').read_text(encoding='utf8'))
-        gateway.put('h3-ncnn-server.py', (ROOT / 'recipes/h3-ncnn/h3_ncnn_server.py').read_text(encoding='utf8'))
+        import aetherhub_paths
+        gateway.put('setup-worker.py', aetherhub_paths.asset_path('recipes', 'h3-ncnn', 'setup_worker.py', code_root=ROOT).read_text(encoding='utf8'))
+        gateway.put('h3-ncnn-server.py', aetherhub_paths.asset_path('recipes', 'h3-ncnn', 'h3_ncnn_server.py', code_root=ROOT).read_text(encoding='utf8'))
         gateway.put('deployment.json', _json.dumps({
             'weight_dir': weight_dir,
             'remote_port': spec['remote_port'],
@@ -616,7 +617,8 @@ result = {'pid': proc.pid}
             r.raise_for_status()
             comfy_tar.write_bytes(r.content)
         gateway.put('comfyui-master.tar.gz', comfy_tar.read_bytes(), binary=True, missing_only=True)
-        gateway.put('setup-worker.py', (ROOT / 'recipes/h3-comfy/setup_worker.py').read_text(encoding='utf8'))
+        import aetherhub_paths
+        gateway.put('setup-worker.py', aetherhub_paths.asset_path('recipes', 'h3-comfy', 'setup_worker.py', code_root=ROOT).read_text(encoding='utf8'))
         gateway.put('deployment.json', _json.dumps({
             'weight_dir': weight_dir,
             'remote_port': spec['remote_port'],
@@ -647,7 +649,8 @@ result = {'pid': proc.pid}
         )
     elif spec['id'] == 'radeon-ideogram46':
         emit('同步 Ideogram 4.6 Studio 服务端脚本至 Radeon…')
-        gateway.put('webui.py', (ROOT / 'recipes/ideogram46/webui.py').read_text(encoding='utf8'))
+        import aetherhub_paths
+        gateway.put('webui.py', aetherhub_paths.asset_path('recipes', 'ideogram46', 'webui.py', code_root=ROOT).read_text(encoding='utf8'))
         launch_code = (
             f'ROOT_DIR = {repr(spec["remote_root"])}\n'
             f'FALLBACK_WEIGHTS = {repr(weight_dir)}\n'

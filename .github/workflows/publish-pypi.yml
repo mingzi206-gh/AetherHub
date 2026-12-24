@@ -1,0 +1,159 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build sdist & wheel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build frontend web bundle
+        working-directory: frontend
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Sync wheel assets & install build/twine
+        run: |
+          python scripts/sync_wheel_assets.py
+          python -m pip install --upgrade pip build twine
+
+      - name: Build distributions
+        run: python -m build --outdir dist/
+
+      - name: Validate distributions with twine check
+        run: twine check --strict dist/*
+
+      - name: Verify zero private/secret leakage inside wheel
+        run: |
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+          wheels = list(Path("dist").glob("aetherhub-*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          assert any(n.endswith("aetherhub_assets/bundle/web/index.html") for n in names), "Missing bundled web/index.html"
+          assert any(n.endswith("aetherhub_assets/bundle/model-manifests.json") for n in names), "Missing bundled model-manifests.json"
+          forbidden = [n for n in names if any(bad in n.lower() for bad in ("private/", ".env", "config.json", "token.", "logs/"))]
+          assert not forbidden, f"Forbidden files leaked into wheel: {forbidden[:10]}"
+          print(f"[OK] Wheel verified: {wheels[0].name} ({len(names)} files, {wheels[0].stat().st_size // 1024} KB)")
+          PY
+
+      - name: Smoke-test wheel CLI and live endpoints in isolated venv
+        run: |
+          python -m venv /tmp/test-venv
+          /tmp/test-venv/bin/pip install dist/aetherhub-*.whl
+          mkdir -p /tmp/test-home
+          /tmp/test-venv/bin/aetherhub --help
+          /tmp/test-venv/bin/aetherhub --version
+          /tmp/test-venv/bin/aetherhub doctor --home /tmp/test-home --json
+          /tmp/test-venv/bin/python - <<'PY'
+          import json, subprocess, time, tomllib, urllib.request
+          from pathlib import Path
+
+          expected_ver = str(tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]).strip()
+          ver_res = subprocess.run(
+              ["/tmp/test-venv/bin/aetherhub", "--version"],
+              check=True, capture_output=True, text=True, encoding="utf-8",
+          )
+          assert expected_ver in (ver_res.stdout + ver_res.stderr), f"Expected {expected_ver} in --version: {ver_res.stdout!r}"
+
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          log_path = Path("/tmp/test-wheel-aetherhub.log")
+          with log_path.open("w", encoding="utf-8") as log_fh:
+              proc = subprocess.Popen(
+                  [
+                      "/tmp/test-venv/bin/aetherhub", "serve",
+                      "--home", "/tmp/test-home",
+                      "--host", "127.0.0.1",
+                      "--port", "18891",
+                  ],
+                  stdout=log_fh,
+                  stderr=subprocess.STDOUT,
+              )
+              try:
+                  ready = False
+                  for _ in range(50):
+                      try:
+                          with opener.open("http://127.0.0.1:18891/api/auth/status", timeout=1.0) as r:
+                              if r.status == 200:
+                                  ready = True
+                                  break
+                      except Exception:
+                          time.sleep(0.25)
+                  assert ready, f"Wheel server failed to start:\n{log_path.read_text(encoding='utf-8', errors='replace')}"
+
+                  with opener.open("http://127.0.0.1:18891/", timeout=5.0) as r:
+                      html = r.read().decode("utf-8", errors="replace")
+                      assert r.status == 200 and "<div id=\"root\"" in html, f"Unexpected / HTML: status={r.status}"
+
+                  with opener.open("http://127.0.0.1:18891/api/state", timeout=5.0) as r:
+                      state = json.loads(r.read().decode("utf-8"))
+                      assert r.status == 200 and state.get("app") == "aetherhub", state
+                      assert state.get("app_version") == expected_ver, state.get("app_version")
+                      models = (state.get("catalog") or {}).get("models") or []
+                      assert len(models) >= 8, f"Expected bundled model catalog, got {len(models)}"
+
+                  doc_res = subprocess.run(
+                      ["/tmp/test-venv/bin/aetherhub", "doctor", "--home", "/tmp/test-home", "--port", "18891", "--json"],
+                      capture_output=True, text=True, encoding="utf-8",
+                  )
+                  doc = json.loads(doc_res.stdout)
+                  assert doc_res.returncode == 0 and doc.get("ok") is True and doc["server"]["running"] is True, doc
+                  print(f"[OK] Isolated wheel smoke test passed: v{expected_ver}, {len(models)} catalog models, / == 200, /api/state == 200")
+              finally:
+                  if proc.poll() is None:
+                      proc.terminate()
+                      try:
+                          proc.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          proc.kill()
+                          proc.wait(timeout=5)
+          PY
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+
+  publish:
+    name: Publish to PyPI (OIDC Trusted Publisher)
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/aetherhub
+    permissions:
+      id-token: write
+    steps:
+      - name: Download dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+
+      - name: Publish package to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true

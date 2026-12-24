@@ -53,7 +53,8 @@ def recover_image(
         gateway.ensure_dirs('source')
         if missing_weights:
             gateway.put('workbench-image-manifest.json', json.dumps(manager.manifest))
-            gateway.put('image-download.py', (project_root / 'image-download.py').read_text(encoding='utf8'))
+            import aetherhub_paths
+            gateway.put('image-download.py', aetherhub_paths.asset_path('image-download.py', code_root=project_root).read_text(encoding='utf8'))
         if missing_runtime:
             import runtime_versions
             cache_root = runtime_versions.cache_dir(config)
@@ -64,7 +65,8 @@ def recover_image(
                 emit,
             )
             gateway.put('run/comfy-source-upload.tar.gz', archive.read_bytes(), binary=True, missing_only=True)
-            gateway.put('image-setup.py', (project_root / 'image-setup.py').read_text(encoding='utf8'))
+            import aetherhub_paths
+            gateway.put('image-setup.py', aetherhub_paths.asset_path('image-setup.py', code_root=project_root).read_text(encoding='utf8'))
             gateway.put('start-comfy.sh', (project_root / 'start-comfy.sh').read_text(encoding='utf8'), missing_only=True)
             gateway.put('extra_model_paths.yaml', (project_root / 'extra_model_paths.yaml').read_text(encoding='utf8'), missing_only=True)
         operations = (

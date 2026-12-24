@@ -93,6 +93,30 @@ export function ComputeView({
   const [cookieText, setCookieText] = useState('');
   const [cookieBusy, setCookieBusy] = useState(false);
 
+  // Radeon official RCC device-link authorization modal (cookie-free)
+  const [rccModalOpen, setRccModalOpen] = useState(false);
+  const [rccBusy, setRccBusy] = useState(false);
+  const [rccTxId, setRccTxId] = useState('');
+  const [rccUrl, setRccUrl] = useState('');
+  const [rccStatusText, setRccStatusText] = useState('');
+  const [copiedRccUrl, setCopiedRccUrl] = useState(false);
+  const rccPollRef = useRef<number | null>(null);
+
+  // Cross-device encrypted sync (.ahauth) & 5-min pairing code modal
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [syncTab, setSyncTab] = useState<'export' | 'import'>('export');
+  const [syncProviders, setSyncProviders] = useState<string[]>(['modelscope', 'radeon']);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncExported, setSyncExported] = useState<{
+    passcode: string;
+    included: string[];
+    expires_at: number;
+    envelope: Record<string, unknown>;
+  } | null>(null);
+  const [syncImportText, setSyncImportText] = useState('');
+  const [syncImportCode, setSyncImportCode] = useState('');
+  const [pairInfo, setPairInfo] = useState<{ pair_id: string; code: string; expires_in: number } | null>(null);
+
   const [colabPopoverOpen, setColabPopoverOpen] = useState(false);
   const [colabForm, setColabForm] = useState<ColabSettings>(state.colab_settings || DEFAULT_COLAB_FORM);
   const [customGpuInput, setCustomGpuInput] = useState('');
@@ -114,8 +138,132 @@ export function ComputeView({
   useEffect(() => {
     return () => {
       if (loginPollRef.current) window.clearInterval(loginPollRef.current);
+      if (rccPollRef.current) window.clearInterval(rccPollRef.current);
     };
   }, []);
+
+  const stopRccPolling = () => {
+    if (rccPollRef.current) {
+      window.clearInterval(rccPollRef.current);
+      rccPollRef.current = null;
+    }
+  };
+
+  const startRadeonRccAuth = async () => {
+    stopRccPolling();
+    setRccModalOpen(true);
+    setRccBusy(true);
+    setRccTxId('');
+    setRccUrl('');
+    setCopiedRccUrl(false);
+    setRccStatusText('正在向 AMD Radeon Cloud 请求一次性官方授权链接…');
+    try {
+      const res = await apiRequest<{
+        transaction_id: string;
+        verification_url: string;
+        interval?: number;
+        message?: string;
+      }>('/api/compute/radeon/rcc/start', { body: { site: 'china' } });
+      setRccTxId(res.transaction_id);
+      setRccUrl(res.verification_url);
+      setRccStatusText('请在浏览器打开授权链接并点击确认，AetherHub 正在自动监听授权完成…');
+      const pollMs = Math.max(2000, Math.round((res.interval || 2.5) * 1000));
+      rccPollRef.current = window.setInterval(async () => {
+        try {
+          const pr = await apiRequest<{ status: string; authenticated?: boolean; message?: string }>(
+            '/api/compute/radeon/rcc/poll',
+            { body: { transaction_id: res.transaction_id } },
+          );
+          if (pr.authenticated) {
+            stopRccPolling();
+            setRccModalOpen(false);
+            onNotify(pr.message || 'Radeon Cloud 官方 RCC 授权成功（免 Cookie）');
+            await onRefreshPlatforms(true);
+            await onRefreshState();
+          } else if (pr.status && pr.status !== 'pending') {
+            stopRccPolling();
+            setRccStatusText(pr.message || `授权结束（${pr.status}），可重新生成链接。`);
+          }
+        } catch {
+          // transient poll glitch
+        }
+      }, pollMs);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '发起官方链接授权失败';
+      setRccStatusText(msg);
+      onNotify(msg, 'error');
+    } finally {
+      setRccBusy(false);
+    }
+  };
+
+  const generateSyncExport = async () => {
+    setSyncBusy(true);
+    try {
+      const res = await apiRequest<{
+        passcode: string;
+        included: string[];
+        expires_at: number;
+        envelope: Record<string, unknown>;
+      }>('/api/compute/auth/sync-export', { body: { providers: syncProviders, ttl_sec: 900 } });
+      setSyncExported(res);
+      onNotify(`已生成加密同步包（含 ${res.included.join(', ')}）`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '导出加密同步包失败', 'error');
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const downloadSyncBundleFile = () => {
+    if (!syncExported) return;
+    const blob = new Blob([JSON.stringify(syncExported.envelope, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'aetherhub-sync.ahauth';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const submitSyncImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!syncImportText.trim() || !syncImportCode.trim() || syncBusy) return;
+    setSyncBusy(true);
+    try {
+      const envelope = JSON.parse(syncImportText.trim());
+      const res = await apiRequest<{ ok: boolean; imported?: string[]; message?: string }>(
+        '/api/compute/auth/sync-import',
+        { body: { envelope, passcode: syncImportCode.trim() } },
+      );
+      onNotify(res.message || '加密同步导入成功');
+      setSyncModalOpen(false);
+      setSyncImportText('');
+      setSyncImportCode('');
+      await onRefreshPlatforms(true);
+      await onRefreshState();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '同步包解密或导入失败', 'error');
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const startPairingCode = async () => {
+    setSyncBusy(true);
+    try {
+      const res = await apiRequest<{ pair_id: string; code: string; expires_in: number }>(
+        '/api/compute/auth/pair/start',
+        { body: { ttl_sec: 300 } },
+      );
+      setPairInfo(res);
+      onNotify('已生成 5 分钟一次性配对码');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '生成配对码失败', 'error');
+    } finally {
+      setSyncBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!colabPopoverOpen) return;
@@ -410,6 +558,19 @@ export function ComputeView({
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshingPlatforms ? 'animate-spin' : ''}`} />
             刷新状态
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSyncExported(null);
+              setPairInfo(null);
+              setSyncModalOpen(true);
+            }}
+            title="将本机登录态加密同步到无头 Linux / Meta Muse 容器，或生成 5 分钟配对码"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E5EA] bg-white px-3 py-2 text-[12.5px] font-medium text-[#3F434D] transition hover:bg-neutral-50"
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            跨设备同步
           </button>
           <button
             type="button"
@@ -934,7 +1095,11 @@ export function ComputeView({
                             : 'bg-[#F4F5F6] text-[#646873]'
                       }`}
                     >
-                      {isColabPool && accounts.length > 0 ? `已登录 ${readyCount}/${accounts.length}` : loginInfo.text}
+                      {isColabPool && accounts.length > 0
+                        ? `已登录 ${readyCount}/${accounts.length}`
+                        : snap?.auth_mode === 'rcc' && loginInfo.tone === 'ok'
+                          ? '已登录 · RCC'
+                          : loginInfo.text}
                     </span>
                     <span
                       className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
@@ -1152,15 +1317,24 @@ export function ComputeView({
                     <>
                       <button
                         type="button"
-                        disabled={loginBusy === 'radeon'}
-                        onClick={() => void triggerLogin('radeon')}
-                        className={`rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors disabled:opacity-45 ${
+                        onClick={() => void startRadeonRccAuth()}
+                        className={`rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors ${
                           snap?.login === 'ready'
                             ? 'border-[#E6E8EC] bg-[#FAFAFA] text-[#4A4E5A] hover:border-[#111113] hover:text-[#111113]'
                             : 'border-[#111113] bg-[#111113] text-white hover:bg-neutral-800'
                         }`}
+                        title="推荐：通过 AMD 官方一次性链接授权（免 Cookie、支持手机/无头 Linux 跨设备确认）"
                       >
-                        {loginBusy === 'radeon' ? '检查中…' : snap?.login === 'ready' ? '重新登录' : '登录'}
+                        {snap?.login === 'ready' ? 'RCC 重授' : '官方链接授权'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loginBusy === 'radeon'}
+                        onClick={() => void triggerLogin('radeon')}
+                        className="rounded-lg border border-[#E6E8EC] bg-white px-2 py-1 text-[11.5px] text-[#646873] hover:border-[#111113] hover:text-[#111113] disabled:opacity-45"
+                        title="使用桌面内置窗口登录 Radeon Cloud"
+                      >
+                        {loginBusy === 'radeon' ? '检查中…' : '窗口登录'}
                       </button>
                       <button
                         type="button"
@@ -1169,9 +1343,9 @@ export function ComputeView({
                           setCookieText('');
                         }}
                         className="rounded-lg border border-[#E6E8EC] bg-white px-2 py-1 text-[11.5px] text-[#646873] hover:border-[#111113] hover:text-[#111113]"
-                        title="适用于无头 Linux / Meta Muse 容器：直接粘贴浏览器 Cookie 完成登录"
+                        title="备用：手动粘贴浏览器 Cookie 完成登录"
                       >
-                        Cookie导入
+                        Cookie
                       </button>
                     </>
                   )}
@@ -1533,6 +1707,294 @@ export function ComputeView({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* AMD Radeon Cloud Official RCC Device-Link Authorization Modal */}
+      {rccModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+          onClick={() => {
+            stopRccPolling();
+            setRccModalOpen(false);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-[#E6E8EC] bg-white p-6 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-[#111113]" />
+                <h3 className="text-[15px] font-semibold text-[#111113]">Radeon Cloud 官方链接授权 (RCC)</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  stopRccPolling();
+                  setRccModalOpen(false);
+                }}
+                className="text-[#646873] hover:text-[#111113]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-[12.5px] leading-relaxed text-[#646873]">
+              使用 AMD 官方一次性设备授权通道，无需提取浏览器 Cookie，在任意电脑或手机浏览器确认即可自动接入（支持无头 Linux / Meta Muse）。
+            </p>
+            {rccUrl && (
+              <div className="space-y-2.5 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] p-3.5">
+                <div className="truncate font-mono text-[11.5px] text-[#3F434D]" title={rccUrl}>
+                  {rccUrl}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openExternalUrl(rccUrl)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+                  >
+                    打开 AMD 授权页
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (await copyToClipboard(rccUrl)) {
+                        setCopiedRccUrl(true);
+                        onNotify('已复制一次性授权链接，可发送到手机或其他浏览器确认');
+                        setTimeout(() => setCopiedRccUrl(false), 1800);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] hover:border-[#111113]"
+                  >
+                    {copiedRccUrl ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedRccUrl ? '已复制' : '复制授权链接'}
+                  </button>
+                </div>
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-2 text-[12px] text-[#646873]">
+              <span className="inline-flex items-center gap-1.5">
+                {rccTxId && <RefreshCw className="h-3.5 w-3.5 animate-spin text-emerald-600" />}
+                {rccStatusText}
+              </span>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={rccBusy}
+                onClick={() => void startRadeonRccAuth()}
+                className="rounded-lg border border-[#E2E5EA] px-3 py-1.5 text-[12px] font-medium text-[#4A4E5A] hover:bg-neutral-50"
+              >
+                重新生成链接
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  stopRccPolling();
+                  setRccModalOpen(false);
+                }}
+                className="rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Cross-Device Encrypted Sync (.ahauth) & 5-Min Pairing Code Modal */}
+      {syncModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+          onClick={() => !syncBusy && setSyncModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[500px] space-y-4 rounded-2xl border border-[#E6E8EC] bg-white p-6 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-[15px] font-semibold text-[#111113]">跨设备加密同步 (桌面端 ⇄ 无头 Linux / Meta Muse)</h3>
+                <p className="mt-0.5 text-[12px] text-[#646873]">
+                  零 F12 抓 Cookie：通过一次性口令加密的 .ahauth 文件或 5 分钟配对码同步已登录平台。
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={syncBusy}
+                onClick={() => setSyncModalOpen(false)}
+                className="text-[#646873] hover:text-[#111113]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-1 text-[12px] font-medium">
+              <button
+                type="button"
+                onClick={() => setSyncTab('export')}
+                className={`flex-1 rounded-md py-1.5 transition ${
+                  syncTab === 'export' ? 'bg-white text-[#111113] shadow-xs' : 'text-[#646873] hover:text-[#111113]'
+                }`}
+              >
+                导出给无头端 (.ahauth)
+              </button>
+              <button
+                type="button"
+                onClick={() => setSyncTab('import')}
+                className={`flex-1 rounded-md py-1.5 transition ${
+                  syncTab === 'import' ? 'bg-white text-[#111113] shadow-xs' : 'text-[#646873] hover:text-[#111113]'
+                }`}
+              >
+                导入 / 生成配对码
+              </button>
+            </div>
+
+            {syncTab === 'export' ? (
+              <div className="space-y-3">
+                <div className="flex flex-wrap gap-3 text-[12.5px] text-[#3F434D]">
+                  {[
+                    { id: 'modelscope', label: '魔搭 ModelScope' },
+                    { id: 'radeon', label: 'Radeon Cloud' },
+                    { id: 'kaggle', label: 'Kaggle' },
+                  ].map((item) => {
+                    const checked = syncProviders.includes(item.id);
+                    return (
+                      <label key={item.id} className="inline-flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            setSyncProviders((prev) =>
+                              e.target.checked ? [...prev, item.id] : prev.filter((x) => x !== item.id),
+                            );
+                          }}
+                          className="accent-[#111113]"
+                        />
+                        {item.label}
+                      </label>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  disabled={syncBusy || syncProviders.length === 0}
+                  onClick={() => void generateSyncExport()}
+                  className="w-full rounded-lg bg-[#111113] px-4 py-2 text-[12.5px] font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
+                >
+                  {syncBusy ? '正在加密打包…' : '生成加密同步包 (.ahauth · 15 分钟有效)'}
+                </button>
+                {syncExported && (
+                  <div className="space-y-2.5 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] p-3.5 text-[12px]">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#646873]">一次性解密口令</span>
+                      <div className="flex items-center gap-2">
+                        <span className="rounded bg-white px-2 py-0.5 font-mono text-[13.5px] font-semibold tracking-wider text-[#111113] border border-[#DCDFE5]">
+                          {syncExported.passcode}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (await copyToClipboard(syncExported.passcode)) onNotify('已复制一次性口令');
+                          }}
+                          className="rounded border border-[#DCDFE5] bg-white px-2 py-0.5 text-[11.5px] hover:border-[#111113]"
+                        >
+                          复制
+                        </button>
+                      </div>
+                    </div>
+                    <div className="text-[11.5px] text-[#646873]">
+                      已包含：{syncExported.included.join(', ')}（PBKDF2 + HMAC-SHA256 加密，不含明文）
+                    </div>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={downloadSyncBundleFile}
+                        className="rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+                      >
+                        下载 aetherhub-sync.ahauth
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const cmd = `aetherhub sync-import aetherhub-sync.ahauth --passcode ${syncExported.passcode}`;
+                          if (await copyToClipboard(cmd)) onNotify('已复制无头端导入命令');
+                        }}
+                        className="rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] hover:border-[#111113]"
+                      >
+                        复制无头端导入命令
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <form onSubmit={submitSyncImport} className="space-y-2.5">
+                  <div className="space-y-1">
+                    <label className="text-[12px] font-medium text-[#3F434D]">粘贴 .ahauth 文件内容</label>
+                    <textarea
+                      rows={3}
+                      value={syncImportText}
+                      onChange={(e) => setSyncImportText(e.target.value)}
+                      placeholder='{"format":"aetherhub-auth-sync-v1",...}'
+                      className="w-full rounded-lg border border-[#DCDFE5] px-3 py-2 font-mono text-[11.5px] outline-none focus:border-[#111113]"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={syncImportCode}
+                      onChange={(e) => setSyncImportCode(e.target.value)}
+                      placeholder="一次性口令 XXXX-XXXX"
+                      className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] px-3 py-1.5 font-mono text-[12.5px] outline-none focus:border-[#111113]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={syncBusy || !syncImportText.trim() || !syncImportCode.trim()}
+                      className="rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+                    >
+                      解密并导入
+                    </button>
+                  </div>
+                </form>
+                <div className="border-t border-[#EFEFF2] pt-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] font-medium text-[#3F434D]">或者：生成 5 分钟在线配对码（接收 PC 推送）</span>
+                    <button
+                      type="button"
+                      disabled={syncBusy}
+                      onClick={() => void startPairingCode()}
+                      className="rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#111113] hover:border-[#111113]"
+                    >
+                      生成配对码
+                    </button>
+                  </div>
+                  {pairInfo && (
+                    <div className="rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-2.5 text-[11.5px] space-y-1">
+                      <div className="flex items-center justify-between font-mono">
+                        <span className="text-[#111113] font-semibold">
+                          {pairInfo.pair_id}:{pairInfo.code}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const cmd = `aetherhub pair --remote-url ${window.location.origin} --push ${pairInfo.pair_id}:${pairInfo.code}`;
+                            if (await copyToClipboard(cmd)) onNotify('已复制 PC 推送命令');
+                          }}
+                          className="rounded border border-[#DCDFE5] bg-white px-2 py-0.5 text-[11px] hover:border-[#111113]"
+                        >
+                          复制推送命令
+                        </button>
+                      </div>
+                      <p className="text-[#646873]">在已登录的桌面电脑执行该命令即可自动加密同步，{pairInfo.expires_in} 秒内单次有效。</p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

@@ -15,9 +15,9 @@ from urllib.parse import urlsplit
 import webbrowser
 
 from aiohttp import web
-from PIL import Image, ImageDraw
 import requests
 
+import aetherhub_paths
 import app as backend_app
 from bootstrap import configuration
 
@@ -27,6 +27,8 @@ APP_USER_MODEL_ID = 'AetherHub.Desktop.v2'
 
 def _make_brand_image(size=256):
     """Draw a high-resolution supersampled geometric AetherHub brand emblem."""
+    from PIL import Image, ImageDraw
+
     hi = max(size * 2, 512)
     img = Image.new('RGBA', (hi, hi), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -382,8 +384,10 @@ class BackendServer:
 
 
 def _is_existing_aetherhub(config):
-    url = f"http://{config['host']}:{config['port']}/api/state"
-    expected = hashlib.sha256(str(ROOT.resolve()).casefold().encode()).hexdigest()[:20]
+    host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else config.get('host', '127.0.0.1')
+    url = f"http://{host}:{config['port']}/api/state"
+    data_dir = Path(config.get('workbench_root') or ROOT)
+    expected = hashlib.sha256(str(data_dir.resolve()).casefold().encode()).hexdigest()[:20]
     try:
         s = requests.Session()
         s.trust_env = False
@@ -677,8 +681,9 @@ def _configure_desktop_log(root=ROOT):
     return logger
 
 
-def run_desktop(config, *, headless=False, browser_mode=False):
-    logger = _configure_desktop_log(ROOT)
+def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
+    data_dir = Path(data_root or config.get('workbench_root') or ROOT)
+    logger = _configure_desktop_log(data_dir)
     if os.name == 'nt':
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
@@ -688,9 +693,9 @@ def run_desktop(config, *, headless=False, browser_mode=False):
     mutex_handle = None
     show_event = None
     if not headless and not browser_mode:
-        mutex_handle, is_primary = _acquire_single_instance_mutex(ROOT)
+        mutex_handle, is_primary = _acquire_single_instance_mutex(data_dir)
         if not is_primary:
-            meta = _read_instance_meta(ROOT)
+            meta = _read_instance_meta(data_dir)
             cur_desktop = _current_desktop_name()
             if _is_different_desktop(meta.get('desktop'), cur_desktop):
                 logger.warning(
@@ -700,14 +705,14 @@ def run_desktop(config, *, headless=False, browser_mode=False):
                 if _is_existing_aetherhub(config):
                     webbrowser.open(f"http://{config['host']}:{config['port']}")
                 return 0
-            _focus_existing_window(ROOT)
+            _focus_existing_window(data_dir)
             return 0
-        show_event = _create_show_event(ROOT)
-        _write_instance_meta(ROOT)
+        show_event = _create_show_event(data_dir)
+        _write_instance_meta(data_dir)
 
     def _close_ipc_handles():
         nonlocal show_event, mutex_handle
-        _clear_instance_meta(ROOT)
+        _clear_instance_meta(data_dir)
         if os.name != 'nt':
             return
         k32 = _win32_kernel32()
@@ -740,7 +745,7 @@ def run_desktop(config, *, headless=False, browser_mode=False):
         base_url = f"http://{config['host']}:{config['port']}"
 
         if headless:
-            print(f'AetherHub running headless at {base_url}', flush=True)
+            print(f'AetherHub v{aetherhub_paths.APP_VERSION} running headless at {base_url} (data: {data_dir})', flush=True)
             try:
                 while True:
                     time.sleep(1)
@@ -765,7 +770,11 @@ def run_desktop(config, *, headless=False, browser_mode=False):
             import pystray
             import webview
         except ImportError:
-            print(f'AetherHub running in browser mode at {base_url} (install pywebview & pystray for native desktop shell)', flush=True)
+            print(
+                f'AetherHub v{aetherhub_paths.APP_VERSION} running in browser mode at {base_url} '
+                '(tip: pip install "aetherhub[desktop]" for native desktop shell)',
+                flush=True,
+            )
             webbrowser.open(base_url)
             if owns_server and server:
                 try:
@@ -776,7 +785,7 @@ def run_desktop(config, *, headless=False, browser_mode=False):
                     _cleanup_managed_local_children(config, logger)
             return 0
 
-        ico_path = ensure_app_icon(ROOT)
+        ico_path = ensure_app_icon(data_dir)
         quitting = threading.Event()
         tray_holder = {'icon': None}
         window_holder = {'win': None}
@@ -1049,7 +1058,7 @@ def run_desktop(config, *, headless=False, browser_mode=False):
             show_listener_thread.start()
 
         try:
-            storage_dir = ROOT / 'private/webview2-data'
+            storage_dir = data_dir / 'private/webview2-data'
             storage_dir.mkdir(parents=True, exist_ok=True)
             from compute import builtin_browser
             builtin_browser.register_host(subwindow_host, config=config)
@@ -1118,14 +1127,19 @@ def _clear_server_pid(root=ROOT):
         pass
 
 
-def _cli_status(config):
+def _read_admin_token(config, data_dir):
+    tok = str((config or {}).get('admin_token') or os.environ.get('AETHERHUB_ADMIN_TOKEN') or '').strip()
+    if not tok and (Path(data_dir) / 'private/admin-token').is_file():
+        tok = (Path(data_dir) / 'private/admin-token').read_text(encoding='utf8').strip()
+    return tok
+
+
+def _cli_status(config, data_dir=ROOT):
     host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else config.get('host', '127.0.0.1')
     port = int(config.get('port', 18090))
     url = f'http://{host}:{port}/api/state'
     headers = {}
-    tok = str(config.get('admin_token') or os.environ.get('AETHERHUB_ADMIN_TOKEN') or '').strip()
-    if not tok and (ROOT / 'private/admin-token').is_file():
-        tok = (ROOT / 'private/admin-token').read_text(encoding='utf8').strip()
+    tok = _read_admin_token(config, data_dir)
     if tok:
         headers['X-AetherHub-Admin-Token'] = tok
     try:
@@ -1138,6 +1152,8 @@ def _cli_status(config):
             models = [m.get('model') for m in (gw.get('models') or []) if m.get('model')]
             print(json.dumps({
                 'running': True,
+                'version': data.get('app_version') or aetherhub_paths.APP_VERSION,
+                'data_root': data.get('data_root') or str(data_dir),
                 'url': f'http://{host}:{port}',
                 'gateway': f'http://{host}:{port}/v1',
                 'active_models': models,
@@ -1174,7 +1190,7 @@ def _cli_stop(root=ROOT):
     return 0
 
 
-def _cli_login(config, provider, *, cookie_stdin=False, cookie_file=''):
+def _cli_login(config, provider, *, cookie_stdin=False, cookie_file='', data_dir=ROOT):
     raw_cookie = ''
     if cookie_file:
         raw_cookie = Path(cookie_file).read_text(encoding='utf8').strip()
@@ -1190,28 +1206,336 @@ def _cli_login(config, provider, *, cookie_stdin=False, cookie_file=''):
         return 0
     if provider == 'radeon':
         from compute import radeon as compute_radeon
-        res = compute_radeon.import_radeon_cookie_header(config, raw_cookie, root=ROOT)
+        res = compute_radeon.import_radeon_cookie_header(config, raw_cookie, root=data_dir)
         print(json.dumps({'ok': True, 'provider': 'radeon', 'storage': res.get('storage'), 'message': res.get('message')}, ensure_ascii=False))
         return 0
     print(f'Unsupported headless cookie login provider: {provider}', file=sys.stderr)
     return 2
 
 
+def _cli_doctor(config, data_dir, *, as_json=False):
+    import shutil
+    from compute import radeon_rcc
+    from compute.modelscope import secret_store
+
+    asset_dir = aetherhub_paths.asset_root(ROOT)
+    web_root = aetherhub_paths.web_dir(ROOT)
+    manifest_file = aetherhub_paths.asset_path('model-manifests.json', code_root=ROOT)
+    data_path = Path(data_dir)
+    writable = False
+    try:
+        data_path.mkdir(parents=True, exist_ok=True)
+        probe_file = data_path / '.doctor_probe'
+        probe_file.write_text('ok', encoding='utf8')
+        probe_file.unlink(missing_ok=True)
+        writable = True
+    except OSError:
+        writable = False
+
+    host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else config.get('host', '127.0.0.1')
+    port = int(config.get('port', 18090))
+    server_running = False
+    try:
+        s = requests.Session()
+        s.trust_env = False
+        r = s.get(f'http://{host}:{port}/api/auth/status', timeout=2.0)
+        server_running = r.ok
+    except requests.RequestException:
+        server_running = False
+
+    radeon_rcc_ok = radeon_rcc.has_rcc_credential(config, root=data_path)
+    radeon_cookie_ok = secret_store(config, 'radeon').path.is_file()
+    ms_cookie_ok = secret_store(config, 'modelscope').path.is_file()
+    kaggle_ok = (Path.home() / '.kaggle' / 'kaggle.json').is_file() or bool(os.environ.get('KAGGLE_API_TOKEN'))
+    colab_dir = Path.home() / '.config' / 'colab-cli'
+    colab_tokens = sorted(p.name for p in colab_dir.glob('token*.json')) if colab_dir.is_dir() else []
+
+    try:
+        import webview  # noqa: F401
+        has_desktop_gui = True
+    except ImportError:
+        has_desktop_gui = False
+
+    report = {
+        'ok': bool((web_root / 'index.html').is_file() and manifest_file.is_file() and writable),
+        'version': aetherhub_paths.APP_VERSION,
+        'python': sys.version.split()[0],
+        'platform': sys.platform,
+        'install_mode': 'wheel/site-packages' if aetherhub_paths.is_site_packages_install(ROOT) else 'repo/portable',
+        'asset_root': str(asset_dir),
+        'web_ui_ready': (web_root / 'index.html').is_file(),
+        'catalog_ready': manifest_file.is_file(),
+        'data_root': str(data_path),
+        'data_writable': writable,
+        'desktop_gui_extras': has_desktop_gui,
+        'server': {'url': f'http://{host}:{port}', 'gateway': f'http://{host}:{port}/v1', 'running': server_running},
+        'local_tools': {
+            'nvidia_smi': bool(shutil.which('nvidia-smi')),
+            'ollama': bool(shutil.which('ollama')),
+            'ssh': bool(shutil.which('ssh')),
+        },
+        'auth': {
+            'radeon': 'rcc' if radeon_rcc_ok else ('cookie' if radeon_cookie_ok else 'unconfigured'),
+            'modelscope': 'cookie' if ms_cookie_ok else 'unconfigured',
+            'colab': f'{len(colab_tokens)} account(s)' if colab_tokens else 'unconfigured',
+            'kaggle': 'configured' if kaggle_ok else 'unconfigured',
+        },
+        'mcp_config': {
+            'mcpServers': {
+                'aetherhub': {
+                    'command': 'aetherhub-mcp',
+                    'env': {'AETHERHUB_URL': f'http://{host}:{port}'},
+                }
+            }
+        },
+    }
+    if as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report['ok'] else 1
+
+    print(f"AetherHub v{report['version']} Doctor ({report['install_mode']}, Python {report['python']})")
+    print(f"  Assets : {report['asset_root']} (web={'OK' if report['web_ui_ready'] else 'MISSING'}, catalog={'OK' if report['catalog_ready'] else 'MISSING'})")
+    print(f"  Data   : {report['data_root']} ({'writable' if writable else 'NOT WRITABLE'})")
+    print(f"  Server : {report['server']['url']} ({'RUNNING' if server_running else 'stopped'}) | Gateway: {report['server']['gateway']}")
+    print(f"  Desktop: {'native pywebview available' if has_desktop_gui else 'browser/headless mode (install aetherhub[desktop] for native shell)'}")
+    print('  Auth   :')
+    print(f"    - Radeon Cloud : {report['auth']['radeon']}  (recommended headless: aetherhub auth radeon)")
+    print(f"    - ModelScope   : {report['auth']['modelscope']}  (headless sync: aetherhub sync-import <file> --passcode XXXX-XXXX)")
+    print(f"    - Google Colab : {report['auth']['colab']}  (headless: aetherhub auth colab --start)")
+    print(f"    - Kaggle       : {report['auth']['kaggle']}  (headless: aetherhub auth kaggle --username <user> --key-stdin)")
+    print('  MCP snippet (Claude Code / Cursor / Codex / Meta Muse):')
+    print(json.dumps(report['mcp_config'], ensure_ascii=False, indent=2))
+    return 0 if report['ok'] else 1
+
+
+def _cli_auth(config, target, args, data_dir):
+    from compute import auth_sync, radeon_rcc
+
+    provider = (target or '').strip().lower()
+    if provider == 'radeon':
+        if args.logout:
+            res = radeon_rcc.rcc_logout(config, root=data_dir)
+            print(json.dumps({'ok': True, 'provider': 'radeon', **res}, ensure_ascii=False, indent=2))
+            return 0
+        if args.start:
+            res = radeon_rcc.start_rcc_auth(config, site=args.site or 'china', root=data_dir)
+            print(json.dumps({'ok': True, 'provider': 'radeon', **res}, ensure_ascii=False, indent=2))
+            return 0
+        if args.poll:
+            res = radeon_rcc.poll_rcc_auth(config, transaction_id=args.poll, root=data_dir)
+            print(json.dumps({'ok': bool(res.get('authenticated')), 'provider': 'radeon', **res}, ensure_ascii=False, indent=2))
+            return 0 if res.get('authenticated') or res.get('status') == 'pending' else 1
+        no_display = os.name != 'nt' and sys.platform != 'darwin' and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
+        should_open = (not args.no_open) and (not args.headless) and (not no_display)
+        def _show_url(url, info):
+            print('\n=== Radeon Cloud 官方链接授权 (RCC · 免 Cookie) ===', flush=True)
+            print(f'请在任意设备浏览器打开以下一次性授权链接：\n  {url}\n', flush=True)
+            print('确认授权后本终端将自动保存隔离令牌并继续…', flush=True)
+        res = radeon_rcc.authenticate_rcc_blocking(
+            config,
+            site=args.site or 'china',
+            open_browser=should_open,
+            on_url=_show_url,
+            root=data_dir,
+        )
+        print(json.dumps({'ok': True, 'provider': 'radeon', **{k: v for k, v in res.items() if k != 'access_token'}}, ensure_ascii=False, indent=2))
+        return 0
+
+    if provider == 'colab':
+        if args.code:
+            res = auth_sync.finish_colab_headless_oauth(
+                config,
+                args.code,
+                root=data_dir,
+            )
+            print(json.dumps({'ok': True, 'provider': 'colab', **res}, ensure_ascii=False, indent=2))
+            return 0
+        res = auth_sync.start_colab_headless_oauth(
+            config,
+            account_label=args.account or 'account1',
+            root=data_dir,
+        )
+        print(json.dumps({'ok': True, 'provider': 'colab', **res}, ensure_ascii=False, indent=2))
+        return 0
+
+    if provider == 'kaggle':
+        username = str(args.username or '').strip()
+        key = ''
+        if args.key_file:
+            key = Path(args.key_file).read_text(encoding='utf8').strip()
+        elif args.key_stdin:
+            key = sys.stdin.read().strip()
+        if not username or not key:
+            print('Usage: aetherhub auth kaggle --username <user> --key-stdin (or --key-file <path>)', file=sys.stderr)
+            return 2
+        res = auth_sync.configure_kaggle_headless(username=username, api_key=key)
+        print(json.dumps({'ok': True, 'provider': 'kaggle', **res}, ensure_ascii=False, indent=2))
+        return 0
+
+    print('Usage: aetherhub auth <radeon|colab|kaggle> [options]', file=sys.stderr)
+    return 2
+
+
+def _cli_pair(config, args, data_dir):
+    from compute import auth_sync
+
+    if args.push:
+        remote_url = str(args.remote_url or '').strip().rstrip('/')
+        if not remote_url:
+            print('Provide --remote-url <http://host:port> together with --push <PAIR_ID:CODE>.', file=sys.stderr)
+            return 2
+        raw_push = str(args.push).strip()
+        if ':' in raw_push:
+            pair_id, code = raw_push.split(':', 1)
+        else:
+            pair_id, code = str(args.pair_id or '').strip(), raw_push
+        if not pair_id or not code:
+            print('Provide --push <PAIR_ID:CODE> (or --pair-id <ID> --push <CODE>).', file=sys.stderr)
+            return 2
+        providers = [p.strip().lower() for p in (args.providers or 'modelscope,radeon').split(',') if p.strip()]
+        exported = auth_sync.export_encrypted_sync_bundle(
+            config,
+            providers=providers,
+            passcode=code,
+            ttl_sec=int(args.ttl or 300),
+            root=data_dir,
+        )
+        s = requests.Session()
+        s.trust_env = False
+        r = s.post(
+            f'{remote_url}/api/compute/auth/pair/push',
+            json={'pair_id': pair_id, 'code': code, 'envelope': exported['envelope']},
+            timeout=20,
+        )
+        try:
+            body = r.json()
+        except ValueError:
+            body = {'status_code': r.status_code, 'text': r.text[:240]}
+        print(json.dumps(body, ensure_ascii=False, indent=2))
+        return 0 if r.ok else 1
+
+    host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else config.get('host', '127.0.0.1')
+    base_url = str(args.remote_url or f"http://{host}:{config.get('port', 18090)}").rstrip('/')
+    headers = {'Origin': base_url}
+    tok = _read_admin_token(config, data_dir)
+    if tok:
+        headers['X-AetherHub-Admin-Token'] = tok
+    s = requests.Session()
+    s.trust_env = False
+    try:
+        st_r = s.get(f'{base_url}/api/state', headers=headers, timeout=8)
+        if st_r.ok:
+            csrf_tok = str((st_r.json() or {}).get('csrf') or '').strip()
+            if csrf_tok:
+                headers['X-Workbench-Token'] = csrf_tok
+    except Exception:
+        pass
+    r = s.post(f'{base_url}/api/compute/auth/pair/start', json={'ttl_sec': int(args.ttl or 300)}, headers=headers, timeout=15)
+    try:
+        body = r.json()
+    except ValueError:
+        body = {'status_code': r.status_code, 'text': r.text[:240]}
+    if r.ok and isinstance(body, dict) and body.get('pair_id') and body.get('code'):
+        body['push_command'] = f"aetherhub pair --remote-url {base_url} --push {body['pair_id']}:{body['code']}"
+    print(json.dumps(body, ensure_ascii=False, indent=2))
+    return 0 if r.ok else 1
+
+
+def _cli_sync_export(config, args, data_dir):
+    from compute import auth_sync
+
+    providers = [p.strip().lower() for p in (args.providers or 'modelscope,radeon').split(',') if p.strip()]
+    res = auth_sync.export_encrypted_sync_bundle(
+        config,
+        providers=providers,
+        ttl_sec=int(args.ttl or 900),
+        passcode=args.passcode or None,
+        root=data_dir,
+    )
+    out_path = Path(args.out).expanduser() if args.out else (Path.cwd() / 'aetherhub-sync.ahauth')
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(res['envelope'], ensure_ascii=False, indent=2), encoding='utf8')
+    if os.name != 'nt':
+        try:
+            out_path.chmod(0o600)
+        except OSError:
+            pass
+    print(json.dumps({
+        'ok': True,
+        'file': str(out_path.resolve()),
+        'included': res['included'],
+        'passcode': res['passcode'],
+        'expires_at': res['expires_at'],
+        'import_command': f'aetherhub sync-import "{out_path.name}" --passcode {res["passcode"]}',
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cli_sync_import(config, target, args, data_dir):
+    from compute import auth_sync
+
+    in_path = Path(target or args.out or '').expanduser()
+    if not in_path.is_file():
+        print(f'Sync bundle file not found: {in_path}', file=sys.stderr)
+        return 2
+    passcode = str(args.passcode or '').strip()
+    if not passcode:
+        print('Provide --passcode XXXX-XXXX to decrypt the sync bundle.', file=sys.stderr)
+        return 2
+    bundle = json.loads(in_path.read_text(encoding='utf8'))
+    res = auth_sync.import_encrypted_sync_bundle(config, bundle, passcode, root=data_dir)
+    print(json.dumps({'ok': True, **res}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='AetherHub 跨平台 AI 算力与模型部署控制台（支持 Windows 桌面端、Linux/Meta Muse 无头服务与 MCP）')
-    parser.add_argument('command', nargs='?', choices=['desktop', 'serve', 'open', 'status', 'stop', 'login'], default='desktop',
-                        help='运行模式：desktop（桌面窗）、serve（无头网关服务）、open（系统浏览器）、status/stop/login')
-    parser.add_argument('target', nargs='?', default='', help='login 子命令目标平台（modelscope / radeon）')
+    parser = argparse.ArgumentParser(
+        prog='aetherhub',
+        description='AetherHub 跨平台 AI 算力与模型部署控制台（支持 uvx 一键启动、Windows 桌面端、Linux/Meta Muse 无头服务与 MCP）',
+    )
+    parser.add_argument('-V', '--version', action='version', version=f'aetherhub {aetherhub_paths.APP_VERSION}')
+    parser.add_argument(
+        'command',
+        nargs='?',
+        choices=['up', 'desktop', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import'],
+        default='up',
+        help='子命令：up/desktop（智能启动）、serve（无头网关）、open（浏览器）、doctor（自检）、auth/pair/sync-export/sync-import/login/status/stop',
+    )
+    parser.add_argument('target', nargs='?', default='', help='子命令目标（auth: radeon/colab/kaggle；login: modelscope/radeon；sync-import: 文件路径）')
+    parser.add_argument('--home', type=str, default=None, help='数据目录路径（默认：wheel 安装用 ~/.aetherhub，源码/便携包用当前目录）')
     parser.add_argument('--headless', action='store_true', help='仅启动 API 与 /v1 网关，不打开窗口')
+    parser.add_argument('--no-open', action='store_true', help='启动服务但不自动打开桌面窗口或浏览器')
     parser.add_argument('--browser', action='store_true', help='使用系统浏览器打开而非独立窗口')
     parser.add_argument('--host', type=str, default=None, help='覆盖监听地址（默认 127.0.0.1；远端 Linux/Docker 可用 0.0.0.0）')
     parser.add_argument('--port', type=int, default=None, help='覆盖监听端口（默认 18090）')
     parser.add_argument('--admin-token', type=str, default=None, help='远端访问管理员口令（也支持环境变量 AETHERHUB_ADMIN_TOKEN）')
-    parser.add_argument('--daemon', action='store_true', help='在后台以守护进程方式启动（仅 serve 模式）')
+    parser.add_argument('--daemon', action='store_true', help='在后台以守护进程方式启动（仅 serve/up --no-open 模式）')
+    parser.add_argument('--json', action='store_true', help='以 JSON 格式输出（doctor 子命令）')
     parser.add_argument('--cookie-stdin', action='store_true', help='login 模式从标准输入读取 Cookie 请求头或 JSON')
     parser.add_argument('--cookie-file', type=str, default='', help='login 模式从本地文件读取 Cookie 请求头或 JSON')
+    # Headless auth & sync options
+    parser.add_argument('--site', type=str, default='china', choices=['china', 'global'], help='Radeon Cloud 站点（默认 china）')
+    parser.add_argument('--start', action='store_true', help='auth 非交互第 1 步：输出一次性授权链接后立即退出')
+    parser.add_argument('--poll', type=str, default='', help='auth radeon 非交互第 2 步：按 transaction_id 轮询一次')
+    parser.add_argument('--logout', action='store_true', help='auth radeon 注销本地 RCC 令牌')
+    parser.add_argument('--code', type=str, default='', help='auth colab 非交互第 2 步：提交 OAuth 授权码')
+    parser.add_argument('--account', type=str, default='account1', help='auth colab 目标账号槽位（默认 account1）')
+    parser.add_argument('--username', type=str, default='', help='auth kaggle 用户名')
+    parser.add_argument('--key-stdin', action='store_true', help='auth kaggle 从标准输入读取 API Key')
+    parser.add_argument('--key-file', type=str, default='', help='auth kaggle 从文件读取 API Key')
+    parser.add_argument('--out', type=str, default='', help='sync-export 输出文件路径（默认 ./aetherhub-sync.ahauth）')
+    parser.add_argument('--providers', type=str, default='modelscope,radeon', help='同步平台列表（逗号分隔，默认 modelscope,radeon）')
+    parser.add_argument('--passcode', type=str, default='', help='sync-export/sync-import 一次性口令（XXXX-XXXX）')
+    parser.add_argument('--ttl', type=int, default=0, help='配对码或加密同步包有效期（秒）')
+    parser.add_argument('--push', type=str, default='', help='pair 模式：将本机凭证推送到指定一次性配对码（PAIR_ID:CODE）')
+    parser.add_argument('--pair-id', type=str, default='', help='pair 模式：可选配对会话 ID')
+    parser.add_argument('--remote-url', type=str, default='', help='pair 模式：目标 AetherHub 服务地址')
     args = parser.parse_args(argv)
-    config = configuration(ROOT)
+
+    if args.home:
+        os.environ['AETHERHUB_HOME'] = str(Path(args.home).expanduser())
+    data_dir = aetherhub_paths.default_data_root(args.home, code_root=ROOT)
+    config = configuration(data_dir)
     env_host = os.environ.get('AETHERHUB_HOST', '').strip()
     if args.host:
         config = dict(config, host=args.host.strip())
@@ -1223,21 +1547,34 @@ def main(argv=None):
         config = dict(config, admin_token=args.admin_token.strip())
 
     if args.command == 'status':
-        return _cli_status(config)
+        return _cli_status(config, data_dir=data_dir)
     if args.command == 'stop':
-        return _cli_stop(ROOT)
+        return _cli_stop(data_dir)
     if args.command == 'login':
-        return _cli_login(config, (args.target or '').strip().lower(), cookie_stdin=args.cookie_stdin, cookie_file=args.cookie_file)
+        return _cli_login(config, (args.target or '').strip().lower(), cookie_stdin=args.cookie_stdin, cookie_file=args.cookie_file, data_dir=data_dir)
+    if args.command == 'doctor':
+        return _cli_doctor(config, data_dir, as_json=args.json)
+    if args.command == 'auth':
+        return _cli_auth(config, args.target, args, data_dir)
+    if args.command == 'pair':
+        return _cli_pair(config, args, data_dir)
+    if args.command == 'sync-export':
+        return _cli_sync_export(config, args, data_dir)
+    if args.command == 'sync-import':
+        return _cli_sync_import(config, args.target, args, data_dir)
 
     no_linux_display = os.name != 'nt' and sys.platform != 'darwin' and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
-    headless = args.headless or args.command == 'serve' or (args.command == 'desktop' and no_linux_display)
+    headless = args.headless or args.no_open or args.command == 'serve' or (args.command in {'up', 'desktop'} and no_linux_display)
     browser_mode = args.browser or args.command == 'open'
 
     if args.daemon and headless:
         import subprocess
-        log_dir = ROOT / 'logs'
+        log_dir = data_dir / 'logs'
         log_dir.mkdir(parents=True, exist_ok=True)
-        cmd = [sys.executable, '-B', '-X', 'utf8', str(Path(__file__).resolve()), 'serve', '--host', str(config['host']), '--port', str(config['port'])]
+        cmd = [
+            sys.executable, '-B', '-X', 'utf8', str(Path(__file__).resolve()),
+            'serve', '--home', str(data_dir), '--host', str(config['host']), '--port', str(config['port']),
+        ]
         with (log_dir / 'server-daemon.log').open('ab') as log_f:
             kwargs = {'stdin': subprocess.DEVNULL, 'stdout': log_f, 'stderr': log_f}
             if os.name == 'nt':
@@ -1245,18 +1582,18 @@ def main(argv=None):
             else:
                 kwargs['start_new_session'] = True
             proc = subprocess.Popen(cmd, **kwargs)
-        (_server_pid_path(ROOT)).parent.mkdir(parents=True, exist_ok=True)
-        _server_pid_path(ROOT).write_text(str(proc.pid), encoding='utf8')
-        print(f"AetherHub background server started (PID {proc.pid}) at http://{config['host']}:{config['port']}", flush=True)
+        (_server_pid_path(data_dir)).parent.mkdir(parents=True, exist_ok=True)
+        _server_pid_path(data_dir).write_text(str(proc.pid), encoding='utf8')
+        print(f"AetherHub v{aetherhub_paths.APP_VERSION} background server started (PID {proc.pid}) at http://{config['host']}:{config['port']} (data: {data_dir})", flush=True)
         return 0
 
     if headless:
-        _write_server_pid(ROOT)
+        _write_server_pid(data_dir)
         try:
-            return run_desktop(config, headless=True, browser_mode=False)
+            return run_desktop(config, headless=True, browser_mode=False, data_root=data_dir)
         finally:
-            _clear_server_pid(ROOT)
-    return run_desktop(config, headless=headless, browser_mode=browser_mode)
+            _clear_server_pid(data_dir)
+    return run_desktop(config, headless=headless, browser_mode=browser_mode, data_root=data_dir)
 
 
 if __name__ == '__main__':

@@ -708,21 +708,39 @@ def radeon_notebook(
                     pass
 
     if cookies is None:
-        raise Attention('请先在连接设置中更新 Radeon 登录；日常恢复将复用加密保存的会话。')
-    login_state, state, refreshed_cookies = radeon_status_with_refresh(
-        config,
-        secret_store_fn=secret_store_fn,
-        session_fn=session_factory,
-    )
-    if login_state != 'ready' or not isinstance(state, dict):
-        raise Attention('Radeon 登录已失效，请更新登录。')
-    cookies = refreshed_cookies or cookies
-    client = session_factory()
-    client.headers.update({'User-Agent': 'Mozilla/5.0', 'Referer': RADEON_HOME_URL})
-    _apply_cookies(client, cookies, drop_expired=True)
-    if not state.get('ready'):
-        raise Attention('Radeon 实例尚未就绪，请在平台启动 Notebook 并完成验证，然后重新恢复。')
-    response = client.get('https://developer.amd.com.cn/radeon/api/notebook/open', timeout=35)
+        from compute import radeon_rcc
+        if radeon_rcc.has_rcc_credential(config):
+            probe = radeon_rcc.rcc_probe_account_and_instance(config, session_factory=session_factory)
+            if not probe.get('authenticated'):
+                raise Attention('Radeon Cloud 官方 RCC 令牌已失效，请重新授权。')
+            inst = probe.get('instance') or {}
+            inst_status = str(inst.get('status') or '').strip().lower()
+            inst_id = str(inst.get('instance_id') or inst.get('id') or '').strip()
+            if not (inst.get('ready') or inst_status in {'running', 'ready'}) or not inst_id:
+                raise Attention('Radeon 实例尚未就绪，请等待开机后重试。')
+            opened = radeon_rcc.rcc_open_current_instance(config, session_factory=session_factory)
+            open_url = opened['url']
+            state = {'ready': True, 'instance_id': opened.get('instance_id') or inst_id}
+            client = session_factory()
+            client.headers.update({'User-Agent': 'Mozilla/5.0', 'Referer': RADEON_HOME_URL})
+            response = client.get(open_url, timeout=35)
+        else:
+            raise Attention('请先在连接设置中更新 Radeon 登录；日常恢复将复用加密保存的会话。')
+    else:
+        login_state, state, refreshed_cookies = radeon_status_with_refresh(
+            config,
+            secret_store_fn=secret_store_fn,
+            session_fn=session_factory,
+        )
+        if login_state != 'ready' or not isinstance(state, dict):
+            raise Attention('Radeon 登录已失效，请更新登录。')
+        cookies = refreshed_cookies or cookies
+        client = session_factory()
+        client.headers.update({'User-Agent': 'Mozilla/5.0', 'Referer': RADEON_HOME_URL})
+        _apply_cookies(client, cookies, drop_expired=True)
+        if not state.get('ready'):
+            raise Attention('Radeon 实例尚未就绪，请在平台启动 Notebook 并完成验证，然后重新恢复。')
+        response = client.get('https://developer.amd.com.cn/radeon/api/notebook/open', timeout=35)
     if urlsplit(response.url).hostname != 'jupyter.anruicloud.com':
         raise Attention('未进入预期的 Radeon Notebook，请在平台确认实例。')
     # The platform hands a one-use ticket to its own auth page in the URL fragment.
@@ -965,7 +983,8 @@ def prepare_radeon_language(
     elif engine_id == 'media':
         worker_source = media_engine.build_media_worker_source()
     else:
-        worker_source = (ROOT / 'radeon-amd-worker.py').read_text(encoding='utf8')
+        import aetherhub_paths
+        worker_source = aetherhub_paths.asset_path('radeon-amd-worker.py', code_root=ROOT).read_text(encoding='utf8')
     gateway.put('radeon-amd-worker.py', worker_source)
     gateway.put('terminal-relay.py', (ROOT / 'compute/radeon_relay.py').read_text(encoding='utf8'))
 
@@ -1476,6 +1495,11 @@ def destroy_radeon_notebook(config, *, secret_store_fn=None, session_fn=None):
         allow_browser_fallback=False,
     )
     if login_state != 'ready' or not cookies:
+        from compute import radeon_rcc
+        if radeon_rcc.has_rcc_credential(config):
+            rcc_res = radeon_rcc.rcc_delete_instance(config, session_factory=session_factory)
+            if rcc_res.get('destroyed'):
+                return {'state': 'already_stopped' if rcc_res.get('status_code') == 404 else 'released', 'via': 'rcc'}
         raise Attention('Radeon 登录未就绪，无法自动释放实例。')
     if isinstance(state, dict) and not state.get('ready'):
         raw_status = str(state.get('status') or '').strip().lower()

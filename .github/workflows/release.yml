@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.1.0)"
+        description: "Release version without leading v (e.g. 0.2.0)"
         required: true
-        default: "0.1.0"
+        default: "0.2.0"
 
 permissions:
   contents: write
@@ -85,7 +85,8 @@ jobs:
           mkdir -p "$STAGE"
           cp LICENSE NOTICE README.md README_EN.md SECURITY.md CONTRIBUTING.md pyproject.toml config.example.json model-manifests.json "$STAGE/"
           cp *.py "$STAGE/"
-          cp -r compute engines routes services recipes web deploy scripts "$STAGE/"
+          cp -r aetherhub_assets compute engines routes services recipes web deploy scripts "$STAGE/"
+          rm -rf "$STAGE/aetherhub_assets/bundle"
           chmod +x "$STAGE/scripts/install-linux.sh"
           find "$STAGE" -name "__pycache__" -type d -exec rm -rf {} +
           tar -czf "dist/AetherHub-v${VER}-Linux-Headless.tar.gz" -C dist "AetherHub-v${VER}-Linux-Headless"

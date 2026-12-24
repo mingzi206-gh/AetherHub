@@ -159,7 +159,8 @@ def prepare_nvidia(gateway, config, emit, cancel):
     import runtime_versions
 
     selection = catalog.validate(config.get('language_selection'), config=config)
-    source = (ROOT / 'modelscope-nvidia-worker.py').read_text(encoding='utf8')
+    import aetherhub_paths
+    source = aetherhub_paths.asset_path('modelscope-nvidia-worker.py', code_root=ROOT).read_text(encoding='utf8')
     gateway.put('runtime_download.py', (ROOT / 'runtime_download.py').read_text(encoding='utf8'))
     if catalog.is_new(selection):
         source = nvidia_source(source, selection, config=config)
@@ -248,8 +249,9 @@ def prepare_catalog_amd(gateway, config, emit, cancel):
             'if p.is_file(): p.chmod(0o600)\nresult = {"secured": True}',
             timeout=15,
         )
+    import aetherhub_paths
     for name in ['catalog-amd-worker.py', 'model_artifacts.py']:
-        gateway.put(name, (ROOT / name).read_text(encoding='utf8'))
+        gateway.put(name, aetherhub_paths.asset_path(name, code_root=ROOT).read_text(encoding='utf8'))
     gateway.run("ROOT=" + repr(gateway.remote) + '\n' + """import pathlib,subprocess,sys,json
 root=pathlib.Path(ROOT);pidfile=root/'worker.pid'
 active=False

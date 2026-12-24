@@ -253,6 +253,7 @@ export interface PlatformStatus {
   pool_status?: RadeonPoolStatus | null;
   auto_launch?: boolean;
   unlimited_credits?: boolean;
+  auth_mode?: string;
 }
 
 export interface GatewaySettings {

@@ -68,40 +68,136 @@ def _drive_cache_dir():
 
 
 def _start_tunnel_watchdog(cf_bin, base, cf_log, cf_url_file):
-    """Spawn a detached lightweight watchdog that keeps cloudflared alive and refreshes cf_url.txt."""
+    """Spawn a detached self-healing tunnel watchdog (cloudflared -> pinggy.io -> localhost.run)."""
     watchdog_script = ROOT / 'tunnel_watchdog.py'
     watchdog_script.write_text(
-        f"""import os, re, subprocess, time
+        f"""import os, re, shutil, socket, subprocess, time, urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 WATCH_ROOT = Path({repr(str(ROOT))})
-CF_BIN = {repr(str(cf_bin))}
+CF_BIN = {repr(str(cf_bin)) if cf_bin else "''"}
 BASE = {repr(str(base))}
+PORT_NUM = int(BASE.rsplit(':', 1)[-1])
 CF_LOG = Path({repr(str(cf_log))})
 CF_URL = Path({repr(str(cf_url_file))})
-URL_RE = re.compile(r'https://[a-z0-9-]+\\.trycloudflare\\.com')
+CF_RE = re.compile(r'https://[a-z0-9-]+\\.trycloudflare\\.com')
+PINGGY_RE = re.compile(r'https://[a-z0-9-]+\\.[a-z0-9.-]*pinggy\\.(?:link|io)')
+LHR_RE = re.compile(r'https://[a-z0-9-]+\\.lhr\\.life')
 
-def run_once():
+
+def _publish_url(url):
+    tmp = CF_URL.with_suffix('.tmp')
+    tmp.write_text(url, encoding='utf8')
+    tmp.replace(CF_URL)
+
+
+def _tunnel_reachable(url, wait_sec=18):
+    host = urlsplit(url).hostname or ''
+    if not host:
+        return False
+    deadline = time.monotonic() + wait_sec
+    while time.monotonic() < deadline:
+        try:
+            socket.getaddrinfo(host, 443)
+            req = urllib.request.Request(url.rstrip('/') + '/health', headers={{'User-Agent': 'AetherHub/0.2.0'}})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(2)
+    return False
+
+
+def _stop_proc(p):
+    if p is None or p.poll() is not None:
+        return
+    try:
+        p.terminate()
+        p.wait(timeout=4)
+    except Exception:
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+
+def _run_provider(name, cmd, pattern, *, verify_sec=18, start_wait=35):
     with CF_LOG.open('wb') as log:
-        p = subprocess.Popen(
-            [CF_BIN, 'tunnel', '--protocol', 'http2', '--no-autoupdate', '--url', BASE],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-        )
+        log.write(f'[tunnel] starting {{name}}...\\n'.encode('utf8'))
+        log.flush()
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
     (WATCH_ROOT / 'cloudflared.pid').write_text(str(p.pid), encoding='utf8')
     published = ''
-    for _ in range(60):
+    for _ in range(start_wait):
         if p.poll() is not None:
-            return
+            return False
         text = CF_LOG.read_text(errors='replace') if CF_LOG.exists() else ''
-        m = URL_RE.search(text)
+        m = pattern.search(text)
         if m:
             published = m.group(0)
-            tmp = CF_URL.with_suffix('.tmp')
-            tmp.write_text(published, encoding='utf8')
-            tmp.replace(CF_URL)
             break
         time.sleep(1)
+    if not published:
+        _stop_proc(p)
+        return False
+    if not _tunnel_reachable(published, wait_sec=verify_sec):
+        with CF_LOG.open('ab') as log:
+            log.write(f'[tunnel] {{name}} URL unreachable (DNS/HTTP failed): {{published}}\\n'.encode('utf8'))
+        _stop_proc(p)
+        return False
+    _publish_url(published)
     p.wait()
+    return True
+
+
+def run_once():
+    if CF_BIN and Path(CF_BIN).is_file():
+        ok = _run_provider(
+            'cloudflared',
+            [CF_BIN, 'tunnel', '--protocol', 'http2', '--no-autoupdate', '--url', BASE],
+            CF_RE,
+            verify_sec=18,
+            start_wait=40,
+        )
+        if ok:
+            return
+    ssh_bin = shutil.which('ssh')
+    if ssh_bin:
+        ok = _run_provider(
+            'pinggy',
+            [
+                ssh_bin, '-p', '443', '-T',
+                '-o', 'StrictHostKeyChecking=no',
+                '-o', 'UserKnownHostsFile=/dev/null',
+                '-o', 'ServerAliveInterval=30',
+                '-o', 'ConnectTimeout=12',
+                f'-R0:127.0.0.1:{{PORT_NUM}}',
+                'a.pinggy.io',
+            ],
+            PINGGY_RE,
+            verify_sec=16,
+            start_wait=25,
+        )
+        if ok:
+            return
+        _run_provider(
+            'localhost.run',
+            [
+                ssh_bin, '-T',
+                '-o', 'StrictHostKeyChecking=no',
+                '-o', 'UserKnownHostsFile=/dev/null',
+                '-o', 'ServerAliveInterval=30',
+                '-o', 'ConnectTimeout=12',
+                '-R', f'80:127.0.0.1:{{PORT_NUM}}',
+                'nokey@localhost.run',
+            ],
+            LHR_RE,
+            verify_sec=16,
+            start_wait=25,
+        )
+
 
 while True:
     if (WATCH_ROOT / 'workbench-stop-receipt.json').exists():
@@ -319,7 +415,10 @@ def main():
         _save('checking', hardware=cards)
 
         binary = ensure_llama_server(client)
-        cf_bin = ensure_cloudflared(client)
+        try:
+            cf_bin = ensure_cloudflared(client)
+        except Exception:
+            cf_bin = None
         if not shutil.which('aria2c') and shutil.which('apt-get'):
             try:
                 subprocess.run(
@@ -465,24 +564,18 @@ def main():
         tunnel_proc = _start_tunnel_watchdog(cf_bin, base, cf_log, cf_url_file)
 
         tunnel_url = ''
-        url_re = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com')
-        for _ in range(70):
+        url_re = re.compile(r'https://[a-z0-9.-]+\.(?:trycloudflare\.com|pinggy\.link|pinggy\.io|lhr\.life)')
+        for _ in range(95):
             if tunnel_proc.poll() is not None:
-                raise RuntimeError('cloudflared watchdog exited unexpectedly; inspect cloudflared.log')
+                raise RuntimeError('tunnel watchdog exited unexpectedly; inspect cloudflared.log')
             if cf_url_file.exists():
                 candidate_url = cf_url_file.read_text(encoding='utf8', errors='replace').strip()
                 if url_re.fullmatch(candidate_url):
                     tunnel_url = candidate_url
                     break
-            text = cf_log.read_text(errors='replace') if cf_log.exists() else ''
-            match = url_re.search(text)
-            if match:
-                tunnel_url = match.group(0)
-                cf_url_file.write_text(tunnel_url, encoding='utf8')
-                break
             time.sleep(1)
         if not tunnel_url:
-            raise RuntimeError('cloudflared did not publish a trycloudflare.com URL')
+            raise RuntimeError('tunnel watchdog did not publish a reachable HTTPS URL (cloudflared / pinggy / localhost.run)')
         _save(
             'ready',
             url=tunnel_url,

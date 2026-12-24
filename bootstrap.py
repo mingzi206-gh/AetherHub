@@ -8,13 +8,18 @@ import socket
 import tempfile
 
 
-def configuration(root):
-    root = Path(root)
+import aetherhub_paths
+
+
+def configuration(root=None):
+    root = Path(root) if root is not None else aetherhub_paths.default_data_root()
+    root.mkdir(parents=True, exist_ok=True)
     path = root / "config.json"
     if path.exists():
         cfg = json.loads(path.read_text(encoding="utf8"))
         cfg.setdefault("host", "127.0.0.1")
         cfg.setdefault("port", 18090)
+        cfg.setdefault("workbench_root", str(root))
         cfg.setdefault("local_runtime", {
             "ollama_url": "http://127.0.0.1:11434",
             "llama_url": "",
@@ -31,7 +36,7 @@ def configuration(root):
         ("qwen-image", ["deployment-manifest.json", "workflow-api.json", "workflow-ui.json"]),
     ]:
         for name in names:
-            src = root / "recipes" / recipe / name
+            src = aetherhub_paths.asset_path("recipes", recipe, name)
             if src.is_file():
                 shutil.copyfile(src, image / name)
     connection = {
@@ -66,7 +71,9 @@ def configuration(root):
         },
     }
     create_once(path, value)
-    return json.loads(path.read_text(encoding="utf8"))
+    loaded = json.loads(path.read_text(encoding="utf8"))
+    loaded.setdefault("workbench_root", str(root))
+    return loaded
 
 
 def create_once(path, value):

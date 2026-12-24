@@ -40,16 +40,48 @@ flowchart LR
 
 ---
 
-## Quick Start
+## Quick Start (One Command)
 
-### Windows Desktop
+### Option 1: PyPI / `uvx` One-Command Launch (Recommended — Linux / Meta Muse / macOS / Windows)
 
-**Option A (Recommended — Zero-Python Double-Click Launch)**:
+```bash
+# Zero-clone launch (stores runtime data cleanly in ~/.aetherhub)
+uvx aetherhub
+
+# Or install persistently
+pip install aetherhub
+aetherhub up
+
+# Optional: native Windows WebView2 desktop shell + system tray
+pip install "aetherhub[desktop]"
+aetherhub up
+
+# Diagnose installation, auth readiness, and print MCP config snippet
+aetherhub doctor
+```
+
+Headless daemon mode (Linux / Meta Muse / WSL):
+
+```bash
+aetherhub serve --daemon --port 18090
+aetherhub status
+aetherhub stop
+```
+
+For remote Linux VPS / port-forwarded access (enforces mandatory admin-token auth):
+
+```bash
+export AETHERHUB_ADMIN_TOKEN="replace-with-a-long-random-secret"
+aetherhub serve --host 0.0.0.0 --port 18090
+```
+
+### Option 2: Windows Zero-Python Portable ZIP
+
 Download from **[GitHub Releases](https://github.com/mingzi206-gh/AetherHub/releases)**:
-- **`AetherHub-vX.Y.Z-Windows-Standalone.zip` (~30–40 MB)**: Embeds the official signed Python 3.12 runtime and all desktop dependencies (`pywebview`, `pystray`, `aiohttp`, etc.). No Python or Node.js installation required — extract and double-click `Start-AetherHub.bat` (includes `aetherhub-mcp.cmd`).
-- **`AetherHub-vX.Y.Z-Windows-Lite.zip` (~0.6 MB)**: Ultra-lightweight package for developers who already have Python 3.11+ installed.
+- **`AetherHub-vX.Y.Z-Windows-Standalone.zip` (~21 MB)**: Embeds the official signed Python 3.12 runtime and all desktop dependencies (`pywebview`, `pystray`, `aiohttp`, etc.). Extract and double-click `Start-AetherHub.bat` (includes `aetherhub-mcp.cmd`).
+- **`AetherHub-vX.Y.Z-Windows-Lite.zip` (~0.6 MB)**: Ultra-lightweight package for developers with Python 3.11+ already installed.
 
-**Option B (From Source / Local Packaging)**:
+### Option 3: From Source / Docker
 
 ```powershell
 git clone https://github.com/mingzi206-gh/AetherHub.git
@@ -58,40 +90,26 @@ python -m venv .venv
 .venv\Scripts\pip install -e ".[desktop]"
 cd frontend && npm install && npm run build && cd ..
 .venv\Scripts\pythonw.exe -B -X utf8 launch.py
-
-# Build both Standalone & Lite Windows packages + SHA256SUMS.txt locally
-powershell -ExecutionPolicy Bypass -File scripts\build-windows-portable.ps1 -Mode Both
 ```
-
-### Linux / Meta Muse Container (Rootless)
-
-```bash
-git clone https://github.com/mingzi206-gh/AetherHub.git
-cd AetherHub
-bash scripts/install-linux.sh
-
-# Start headless daemon (loopback-only 127.0.0.1:18090 by default)
-aetherhub serve --daemon --port 18090
-aetherhub status
-aetherhub stop
-
-# Import cloud session cookies headlessly (via stdin — never touches shell history)
-cat cookie.txt | aetherhub login modelscope --cookie-stdin
-cat radeon-cookie.txt | aetherhub login radeon --cookie-stdin
-```
-
-For remote Linux VPS / port-forwarded access:
-
-```bash
-export AETHERHUB_ADMIN_TOKEN="replace-with-a-long-random-secret"
-aetherhub serve --host 0.0.0.0 --port 18090
-```
-
-### Docker
 
 ```bash
 docker compose up -d --build
 ```
+
+---
+
+## Zero-F12 Headless Authentication (Linux & Meta Muse)
+
+No desktop browser or DevTools F12 cookie hunting required in headless containers:
+
+| Platform | Recommended Headless Auth | Command |
+| :--- | :--- | :--- |
+| **AMD Radeon Cloud (48GB)** | **Official One-Time Device Link (RCC, cookie-free)** | `aetherhub auth radeon` (Non-interactive agents: `--start` then `--poll <TX_ID>`) |
+| **ModelScope (24G / 192G)** | **Encrypted `.ahauth` Sync Bundle** or **5-Min Pairing Code** | Desktop: `aetherhub sync-export --out sync.ahauth`<br>Headless: `aetherhub sync-import sync.ahauth --passcode XXXX-XXXX` |
+| **Google Colab Pool** | **Two-Step Non-Interactive OAuth** | `aetherhub auth colab --start` → `aetherhub auth colab --code <CODE>` |
+| **Kaggle Dual T4** | **Non-Interactive `0600` Credential Setup** | `echo "<KEY>" \| aetherhub auth kaggle --username <USER> --key-stdin` |
+
+> Encrypted `.ahauth` bundles use zero-dependency PBKDF2-HMAC-SHA256 + Encrypt-then-MAC with a one-time `XXXX-XXXX` passcode (no plaintext secrets, works offline even behind NAT in Meta Muse sandboxes). You can also click **"Cross-Device Sync"** in the Compute view or use online 5-minute pairing codes (`aetherhub pair`). `cat cookie.txt | aetherhub login modelscope --cookie-stdin` remains supported as a fallback.
 
 ---
 
