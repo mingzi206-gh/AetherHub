@@ -151,6 +151,10 @@ wire_api = "responses"
 }
 ```
 
+### Pairing with xAI Grok & Multi-Provider Agents
+
+Run AetherHub's `/v1/chat/completions`, `/v1/responses`, and `aetherhub-mcp` alongside cloud frontier endpoints such as `https://api.x.ai/v1`: see [docs/GROK-WORKFLOW.md](docs/GROK-WORKFLOW.md).
+
 ---
 
 ## Verification
