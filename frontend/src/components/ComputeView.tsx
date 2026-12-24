@@ -117,6 +117,15 @@ export function ComputeView({
   const [syncImportCode, setSyncImportCode] = useState('');
   const [pairInfo, setPairInfo] = useState<{ pair_id: string; code: string; expires_in: number } | null>(null);
 
+  // Headless Playwright remote interactive login window modal (for Meta Muse / Linux)
+  const [rbModalOpen, setRbModalOpen] = useState(false);
+  const [rbBusy, setRbBusy] = useState(false);
+  const [rbProvider, setRbProvider] = useState<'modelscope' | 'radeon'>('modelscope');
+  const [rbUrl, setRbUrl] = useState('');
+  const [rbStatusText, setRbStatusText] = useState('');
+  const [copiedRbUrl, setCopiedRbUrl] = useState(false);
+  const rbPollRef = useRef<number | null>(null);
+
   const [colabPopoverOpen, setColabPopoverOpen] = useState(false);
   const [colabForm, setColabForm] = useState<ColabSettings>(state.colab_settings || DEFAULT_COLAB_FORM);
   const [customGpuInput, setCustomGpuInput] = useState('');
@@ -139,8 +148,77 @@ export function ComputeView({
     return () => {
       if (loginPollRef.current) window.clearInterval(loginPollRef.current);
       if (rccPollRef.current) window.clearInterval(rccPollRef.current);
+      if (rbPollRef.current) window.clearInterval(rbPollRef.current);
     };
   }, []);
+
+  const stopRemoteBrowserPolling = () => {
+    if (rbPollRef.current) {
+      window.clearInterval(rbPollRef.current);
+      rbPollRef.current = null;
+    }
+  };
+
+  const closeRemoteBrowserModal = async (cancelRemote = false) => {
+    stopRemoteBrowserPolling();
+    setRbModalOpen(false);
+    if (cancelRemote) {
+      try {
+        await apiRequest('/api/compute/auth/remote-browser/stop', { body: {} });
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  };
+
+  const startRemoteBrowserLogin = async (provider: 'modelscope' | 'radeon') => {
+    stopRemoteBrowserPolling();
+    setRbProvider(provider);
+    setRbModalOpen(true);
+    setRbBusy(true);
+    setRbUrl('');
+    setCopiedRbUrl(false);
+    setRbStatusText('正在启动一次性安全远程登录浏览器与临时隧道（首次运行将自动准备 Chromium）…');
+    try {
+      const res = await apiRequest<{
+        ok?: boolean;
+        status?: string;
+        login_url?: string;
+        message?: string;
+      }>('/api/compute/auth/remote-browser/start', { body: { provider, tunnel: true, ttl_sec: 300 } });
+      if (res.login_url) {
+        setRbUrl(res.login_url);
+        setRbStatusText('请在任意浏览器打开下方一次性链接扫码/输入验证码，登录完成后自动保存并销毁…');
+      } else {
+        setRbStatusText(res.message || '远程登录窗未返回链接，请重试。');
+      }
+      rbPollRef.current = window.setInterval(async () => {
+        try {
+          const st = await apiRequest<{ status?: string; authenticated?: boolean; message?: string }>(
+            '/api/compute/auth/remote-browser/status',
+          );
+          if (st.authenticated || st.status === 'authorized') {
+            stopRemoteBrowserPolling();
+            setRbModalOpen(false);
+            onNotify(st.message || '远程登录成功，已安全保存登录态并销毁临时浏览器');
+            await onRefreshPlatforms(true);
+            await onRefreshState();
+          } else if (st.status && !['waiting', 'starting'].includes(st.status)) {
+            stopRemoteBrowserPolling();
+            setRbStatusText(st.message || `会话已结束（${st.status}）`);
+          }
+        } catch {
+          // transient glitch
+        }
+      }, 2200);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '启动远程登录窗失败';
+      setRbStatusText(msg);
+      onNotify(msg, 'error');
+    } finally {
+      setRbBusy(false);
+    }
+  };
 
   const stopRccPolling = () => {
     if (rccPollRef.current) {
@@ -1288,14 +1366,22 @@ export function ComputeView({
                       </button>
                       <button
                         type="button"
+                        onClick={() => void startRemoteBrowserLogin('modelscope')}
+                        className="rounded-lg border border-[#E6E8EC] bg-white px-2 py-1 text-[11.5px] text-[#3F434D] hover:border-[#111113] hover:text-[#111113]"
+                        title="适用于无头 Linux / Meta Muse：生成 5 分钟一次性远程登录网页，扫码登录后自动保存并销毁"
+                      >
+                        远程登录窗
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => {
                           setCookieModalProvider('modelscope');
                           setCookieText('');
                         }}
                         className="rounded-lg border border-[#E6E8EC] bg-white px-2 py-1 text-[11.5px] text-[#646873] hover:border-[#111113] hover:text-[#111113]"
-                        title="适用于无头 Linux / Meta Muse 容器：直接粘贴浏览器 Cookie 完成登录"
+                        title="备用：手动粘贴浏览器 Cookie 完成登录"
                       >
-                        Cookie导入
+                        Cookie
                       </button>
                     </>
                   )}
@@ -1797,6 +1883,89 @@ export function ComputeView({
                 className="rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white"
               >
                 关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Headless Playwright Remote Browser Login Modal */}
+      {rbModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+          onClick={() => void closeRemoteBrowserModal(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-[#E6E8EC] bg-white p-6 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-[#111113]" />
+                <h3 className="text-[15px] font-semibold text-[#111113]">
+                  {rbProvider === 'modelscope' ? '魔搭 ModelScope' : 'Radeon Cloud'} · 一次性远程登录窗
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => void closeRemoteBrowserModal(false)}
+                className="text-[#646873] hover:text-[#111113]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-[12.5px] leading-relaxed text-[#646873]">
+              免 F12 抓 Cookie、免桌面客户端：点击下方一次性安全链接即可在手机或任意浏览器中扫码/输验证码登录，登录完成后自动加密保存并销毁临时浏览器与隧道。
+            </p>
+            {rbUrl && (
+              <div className="space-y-2.5 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] p-3.5">
+                <div className="truncate font-mono text-[11.5px] text-[#3F434D]" title={rbUrl}>
+                  {rbUrl}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => openExternalUrl(rbUrl)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+                  >
+                    打开一次性登录窗
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (await copyToClipboard(rbUrl)) {
+                        setCopiedRbUrl(true);
+                        onNotify('已复制一次性登录链接，可在手机或其他浏览器打开');
+                        setTimeout(() => setCopiedRbUrl(false), 1800);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] hover:border-[#111113]"
+                  >
+                    {copiedRbUrl ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedRbUrl ? '已复制' : '复制登录链接'}
+                  </button>
+                </div>
+              </div>
+            )}
+            <div className="flex items-center gap-1.5 text-[12px] text-[#646873]">
+              {(rbBusy || rbUrl) && <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-600" />}
+              <span>{rbStatusText}</span>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void closeRemoteBrowserModal(true)}
+                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-[12px] font-medium text-rose-700 hover:bg-rose-100"
+              >
+                取消并销毁会话
+              </button>
+              <button
+                type="button"
+                onClick={() => void closeRemoteBrowserModal(false)}
+                className="rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white"
+              >
+                后台等待
               </button>
             </div>
           </div>

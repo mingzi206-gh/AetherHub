@@ -105,11 +105,11 @@ No desktop browser or DevTools F12 cookie hunting required in headless container
 | Platform | Recommended Headless Auth | Command |
 | :--- | :--- | :--- |
 | **AMD Radeon Cloud (48GB)** | **Official One-Time Device Link (RCC, cookie-free)** | `aetherhub auth radeon` (Non-interactive agents: `--start` then `--poll <TX_ID>`) |
-| **ModelScope (24G / 192G)** | **Encrypted `.ahauth` Sync Bundle** or **5-Min Pairing Code** | Desktop: `aetherhub sync-export --out sync.ahauth`<br>Headless: `aetherhub sync-import sync.ahauth --passcode XXXX-XXXX` |
+| **ModelScope (24G / 192G)** | **One-Time Remote Login Browser (Zero-F12, Zero-PC)** or **`.ahauth` Sync** | Pure Headless / Muse: `aetherhub auth modelscope --web --tunnel --start` (check `--status`, auto-destructs after QR/SMS login)<br>Cross-device: `aetherhub pair --tunnel` or `aetherhub sync-import sync.ahauth --passcode XXXX-XXXX` |
 | **Google Colab Pool** | **Two-Step Non-Interactive OAuth** | `aetherhub auth colab --start` → `aetherhub auth colab --code <CODE>` |
 | **Kaggle Dual T4** | **Non-Interactive `0600` Credential Setup** | `echo "<KEY>" \| aetherhub auth kaggle --username <USER> --key-stdin` |
 
-> Encrypted `.ahauth` bundles use zero-dependency PBKDF2-HMAC-SHA256 + Encrypt-then-MAC with a one-time `XXXX-XXXX` passcode (no plaintext secrets, works offline even behind NAT in Meta Muse sandboxes). You can also click **"Cross-Device Sync"** in the Compute view or use online 5-minute pairing codes (`aetherhub pair`). `cat cookie.txt | aetherhub login modelscope --cookie-stdin` remains supported as a fallback.
+> For pure-headless Linux & Meta Muse users with no desktop companion, `aetherhub auth modelscope --web --tunnel --start` lazily bootstraps an isolated rootless Playwright Chromium inside `~/.aetherhub/pw-venv`, streams a live interactive canvas over an ephemeral 256-bit signed HTTPS link (strictly locked to ModelScope/Aliyun login domains), captures `HttpOnly` `m_session_id` automatically on login, and immediately destroys the browser & tunnel. Desktop users can also sync via `aetherhub pair --tunnel` or offline encrypted `.ahauth` bundles (PBKDF2-HMAC-SHA256 + Encrypt-then-MAC). `cat cookie.txt | aetherhub login modelscope --cookie-stdin` remains supported as a fallback.
 
 ---
 

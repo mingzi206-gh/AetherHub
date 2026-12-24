@@ -1300,7 +1300,7 @@ def _cli_doctor(config, data_dir, *, as_json=False):
     print(f"  Desktop: {'native pywebview available' if has_desktop_gui else 'browser/headless mode (install aetherhub[desktop] for native shell)'}")
     print('  Auth   :')
     print(f"    - Radeon Cloud : {report['auth']['radeon']}  (recommended headless: aetherhub auth radeon)")
-    print(f"    - ModelScope   : {report['auth']['modelscope']}  (headless sync: aetherhub sync-import <file> --passcode XXXX-XXXX)")
+    print(f"    - ModelScope   : {report['auth']['modelscope']}  (headless remote browser: aetherhub auth modelscope --web --tunnel --start)")
     print(f"    - Google Colab : {report['auth']['colab']}  (headless: aetherhub auth colab --start)")
     print(f"    - Kaggle       : {report['auth']['kaggle']}  (headless: aetherhub auth kaggle --username <user> --key-stdin)")
     print('  MCP snippet (Claude Code / Cursor / Codex / Meta Muse):')
@@ -1309,9 +1309,62 @@ def _cli_doctor(config, data_dir, *, as_json=False):
 
 
 def _cli_auth(config, target, args, data_dir):
-    from compute import auth_sync, radeon_rcc
+    from compute import auth_sync, radeon_rcc, remote_browser_auth
 
     provider = (target or '').strip().lower()
+    # Remote browser login window (Playwright Chromium + live canvas over one-time HTTPS link)
+    if provider == 'modelscope' or (provider == 'radeon' and (args.web or args.setup or args.status or args.stop)):
+        if args.setup:
+            py = remote_browser_auth.ensure_playwright_runtime(
+                config,
+                root=data_dir,
+                progress_cb=lambda m: print(f'[web-auth] {m}', file=sys.stderr, flush=True),
+            )
+            print(json.dumps({'ok': True, 'provider': provider, 'playwright_python': str(py)}, ensure_ascii=False, indent=2))
+            return 0
+        if args.stop:
+            res = remote_browser_auth.stop_remote_auth_session(config, root=data_dir)
+            print(json.dumps({'ok': True, 'provider': provider, **res}, ensure_ascii=False, indent=2))
+            return 0
+        if args.status:
+            res = remote_browser_auth.read_remote_auth_status(config, root=data_dir)
+            print(json.dumps({'ok': bool(res.get('authenticated')), **res}, ensure_ascii=False, indent=2))
+            return 0 if res.get('authenticated') or res.get('status') in {'waiting', 'starting', 'idle'} else 1
+        use_tunnel = bool(args.tunnel) or (not args.no_tunnel)
+        ttl_sec = int(args.ttl or remote_browser_auth.DEFAULT_TTL_SEC)
+        if args.start:
+            res = remote_browser_auth.start_remote_auth_daemon(
+                config,
+                provider,
+                use_tunnel=use_tunnel,
+                ttl_sec=ttl_sec,
+                root=data_dir,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get('ok') else 1
+        # Interactive foreground mode: start daemon and print link immediately, wait until completed/expired
+        started = remote_browser_auth.start_remote_auth_daemon(
+            config,
+            provider,
+            use_tunnel=use_tunnel,
+            ttl_sec=ttl_sec,
+            root=data_dir,
+        )
+        print(f'\n=== {provider} 一次性安全远程登录窗 (免 F12 · 登完自动销毁) ===', flush=True)
+        print(f'请在任意浏览器打开链接完成登录：\n  {started.get("login_url")}\n', flush=True)
+        deadline = time.time() + ttl_sec + 5
+        try:
+            while time.time() < deadline:
+                st = remote_browser_auth.read_remote_auth_status(config, root=data_dir)
+                if st.get('status') in {'authorized', 'expired', 'cancelled', 'failed'}:
+                    print(json.dumps({'ok': st.get('status') == 'authorized', **st}, ensure_ascii=False, indent=2))
+                    return 0 if st.get('status') == 'authorized' else 1
+                time.sleep(1.5)
+        except KeyboardInterrupt:
+            remote_browser_auth.stop_remote_auth_session(config, root=data_dir)
+            return 130
+        return 1
+
     if provider == 'radeon':
         if args.logout:
             res = radeon_rcc.rcc_logout(config, root=data_dir)
@@ -1372,12 +1425,76 @@ def _cli_auth(config, target, args, data_dir):
         print(json.dumps({'ok': True, 'provider': 'kaggle', **res}, ensure_ascii=False, indent=2))
         return 0
 
-    print('Usage: aetherhub auth <radeon|colab|kaggle> [options]', file=sys.stderr)
+    print('Usage: aetherhub auth <modelscope|radeon|colab|kaggle> [options]', file=sys.stderr)
     return 2
 
 
 def _cli_pair(config, args, data_dir):
     from compute import auth_sync
+
+    if args.tunnel and not args.push:
+        from compute.ephemeral_tunnel import EphemeralTunnel
+        ttl_sec = max(60, min(900, int(args.ttl or 300)))
+        mgr = auth_sync.PairingManager()
+        started = mgr.start(ttl_sec=ttl_sec)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_sock:
+            s_sock.bind(('127.0.0.1', 0))
+            listen_port = int(s_sock.getsockname()[1])
+
+        async def _serve_pair():
+            done = asyncio.Event()
+            outcome = {'ok': False, 'status': 'expired', 'message': '临时配对接收隧道已超时关闭。'}
+
+            async def _healthz(_req):
+                return web.json_response({'ok': True})
+
+            async def _push(req):
+                body = await req.json()
+                res = await asyncio.to_thread(
+                    mgr.consume_push,
+                    config,
+                    pair_id=str((body or {}).get('pair_id') or ''),
+                    code=str((body or {}).get('code') or ''),
+                    envelope=(body or {}).get('envelope') or {},
+                    root=data_dir,
+                )
+                outcome.update({'ok': True, 'status': 'imported', **res})
+                done.set()
+                return web.json_response(res)
+
+            pair_app = web.Application()
+            pair_app.router.add_get('/healthz', _healthz)
+            pair_app.router.add_post('/api/compute/auth/pair/push', _push)
+            runner = web.AppRunner(pair_app, access_log=None)
+            await runner.setup()
+            site = web.TCPSite(runner, '127.0.0.1', listen_port)
+            await site.start()
+            tun = EphemeralTunnel(listen_port, data_root=data_dir, probe_path='/healthz')
+            try:
+                pub_url, tun_provider = await asyncio.to_thread(tun.start)
+                push_cmd = f"aetherhub pair --remote-url {pub_url} --push {started['pair_id']}:{started['code']}"
+                print(json.dumps({
+                    'ok': True,
+                    'status': 'waiting',
+                    'pair_id': started['pair_id'],
+                    'code': started['code'],
+                    'remote_url': pub_url,
+                    'tunnel_provider': tun_provider,
+                    'expires_in': ttl_sec,
+                    'push_command': push_cmd,
+                }, ensure_ascii=False, indent=2), flush=True)
+                try:
+                    await asyncio.wait_for(done.wait(), timeout=ttl_sec)
+                except asyncio.TimeoutError:
+                    pass
+                return outcome
+            finally:
+                tun.stop()
+                await runner.cleanup()
+
+        res = asyncio.run(_serve_pair())
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get('ok') else 1
 
     if args.push:
         remote_url = str(args.remote_url or '').strip().rstrip('/')
@@ -1515,7 +1632,13 @@ def main(argv=None):
     parser.add_argument('--cookie-file', type=str, default='', help='login 模式从本地文件读取 Cookie 请求头或 JSON')
     # Headless auth & sync options
     parser.add_argument('--site', type=str, default='china', choices=['china', 'global'], help='Radeon Cloud 站点（默认 china）')
-    parser.add_argument('--start', action='store_true', help='auth 非交互第 1 步：输出一次性授权链接后立即退出')
+    parser.add_argument('--web', action='store_true', help='auth 启用按需无头 Playwright 远程交互登录窗（免 F12）')
+    parser.add_argument('--tunnel', action='store_true', help='auth --web 或 pair 自动建立 5 分钟一次性公网 HTTPS 隧道')
+    parser.add_argument('--no-tunnel', action='store_true', help='auth --web 仅监听本机回环端口，不开临时公网隧道')
+    parser.add_argument('--setup', action='store_true', help='auth --web 仅预安装独立 Playwright + Chromium 运行时')
+    parser.add_argument('--status', action='store_true', help='auth --web 查询远程登录窗当前状态（非阻塞）')
+    parser.add_argument('--stop', action='store_true', help='auth --web 立即终止并销毁远程登录窗')
+    parser.add_argument('--start', action='store_true', help='auth 非交互第 1 步：输出一次性授权/登录链接后立即退出')
     parser.add_argument('--poll', type=str, default='', help='auth radeon 非交互第 2 步：按 transaction_id 轮询一次')
     parser.add_argument('--logout', action='store_true', help='auth radeon 注销本地 RCC 令牌')
     parser.add_argument('--code', type=str, default='', help='auth colab 非交互第 2 步：提交 OAuth 授权码')

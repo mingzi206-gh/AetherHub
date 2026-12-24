@@ -104,11 +104,11 @@ docker compose up -d --build
 | 平台 | 推荐登录方式 | 一行命令 |
 | :--- | :--- | :--- |
 | **AMD Radeon Cloud (48GB)** | **官方一次性设备授权链接 (RCC · 免 Cookie)** | `aetherhub auth radeon`（Agent 非交互两步：`--start` 后 `--poll <TX_ID>`） |
-| **魔搭 ModelScope (24G / 192G)** | **加密同步包 (`.ahauth`)** 或 **5 分钟配对码** | PC 端：`aetherhub sync-export --out sync.ahauth`<br>无头端：`aetherhub sync-import sync.ahauth --passcode XXXX-XXXX` |
+| **魔搭 ModelScope (24G / 192G)** | **一次性远程登录窗 (免 F12 / 免桌面版)** 或 **`.ahauth` 加密同步** | 纯 Muse / 手机：`aetherhub auth modelscope --web --tunnel --start`（点链接扫码即焚，查状态 `--status`）<br>跨设备同步：`aetherhub pair --tunnel` 或 `aetherhub sync-import sync.ahauth --passcode XXXX-XXXX` |
 | **Google Colab 多账号池** | **非交互 OAuth 两步授权** | `aetherhub auth colab --start` → `aetherhub auth colab --code <授权码>` |
 | **Kaggle 双 T4** | **非交互凭据写入 (`0600`)** | `echo "<KEY>" \| aetherhub auth kaggle --username <USER> --key-stdin` |
 
-> **为什么魔搭提供 `.ahauth` 加密同步包？** 魔搭未公开官方设备授权 API 且 `m_session_id` 为 `HttpOnly` 无法由页面脚本读取；同时 Meta Muse 等容器常处于 NAT 后无入站端口。AetherHub 使用零外部依赖的 PBKDF2-HMAC-SHA256 + Encrypt-then-MAC 生成 15 分钟有效的加密 `.ahauth` 文件（不含明文），也可通过 Web 控制台顶部 **「跨设备同步」** 一键导出或使用 5 分钟在线配对码（`aetherhub pair`）。仍保留 `cat cookie.txt | aetherhub login modelscope --cookie-stdin` 作为高级备用通道。
+> **为什么魔搭提供「远程登录窗 + `.ahauth` 加密同步」双通道？** 魔搭未公开官方设备授权 API 且 `m_session_id` 为 `HttpOnly` 无法由页面脚本读取。纯 Meta Muse / 手机用户可直接运行 `aetherhub auth modelscope --web --tunnel --start`（首次按需在 `~/.aetherhub/pw-venv` 免 root 准备独立 Chromium，严格锁定魔搭/阿里云登录域名白名单，扫完二维码捕获 `m_session_id` 后毫秒级销毁浏览器与临时隧道）；已有电脑桌面端的用户也可使用 5 分钟临时隧道配对（`aetherhub pair --tunnel`）或离线加密 `.ahauth` 同步包（PBKDF2-HMAC-SHA256 + Encrypt-then-MAC，零明文）。仍保留 `cat cookie.txt | aetherhub login modelscope --cookie-stdin` 作为高级备用通道。
 
 ---
 

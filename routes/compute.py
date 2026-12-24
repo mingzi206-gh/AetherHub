@@ -323,6 +323,38 @@ def register(app, ctx):
         ctx.broadcast('state')
         return web.json_response(res)
 
+    async def remote_browser_start(request):
+        from compute import remote_browser_auth
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        provider = str((body or {}).get('provider') or 'modelscope').strip().lower()
+        use_tunnel = bool((body or {}).get('tunnel', True))
+        ttl_sec = int((body or {}).get('ttl_sec') or 300)
+        res = await asyncio.to_thread(
+            remote_browser_auth.start_remote_auth_daemon,
+            ctx.config,
+            provider,
+            use_tunnel=use_tunnel,
+            ttl_sec=ttl_sec,
+            root=ctx.root,
+        )
+        return web.json_response(res)
+
+    async def remote_browser_status(request):
+        from compute import remote_browser_auth
+        res = await asyncio.to_thread(remote_browser_auth.read_remote_auth_status, ctx.config, root=ctx.root)
+        if res.get('authenticated'):
+            ctx.compute.invalidate()
+            ctx.broadcast('state')
+        return web.json_response(res)
+
+    async def remote_browser_stop(request):
+        from compute import remote_browser_auth
+        res = await asyncio.to_thread(remote_browser_auth.stop_remote_auth_session, ctx.config, root=ctx.root)
+        return web.json_response(res)
+
     app.router.add_post('/api/compute/colab/settings', colab_settings_save)
     app.router.add_post('/api/compute/colab/oauth/start', colab_oauth_start)
     app.router.add_post('/api/compute/colab/oauth/complete', colab_oauth_complete)
@@ -335,6 +367,9 @@ def register(app, ctx):
     app.router.add_post('/api/compute/auth/pair/push', auth_pair_push)
     app.router.add_post('/api/compute/auth/sync-export', auth_sync_export)
     app.router.add_post('/api/compute/auth/sync-import', auth_sync_import)
+    app.router.add_post('/api/compute/auth/remote-browser/start', remote_browser_start)
+    app.router.add_get('/api/compute/auth/remote-browser/status', remote_browser_status)
+    app.router.add_post('/api/compute/auth/remote-browser/stop', remote_browser_stop)
     app.router.add_post('/api/compute/kaggle/configure', kaggle_configure)
     app.router.add_post('/api/compute/ssh', ssh_add)
     app.router.add_delete('/api/compute/ssh/{identity}', ssh_remove)

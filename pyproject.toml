@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aetherhub"
-version = "0.2.0"
+version = "0.2.1"
 description = "Cross-platform AI compute orchestrator, universal multi-engine model deployer (llama.cpp, Strata, vLLM), unified OpenAI/Anthropic/Responses /v1 gateway, and local MCP server."
 readme = "README_EN.md"
 license = {text = "Apache-2.0"}
@@ -46,8 +46,11 @@ colab = [
 radeon = [
   "amd-oneclick-sdk>=1.1.0",
 ]
+webauth = [
+  "playwright>=1.49",
+]
 all = [
-  "aetherhub[desktop,kaggle,colab,radeon]",
+  "aetherhub[desktop,kaggle,colab,radeon,webauth]",
 ]
 
 [project.urls]
