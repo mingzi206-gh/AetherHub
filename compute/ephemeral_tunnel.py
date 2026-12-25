@@ -93,9 +93,17 @@ def _is_url_reachable(url: str, probe_path: str = '/healthz', wait_sec: float = 
             try:
                 if not use_env_proxy:
                     socket.getaddrinfo(host, 443)
-                resp = sess.get(target, headers={'User-Agent': 'AetherHub/0.2.2'}, timeout=4.0, allow_redirects=False)
-                if 200 <= resp.status_code < 500:
-                    return True
+                resp = sess.get(target, headers={'User-Agent': 'AetherHub/0.2.6'}, timeout=4.0, allow_redirects=False)
+                if resp.status_code == 200:
+                    if probe_path == '/healthz':
+                        try:
+                            payload = resp.json()
+                            if isinstance(payload, dict) and payload.get('ok') is True:
+                                return True
+                        except ValueError:
+                            pass
+                    else:
+                        return True
             except Exception:
                 pass
             time.sleep(1.2)

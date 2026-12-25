@@ -336,10 +336,31 @@ def prepare_kaggle(
     last_heartbeat = 0.0
     previous = None
     seen_log_markers = set()
+    recent_log_lines = []
+    last_stream_err = ''
+    last_verify_err = ''
+    log_tags = (
+        '[kaggle-llama] ',
+        '[kaggle-strata] ',
+        'MODEL_DOWNLOADED',
+        'LLAMA_SERVER_READY',
+        'STRATA_SERVER_READY',
+        'OLLAMA_READY',
+        'PULL ',
+        'ERROR:',
+        'Traceback',
+        'RuntimeError:',
+    )
     while time.monotonic() < deadline:
         if cancel.is_set():
             raise Stopped('已取消等待，Kaggle 已提交任务保持原状。')
-        status = state_fn(api.kernels_status(ref))
+        raw_status = api.kernels_status(ref)
+        status = state_fn(raw_status)
+        failure_msg = ''
+        if isinstance(raw_status, dict):
+            failure_msg = str(raw_status.get('failureMessage') or raw_status.get('failure_message') or '').strip()
+        elif hasattr(raw_status, 'failure_message'):
+            failure_msg = str(getattr(raw_status, 'failure_message') or '').strip()
         if status != previous:
             emit('Kaggle：' + status + '；排队不等于模型就绪。')
             previous = status
@@ -349,10 +370,17 @@ def prepare_kaggle(
         elif status == 'RUNNING' and running_since is not None and time.monotonic() - last_heartbeat >= 30:
             elapsed_s = int(time.monotonic() - running_since)
             mins, secs = divmod(elapsed_s, 60)
-            emit(f'Kaggle：RUNNING（已运行 {mins}分{secs:02d}秒，正在云端准备环境或下载模型…）')
+            tail_hint = f'｜最近日志：{recent_log_lines[-1][:90]}' if recent_log_lines else ''
+            err_hint = f'｜诊断：{last_verify_err or last_stream_err}' if (last_verify_err or last_stream_err) else ''
+            emit(f'Kaggle：RUNNING（已运行 {mins}分{secs:02d}秒{tail_hint}{err_hint}）')
             last_heartbeat = time.monotonic()
         if status in {'ERROR', 'CANCELLED', 'CANCELED', 'COMPLETE'}:
-            raise Attention('Kaggle 任务已结束或未启动成功，请打开平台查看日志；当前模型保留。')
+            extra = ''
+            if failure_msg:
+                extra += f' 平台原因：{failure_msg[:200]}'
+            elif recent_log_lines:
+                extra += f' 最近日志：{recent_log_lines[-1][:160]}'
+            raise Attention(f'Kaggle 任务已结束或未启动成功（状态：{status}）。{extra} 请检查平台日志；当前模型保留。')
         if status == 'RUNNING':
             # Use the authenticated SDK session and a bounded log stream, matching the successful deployment.
             with api.build_kaggle_client() as client:
@@ -361,15 +389,21 @@ def prepare_kaggle(
                 response = http._session.get(
                     'https://api.kaggle.com/v1/kernels/logs/stream/' + ref,
                     stream=True,
-                    timeout=(10, 12),
+                    timeout=(10, 30),
                 )
                 chunks = []
                 try:
                     response.raise_for_status()
+                    last_stream_err = ''
                     for line in response.iter_lines(decode_unicode=True):
                         if line:
                             chunks.append(line)
-                            for tag_prefix in ('[kaggle-llama] ', 'MODEL_DOWNLOADED', 'LLAMA_SERVER_READY'):
+                            stripped = line.strip()
+                            if stripped and (not recent_log_lines or recent_log_lines[-1] != stripped):
+                                recent_log_lines.append(stripped[:180])
+                                if len(recent_log_lines) > 12:
+                                    recent_log_lines.pop(0)
+                            for tag_prefix in log_tags:
                                 if tag_prefix in line:
                                     cleaned = line[line.find(tag_prefix):].strip()[:180]
                                     if cleaned not in seen_log_markers:
@@ -384,18 +418,40 @@ def prepare_kaggle(
                                 kernel_ref=ref,
                                 kernel_metadata=str(folder / 'kernel-metadata.json'),
                             )
-                            verify_connection_fn(value, selection, chat=False, cancel=cancel, config=config)
+                            try:
+                                verify_connection_fn(value, selection, chat=False, cancel=cancel, config=config)
+                            except Stopped:
+                                raise
+                            except Exception as v_err:
+                                last_verify_err = f'隧道验活暂未通过({v_err.__class__.__name__}: {str(v_err)[:80]})'
+                                break
                             atomic_json(target, value)
                             return value
                 except Stopped:
                     raise
-                except Exception:
+                except requests.exceptions.ReadTimeout:
+                    # Quiet compile/model-load phase on Kaggle; normal to have >30s without stdout lines.
                     pass
+                except Exception as stream_err:
+                    err_txt = f'{stream_err.__class__.__name__}: {str(stream_err)[:100]}'
+                    if err_txt != last_stream_err:
+                        last_stream_err = err_txt
+                        emit(f'Kaggle 日志流读取波动（{err_txt}），继续轮询…')
                 finally:
                     response.close()
         if cancel.wait(8):
             raise Stopped('已取消等待，云端任务保持原状。')
-    raise Attention('Kaggle 仍未就绪，任务已保留。请检查 Active Events 与配额，再继续准备。')
+    diag_parts = []
+    if failure_msg:
+        diag_parts.append(f'平台消息：{failure_msg[:160]}')
+    if last_verify_err:
+        diag_parts.append(last_verify_err)
+    elif last_stream_err:
+        diag_parts.append(f'日志流异常：{last_stream_err}')
+    if recent_log_lines:
+        diag_parts.append(f'末条日志：{recent_log_lines[-1][:140]}')
+    diag = ('（' + '；'.join(diag_parts) + '）') if diag_parts else ''
+    raise Attention(f'Kaggle 仍未就绪，任务已保留{diag}。请检查 Active Events 与配额，再继续准备。')
 
 
 def stop_kaggle(config, record, emit, cancel, *, kaggle_api_fn=None, kernel_state_fn=None, session_fn=None, root=ROOT):

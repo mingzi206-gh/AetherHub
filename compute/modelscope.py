@@ -492,4 +492,4 @@ def interactive_modelscope_login(root, config, *, on_authenticated=None):
             'https://www.modelscope.cn/my/mynotebook',
         ])
         return {'authenticated': False, 'message': '已打开专用魔搭登录窗口。完成登录后，再点一次「连接账号」。'}
-    raise Attention('当前为无图形界面 Linux/容器环境，请使用「粘贴 Cookie 登录」或运行 `aetherhub login modelscope --cookie-stdin` 导入魔搭会话。')
+    raise Attention('当前为无图形界面 Linux/容器环境，推荐运行 `echo "<TOKEN>" | aetherhub auth modelscope --token-stdin`（免滑块、自动续登），或使用 `aetherhub login modelscope --cookie-stdin` 导入魔搭会话。')

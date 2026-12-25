@@ -732,9 +732,11 @@ class Release:
         colab_account = None
         if target in {"colab-a100", "colab-t4"} and row.get("colab_account"):
             raw_acc = str(row.get("colab_account")).strip()
-            if not re.fullmatch(r"token\.[a-zA-Z0-9._-]{1,40}\.json", raw_acc):
-                raise Attention("指定的 Colab 账号标识无效。")
-            colab_account = raw_acc
+            from compute import colab as _colab
+            try:
+                colab_account, _ = _colab.normalize_colab_account(raw_acc)
+            except Attention:
+                raise Attention("指定的 Colab 账号标识无效（请填写槽位名如 account1 或文件名 token.account1.json）。") from None
         colab_gpu_order = None
         if target == "colab-a100" and row.get("colab_gpu_order"):
             raw_order = row.get("colab_gpu_order")
@@ -1117,6 +1119,7 @@ class Release:
         last_msg = None
         last_attempt = 0.0
         queue_round = 0
+        consecutive_net_errors = 0
 
         def _emit_once(msg):
             nonlocal last_msg
@@ -1128,12 +1131,39 @@ class Release:
             mins = max(0, int((time.monotonic() - t0) // 60))
             return f"{mins} 分钟" if mins >= 1 else "不足 1 分钟"
 
+        def _format_queue_suffix(qinfo):
+            parts = []
+            qpos = qinfo.get("queue_position")
+            qsize = qinfo.get("queue_size")
+            if qpos is not None and qsize is not None:
+                parts.append(f"排队 #{qpos}/{qsize}")
+            elif qpos is not None:
+                parts.append(f"排队第 {qpos} 位")
+            phase = qinfo.get("phase")
+            if phase:
+                parts.append(f"阶段：{phase}")
+            if qinfo.get("gpu_allocated") is True:
+                parts.append("已分配 GPU")
+            return ("，" + "，".join(parts)) if parts else ""
+
         while True:
             probe = radeon_rcc.rcc_probe_account_and_instance(config)
             if not probe.get("authenticated"):
+                reason = str(probe.get("reason") or "")
+                if reason.startswith("network_error:") or reason.startswith("http_5"):
+                    consecutive_net_errors += 1
+                    if consecutive_net_errors == 1:
+                        _emit_once("Radeon Cloud (RCC) 探测连接短暂波动，正在自动重连并继续等待…")
+                    if consecutive_net_errors < 12:
+                        if cancel.wait(5):
+                            raise Stopped("已结束本机等待。")
+                        continue
+                    raise Attention("连续多次无法连接 Radeon Cloud 官方 RCC 接口，请检查网络后重试。")
                 raise Attention("Radeon Cloud 官方 RCC 令牌已失效，请运行「官方链接授权」或 `aetherhub auth radeon` 后重试。")
+            consecutive_net_errors = 0
             inst = probe.get("instance") or {}
-            st = str(inst.get("status") or "").strip().lower()
+            qinfo = probe.get("queue") or radeon_rcc.extract_rcc_queue_info(inst)
+            st = str(inst.get("status") or qinfo.get("status") or "").strip().lower()
             if inst.get("ready") or st in {"running", "ready"}:
                 if last_msg is not None:
                     emit("检测到 Radeon Cloud 48GB 已通过官方 RCC 通道就绪，正在自动续接部署…")
@@ -1141,7 +1171,8 @@ class Release:
             if until is not None and time.monotonic() >= until:
                 raise Attention("等待 Radeon Cloud (RCC) 实例启动超时，请稍后重试或切换其他节点。")
             if st in {"starting", "creating", "pending", "initializing", "allocating", "queued"}:
-                _emit_once(f"Radeon Cloud (RCC) 正在分配/启动 GPU（状态：{st}，已等待 {_elapsed()}），每 5 秒自动探测…")
+                q_suffix = _format_queue_suffix(qinfo)
+                _emit_once(f"Radeon Cloud (RCC) 正在分配/启动 GPU（状态：{st}{q_suffix}，已等待 {_elapsed()}），每 5 秒自动探测…")
                 if cancel.wait(5):
                     raise Stopped("已结束本机等待。")
                 continue
@@ -1152,8 +1183,10 @@ class Release:
                 res = radeon_rcc.rcc_create_instance(config)
                 rst = res.get("status")
                 if rst in {"ready", "queued", "already_active"}:
+                    q_suffix = _format_queue_suffix(res.get("queue") or {})
+                    key_note = "（已自动注册本机 SSH 公钥）" if res.get("ssh_key_uploaded") else ""
                     _emit_once(
-                        f"已通过官方 RCC API 提交 Radeon Cloud 第 {queue_round} 轮开机/排队请求，每 5 秒监测就绪状态…"
+                        f"已通过官方 RCC API 提交 Radeon Cloud 第 {queue_round} 轮开机/排队请求{key_note}{q_suffix}，每 5 秒监测就绪状态…"
                     )
                     if cancel.wait(5):
                         raise Stopped("已结束本机等待。")
@@ -1224,13 +1257,19 @@ class Release:
                 config,
                 allow_browser_fallback=False,
             )
-            if login_state == "unconfigured":
+            if login_state != "ready":
                 from compute import radeon_rcc
                 if radeon_rcc.has_rcc_credential(config):
                     return self._wait_radeon_via_rcc(config, emit, cancel, retry_sec=retry_sec, until=until, started_at=started_at)
-                raise Attention("尚未导入 Radeon Cloud 登录，请先前往「算力节点」完成官方链接授权或登录后再部署。")
-            if login_state == "expired":
-                raise Attention("Radeon Cloud 登录已失效，请前往「算力节点」重新登录后重试。")
+                if login_state == "unconfigured":
+                    raise Attention("尚未导入 Radeon Cloud 登录，请先前往「算力节点」完成官方链接授权或登录后再部署。")
+                if login_state == "expired":
+                    raise Attention("Radeon Cloud 登录已失效，请前往「算力节点」重新登录后重试。")
+                # login_state == 'unknown' (transient probe network error without RCC): wait and retry
+                _emit_once("连接 Radeon Cloud 探测状态短暂波动，5 秒后自动重试…")
+                if cancel.wait(5):
+                    raise Stopped("已结束本机等待。")
+                continue
             if isinstance(state, dict) and state.get("ready"):
                 if opened_page:
                     try:

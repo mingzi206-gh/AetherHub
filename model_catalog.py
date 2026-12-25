@@ -299,6 +299,14 @@ MODELS = [
 ]
 
 LEGACY_MODELS = {'qwen27-q6', 'qwen27-q4', 'deepseek9-q4'}
+LEGACY_PROVIDER_MODELS = {
+    ('colab-t4', 'deepseek9-q4'),
+    ('modelscope-nvidia', 'qwen27-q4'),
+    ('kaggle', 'qwen27-q4'),
+    ('modelscope-amd', 'qwen27-q6'),
+    ('radeon', 'qwen27-q6'),
+    ('colab-a100', 'qwen27-q6'),
+}
 CAPACITY = {p['id']: p['vram_gib'] for p in PROVIDERS}
 
 # Stable published port allocations for curated GGUF models.
@@ -587,7 +595,11 @@ def validate_with_entries(entries):
 
 
 def is_new(selection):
-    return selection['model'] not in LEGACY_MODELS
+    provider = selection.get('provider')
+    model = selection.get('model')
+    if provider:
+        return (provider, model) not in LEGACY_PROVIDER_MODELS
+    return model not in LEGACY_MODELS
 
 
 def key(selection):
@@ -633,7 +645,7 @@ def validate_deployments(providers=None, models=None, ports=None, config=None):
                 local[row[column]] = identity
     for provider in providers:
         for model in models:
-            if model['id'] in LEGACY_MODELS or model['id'] not in provider['models']:
+            if (provider['id'], model['id']) in LEGACY_PROVIDER_MODELS or model['id'] not in provider['models']:
                 continue
             if provider['id'] not in _LOCAL_PORT_COLUMNS:
                 raise Attention(f"尚未分配部署端口：{provider['id']} {model['id']}")

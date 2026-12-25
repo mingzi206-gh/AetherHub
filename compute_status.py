@@ -101,7 +101,7 @@ def notebook_state(status):
     status = str(status or '').strip().lower()
     if status in {'running', 'starting', 'stopping', 'stopped', 'failed'}:
         return status
-    if status in {'creating', 'pending', 'initializing', 'launching', 'booting', 'queued'}:
+    if status in {'creating', 'pending', 'initializing', 'launching', 'booting', 'queued', 'allocating'}:
         return 'starting'
     if status in {'idle', 'inactive', 'not_started', 'not_running', 'none', 'closed', 'released', 'terminated', 'exited', 'off', 'shutdown', 'deleted', ''}:
         return 'stopped'
@@ -112,17 +112,20 @@ def radeon(config):
     from compute import radeon as compute_radeon
     import providers
 
+    from compute import radeon_rcc
+    has_rcc = radeon_rcc.has_rcc_credential(config)
     login_state, data, cookies = compute_radeon.radeon_status_with_refresh(
         config,
         secret_store_fn=providers.secret_store,
         session_fn=session,
+        allow_browser_fallback=not has_rcc,
     )
     if login_state != 'ready' or not isinstance(data, dict):
-        from compute import radeon_rcc
-        if radeon_rcc.has_rcc_credential(config):
+        if has_rcc:
             rcc_info = radeon_rcc.rcc_probe_account_and_instance(config, session_factory=session)
             if rcc_info.get('authenticated'):
                 inst = rcc_info.get('instance') or {}
+                qinfo = rcc_info.get('queue') or radeon_rcc.extract_rcc_queue_info(inst)
                 if inst.get('ready') is True:
                     runtime = 'running'
                 else:
@@ -134,6 +137,13 @@ def radeon(config):
                 res['auto_launch'] = True
                 if rcc_info.get('unlimited_credits'):
                     res['unlimited_credits'] = True
+                if qinfo:
+                    res['queue'] = qinfo
+                    if qinfo.get('queue_position') is not None or qinfo.get('phase'):
+                        res['pool_status'] = {
+                            k: qinfo[k] for k in ('status', 'phase', 'queue_position', 'queue_size', 'gpu_allocated')
+                            if k in qinfo
+                        }
                 return res
         return snapshot(login_state, quota_state='unavailable')
     if data.get('ready') is True:

@@ -367,6 +367,14 @@ def _headless_refresh_from_profile(profile, session_factory=session, browser_coo
         _terminate_process_tree(proc)
 
 
+def _has_rcc_cred_safe(config) -> bool:
+    try:
+        from compute import radeon_rcc
+        return bool(radeon_rcc.has_rcc_credential(config))
+    except Exception:
+        return False
+
+
 def _probe_status_once(cookies, session_factory=session):
     client = session_factory()
     try:
@@ -412,8 +420,13 @@ def radeon_status_with_refresh(
         cookies = store.load()
     except Exception:
         return 'expired', None, None
+    if not cookies:
+        return 'expired', None, None
 
-    code, data, updated = _probe_status_once(cookies, session_factory)
+    try:
+        code, data, updated = _probe_status_once(cookies, session_factory)
+    except requests.RequestException:
+        return 'unknown', None, cookies
     if code == 200 and data is not None:
         if updated:
             merged, changed = _merge_cookies(cookies, updated)
@@ -707,11 +720,39 @@ def radeon_notebook(
                 except (Attention, requests.RequestException):
                     pass
 
-    if cookies is None:
+    used_rcc = False
+    use_cookie_path = bool(cookies)
+    state = None
+    client = None
+    response = None
+
+    if use_cookie_path:
+        login_state, state, refreshed_cookies = radeon_status_with_refresh(
+            config,
+            secret_store_fn=secret_store_fn,
+            session_fn=session_factory,
+            allow_browser_fallback=not _has_rcc_cred_safe(config),
+        )
+        if login_state == 'ready' and isinstance(state, dict):
+            cookies = refreshed_cookies or cookies
+            client = session_factory()
+            client.headers.update({'User-Agent': 'Mozilla/5.0', 'Referer': RADEON_HOME_URL})
+            _apply_cookies(client, cookies, drop_expired=True)
+            if not state.get('ready'):
+                raise Attention('Radeon 实例尚未就绪，请在平台启动 Notebook 并完成验证，然后重新恢复。')
+            response = client.get('https://developer.amd.com.cn/radeon/api/notebook/open', timeout=35)
+        else:
+            use_cookie_path = False
+
+    if not use_cookie_path:
         from compute import radeon_rcc
         if radeon_rcc.has_rcc_credential(config):
+            used_rcc = True
             probe = radeon_rcc.rcc_probe_account_and_instance(config, session_factory=session_factory)
             if not probe.get('authenticated'):
+                reason = str(probe.get('reason') or '')
+                if reason.startswith('network_error:'):
+                    raise Attention('连接 Radeon Cloud 官方 RCC 接口网络异常，请稍后重试。')
                 raise Attention('Radeon Cloud 官方 RCC 令牌已失效，请重新授权。')
             inst = probe.get('instance') or {}
             inst_status = str(inst.get('status') or '').strip().lower()
@@ -724,23 +765,10 @@ def radeon_notebook(
             client = session_factory()
             client.headers.update({'User-Agent': 'Mozilla/5.0', 'Referer': RADEON_HOME_URL})
             response = client.get(open_url, timeout=35)
+        elif cookies:
+            raise Attention('Radeon 登录已失效，请更新登录。')
         else:
             raise Attention('请先在连接设置中更新 Radeon 登录；日常恢复将复用加密保存的会话。')
-    else:
-        login_state, state, refreshed_cookies = radeon_status_with_refresh(
-            config,
-            secret_store_fn=secret_store_fn,
-            session_fn=session_factory,
-        )
-        if login_state != 'ready' or not isinstance(state, dict):
-            raise Attention('Radeon 登录已失效，请更新登录。')
-        cookies = refreshed_cookies or cookies
-        client = session_factory()
-        client.headers.update({'User-Agent': 'Mozilla/5.0', 'Referer': RADEON_HOME_URL})
-        _apply_cookies(client, cookies, drop_expired=True)
-        if not state.get('ready'):
-            raise Attention('Radeon 实例尚未就绪，请在平台启动 Notebook 并完成验证，然后重新恢复。')
-        response = client.get('https://developer.amd.com.cn/radeon/api/notebook/open', timeout=35)
     if urlsplit(response.url).hostname != 'jupyter.anruicloud.com':
         raise Attention('未进入预期的 Radeon Notebook，请在平台确认实例。')
     # The platform hands a one-use ticket to its own auth page in the URL fragment.
@@ -800,9 +828,11 @@ def radeon_notebook(
     )
     gateway.request('GET', 'api/terminals')
     atomic_json(auth_path, meta)
-    portal = _extract_portal_cookies(client)
-    merged_portal, _ = _merge_cookies(cookies, portal)
-    secret_store_fn(config, 'radeon').save(merged_portal)
+    if not used_rcc:
+        portal = _extract_portal_cookies(client)
+        merged_portal, _ = _merge_cookies(cookies, portal)
+        if merged_portal:
+            secret_store_fn(config, 'radeon').save(merged_portal)
     emit('Radeon Notebook 授权已刷新。')
     return gateway
 
@@ -824,7 +854,22 @@ def recover_radeon_language(
         poll_fn = poll_fn or providers.poll
     notebook_fn = radeon_notebook_fn or radeon_notebook
 
-    root = Path(config['language_root'])
+    raw_root = config.get('language_root')
+    if not raw_root:
+        raise Attention(
+            '该旧版模型依赖桌面外部目录 config.json -> language_root 及历史脚本，无头/PyPI 安装不含该资产。'
+            '请改选内置 GGUF/Strata 预设（如 deepseek9-q4、qwen4-heresy-q4、muse-glimmer-15-q4），或直接通过 Hugging Face 导入 GGUF。'
+        )
+    root = Path(raw_root)
+    missing_legacy = [
+        name for name in ('manifest.json', 'download-worker.py', 'build-worker.py', 'start-server.py', 'terminal-relay.py', 'start-model.py')
+        if not (root / name).is_file()
+    ]
+    if missing_legacy:
+        raise Attention(
+            f'Radeon 旧版外部目录 {root} 缺少必需脚本（{", ".join(missing_legacy)}）；'
+            '请改用内置 GGUF/Strata 预设或直接从 Hugging Face 导入 GGUF 模型。'
+        )
     gateway = notebook_fn(config, emit)
     gateway.ensure_dirs()
     manifest = json.loads((root / 'manifest.json').read_text(encoding='utf8'))
@@ -907,7 +952,7 @@ def prepare_radeon_language(
 ):
     """Deploy any curated or custom Hugging Face GGUF language model onto Radeon Cloud 48GB."""
     import time
-    from compute import radeon_apps, radeon_env
+    from compute import radeon_apps, radeon_env, radeon_tasks
     import deployment_progress
     from gateway import Stopped
     import language_options
@@ -973,9 +1018,57 @@ def prepare_radeon_language(
         )
     gateway.put('model_artifacts.py', (ROOT / 'model_artifacts.py').read_text(encoding='utf8'))
     if engine_id == 'strata':
+        strata_rel = request_payload['strata_release']
         worker_source = strata_engine.build_strata_worker_source(
-            release=request_payload['strata_release'], backend='rocm', arch=request_payload['strata_arch'],
+            release=strata_rel, backend='rocm', arch=request_payload['strata_arch'],
         )
+        # Preflight Strata runtime reachability inside container; if egress is blocked, relay from local host cache.
+        bin_urls, _ = strata_engine.strata_artifact_urls(strata_rel, 'rocm')
+        preflight_code = (
+            f'ROOT_DIR = {repr(remote_root)}\n'
+            f'RELEASE = {repr(strata_rel)}\n'
+            f'URLS = {repr(bin_urls)}\n'
+            + r"""
+import pathlib, requests
+root = pathlib.Path(ROOT_DIR)
+cache_root = root.parent / 'ai-workbench-cache' / f'strata-rocm-{RELEASE}'
+cached = (
+    ((root / 'runtime/strata-q4-lite').is_file() and (root / 'runtime/terminal/serve/server.py').is_file())
+    or ((cache_root / 'strata-q4-lite').is_file() and (cache_root / 'terminal/serve/server.py').is_file())
+    or ((root / 'strata-rocm.tar.gz').is_file() and (root / 'strata-src.tar.gz').is_file())
+)
+reachable = cached
+if not cached:
+    s = requests.Session()
+    s.trust_env = False
+    for u in URLS:
+        try:
+            with s.get(u, headers={'Range': 'bytes=0-1023'}, stream=True, timeout=(5, 8), allow_redirects=True) as r:
+                if r.status_code in (200, 206):
+                    reachable = True
+                    break
+        except Exception:
+            pass
+result = {'probe_done': True, 'cached': cached, 'reachable': reachable}
+"""
+        )
+        try:
+            probe_res = gateway.run(preflight_code, timeout=45)
+        except Exception:
+            probe_res = {}
+        if isinstance(probe_res, dict) and probe_res.get('probe_done') and not probe_res.get('reachable'):
+            emit('检测到 Radeon 容器无法直连 Strata GitHub/镜像源，自动切换本机中转缓存并上传…')
+            cache_dir = Path(config.get('workbench_root', ROOT)) / 'private/cache/strata'
+            try:
+                bin_local, src_local = strata_engine.stage_strata_tarballs_locally(
+                    cache_dir, strata_rel, 'rocm', emit=emit,
+                )
+                emit(f'正在上传 strata-rocm.tar.gz（{bin_local.stat().st_size // (1024 * 1024)} MiB）至 Radeon 容器…')
+                gateway.put('strata-rocm.tar.gz', bin_local.read_bytes(), binary=True)
+                emit(f'正在上传 strata-src.tar.gz（{src_local.stat().st_size // 1024} KiB）至 Radeon 容器…')
+                gateway.put('strata-src.tar.gz', src_local.read_bytes(), binary=True)
+            except Exception as relay_err:
+                raise Attention(f'Radeon 容器无法连通 Strata 下载源，且本机中转上传失败：{relay_err}') from None
     elif engine_id == 'vllm':
         worker_source = vllm_engine.build_vllm_worker_source()
     elif engine_id == 'audio':
@@ -1011,37 +1104,23 @@ result = {'submitted': True, 'reused_worker': active}
     )
     gateway.run(launch_code, timeout=30)
 
-    deadline = time.monotonic() + 3600
-    previous = None
-    consecutive_errors = 0
-    while time.monotonic() < deadline:
-        if cancel.is_set():
-            raise Stopped('已取消等待；云端下载/编译任务仍继续运行，下次可自动续接。')
-        try:
-            state = gateway.read('status.json', {})
-            consecutive_errors = 0
-        except (requests.RequestException, OSError):
-            consecutive_errors += 1
-            if consecutive_errors == 1:
-                emit('Radeon 连接短暂波动，正在自动重连并继续读取云端进度…')
-            if consecutive_errors >= 12:
-                raise Attention('与 Radeon 云端持续通信中断，云端下载/编译任务已保留，可稍后重试续接。') from None
-            if cancel.wait(5):
-                raise Stopped('已取消等待；云端任务保持原状。')
-            continue
-        stage = state.get('stage')
-        msg = deployment_progress.worker_update(state, 'status.json', prefix='Radeon 模型：')
-        if msg != previous:
-            emit(msg)
-            previous = msg
-        if stage == 'ready':
-            break
-        if stage == 'failed':
-            raise Attention('Radeon 云端部署未完成：' + str(state.get('error', '请查看云端 worker.log')))
-        if cancel.wait(5):
-            raise Stopped('已取消等待；云端任务保持原状。')
-    else:
-        raise Attention('等待 Radeon 云端部署超时，已保留进度，可点击重试续接。')
+    radeon_tasks.poll_detached_worker(
+        gateway,
+        remote_root=remote_root,
+        status_file='status.json',
+        pid_file='worker.pid',
+        script_name='radeon-amd-worker.py',
+        log_file='worker.log',
+        emit=emit,
+        cancel=cancel,
+        prefix='Radeon 模型：',
+        error_prefix='Radeon 云端部署未完成',
+        timeout=3600,
+        poll_interval=5,
+        liveness_check_every=4,
+        stall_timeout=900,
+        max_consecutive_errors=12,
+    )
 
     api_key = (gateway.read('api-key') or '').strip()
     if not api_key:

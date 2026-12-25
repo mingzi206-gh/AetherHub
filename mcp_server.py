@@ -64,15 +64,20 @@ def validate_loopback_url(raw_url: str) -> str:
 class AetherHubClient:
     """Thin stdlib HTTP client for AetherHub's loopback control-plane API."""
 
-    def __init__(self, base_url: str = 'http://127.0.0.1:18090', *, timeout: float = 45.0):
+    def __init__(self, base_url: str = 'http://127.0.0.1:18090', *, timeout: float = 45.0, admin_token: str | None = None):
         self.base_url = validate_loopback_url(base_url)
         self.timeout = float(timeout)
+        self._admin_token: str = (
+            admin_token if admin_token is not None else os.environ.get('AETHERHUB_ADMIN_TOKEN', '')
+        ).strip()
         self._csrf: str = ''
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def _request_json(self, method: str, path: str, body: dict | None = None, *, retry_csrf: bool = True) -> dict:
         url = self.base_url + path
         headers = {'Accept': 'application/json'}
+        if self._admin_token:
+            headers['X-AetherHub-Admin-Token'] = self._admin_token
         data = None
         if method != 'GET':
             if not self._csrf:
@@ -205,7 +210,7 @@ TOOL_DEFINITIONS = [
                     'items': {'type': 'string'},
                     'description': '可选：单次覆盖 Colab 卡型顺序（如 ["A100"] 或 ["T4"]）',
                 },
-                'colab_account': {'type': 'string', 'description': '可选：单次指定 Colab 账号文件名'},
+                'colab_account': {'type': 'string', 'description': '可选：单次指定 Colab 账号槽位或文件名（如 account1 或 token.account1.json）'},
             },
             'required': ['model', 'machine'],
             'additionalProperties': False,

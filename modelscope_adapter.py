@@ -42,7 +42,16 @@ def connect(config, selection, emit):
     spec = SPECS[selection['provider']]
     try:
         client = core.ModelScopeClient(config['image_root'])
-        notebook = choose_notebook(client.notebooks(), selection['provider'],
+        try:
+            notebooks = client.notebooks()
+        except core.LoginRequired:
+            from compute import modelscope as compute_ms
+            if compute_ms.refresh_modelscope_session_from_token(config, root=Path(config.get('workbench_root', ROOT))):
+                client = core.ModelScopeClient(config['image_root'])
+                notebooks = client.notebooks()
+            else:
+                raise
+        notebook = choose_notebook(notebooks, selection['provider'],
                                    (config.get('modelscope_instances') or {}).get(selection['provider']))
         folder = Path(config.get('workbench_root', ROOT)) / 'private/language-options' / selection['provider']
         if catalog.is_new(selection):

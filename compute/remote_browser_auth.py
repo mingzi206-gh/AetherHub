@@ -472,14 +472,27 @@ def _write_status(data_dir: Path, payload: dict[str, Any]) -> None:
             pass
 
 
-def read_remote_auth_status(config=None, *, root=ROOT) -> dict[str, Any]:
+def read_remote_auth_status(config=None, *, root=ROOT, provider: str | None = None) -> dict[str, Any]:
     p = status_file_path(config, root)
     if not p.is_file():
-        return {'status': 'idle', 'authenticated': False, 'message': '当前没有运行中的远程浏览器登录会话。'}
+        out = {'status': 'idle', 'authenticated': False, 'message': '当前没有运行中的远程浏览器登录会话。'}
+        if provider:
+            out['provider'] = provider
+        return out
     try:
         data = json.loads(p.read_text(encoding='utf8'))
     except (OSError, ValueError):
-        return {'status': 'idle', 'authenticated': False, 'message': '远程登录状态文件损坏。'}
+        out = {'status': 'idle', 'authenticated': False, 'message': '远程登录状态文件损坏。'}
+        if provider:
+            out['provider'] = provider
+        return out
+    if provider and data.get('provider') and str(data.get('provider')).strip().lower() != str(provider).strip().lower():
+        return {
+            'status': 'idle',
+            'authenticated': False,
+            'provider': provider,
+            'message': f'当前没有运行中的 {provider} 远程浏览器登录会话。',
+        }
     # Check if waiting session has already expired or its PID died
     if data.get('status') in {'starting', 'waiting'}:
         exp = int(data.get('expires_at') or 0)

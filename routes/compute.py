@@ -63,6 +63,10 @@ def register(app, ctx):
             ctx.broadcast('state')
 
         if provider == 'modelscope':
+            if not access_token and not cookie_payload:
+                access_token = compute_modelscope.load_modelscope_access_token(
+                    ctx.config, root=ctx.manager.root,
+                )
             if access_token:
                 result = await asyncio.to_thread(
                     compute_modelscope.login_modelscope_with_token,
@@ -201,7 +205,12 @@ def register(app, ctx):
             raise Attention('引擎版本配置格式无效。')
         tag = runtime_versions.normalize_llama_tag(body.get('llama_cpp_tag'))
         with ctx.manager.lock:
-            ctx.config['runtime_versions'] = {'llama_cpp_tag': tag}
+            existing_rv = ctx.config.get('runtime_versions')
+            merged_rv = dict(existing_rv) if isinstance(existing_rv, dict) else {}
+            merged_rv['llama_cpp_tag'] = tag
+            if 'strata_release' in body and isinstance(body.get('strata_release'), str) and body['strata_release'].strip():
+                merged_rv['strata_release'] = body['strata_release'].strip()
+            ctx.config['runtime_versions'] = merged_rv
             ctx.save_config(ctx.manager, ctx.config)
         cleaned = runtime_versions.runtime_versions_settings(ctx.config)
         ctx.broadcast('state')

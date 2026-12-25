@@ -1247,7 +1247,8 @@ def _cli_doctor(config, data_dir, *, as_json=False):
     radeon_rcc_ok = radeon_rcc.has_rcc_credential(config, root=data_path)
     radeon_cookie_ok = secret_store(config, 'radeon').path.is_file()
     ms_token_ok = compute_ms.has_modelscope_access_token(config, root=data_path)
-    ms_cookie_ok = secret_store(config, 'modelscope').path.is_file()
+    ms_image_cookie = Path(config.get('image_root') or (data_path / 'private/modelscope-image')) / 'private/modelscope-login.dpapi.json'
+    ms_cookie_ok = ms_image_cookie.is_file() or secret_store(config, 'modelscope').path.is_file()
     kaggle_dir = Path.home() / '.kaggle'
     kaggle_ok = (
         (kaggle_dir / 'kaggle.json').is_file()
@@ -1359,7 +1360,10 @@ def _cli_auth(config, target, args, data_dir):
         return 0
 
     # Remote browser / Zero-tunnel QR login fallback (Playwright Chromium)
-    if provider == 'modelscope' or (provider == 'radeon' and (args.web or args.qr or args.setup or args.status or args.stop)):
+    is_radeon_remote_browser = provider == 'radeon' and (
+        args.web or args.qr or args.setup or args.refresh or args.click or args.drag or args.type_text or args.press_key
+    )
+    if provider == 'modelscope' or is_radeon_remote_browser:
         if args.setup:
             py = remote_browser_auth.ensure_playwright_runtime(
                 config,
@@ -1373,7 +1377,27 @@ def _cli_auth(config, target, args, data_dir):
             print(json.dumps({'ok': True, 'provider': provider, **res}, ensure_ascii=False, indent=2))
             return 0
         if args.status:
-            res = remote_browser_auth.read_remote_auth_status(config, root=data_dir)
+            if provider == 'modelscope' and not (args.web or args.qr):
+                has_tok = compute_ms.has_modelscope_access_token(config, root=data_dir)
+                ms_cookie_file = Path(config.get('image_root') or (data_dir / 'private/modelscope-image')) / 'private/modelscope-login.dpapi.json'
+                has_cookie = ms_cookie_file.is_file()
+                rb = remote_browser_auth.read_remote_auth_status(config, root=data_dir, provider='modelscope')
+                if rb.get('status') in {'waiting', 'starting'}:
+                    print(json.dumps({'ok': bool(rb.get('authenticated')), **rb}, ensure_ascii=False, indent=2))
+                    return 0
+                if has_tok or has_cookie:
+                    out = {
+                        'ok': True,
+                        'authenticated': True,
+                        'provider': 'modelscope',
+                        'auth_mode': 'token' if has_tok else 'cookie',
+                        'status': 'authorized',
+                    }
+                    print(json.dumps(out, ensure_ascii=False, indent=2))
+                    return 0
+                print(json.dumps({'ok': bool(rb.get('authenticated')), **rb}, ensure_ascii=False, indent=2))
+                return 0 if rb.get('authenticated') or rb.get('status') in {'waiting', 'starting', 'idle'} else 1
+            res = remote_browser_auth.read_remote_auth_status(config, root=data_dir, provider=provider)
             print(json.dumps({'ok': bool(res.get('authenticated')), **res}, ensure_ascii=False, indent=2))
             return 0 if res.get('authenticated') or res.get('status') in {'waiting', 'starting', 'idle'} else 1
         if args.refresh:
@@ -1450,6 +1474,36 @@ def _cli_auth(config, target, args, data_dir):
         return 1
 
     if provider == 'radeon':
+        if args.stop:
+            res = remote_browser_auth.stop_remote_auth_session(config, root=data_dir)
+            print(json.dumps({'ok': True, 'provider': 'radeon', **res}, ensure_ascii=False, indent=2))
+            return 0
+        if args.status:
+            if radeon_rcc.has_rcc_credential(config, root=data_dir):
+                probe = radeon_rcc.rcc_probe_account_and_instance(config, root=data_dir)
+                out = {
+                    'ok': bool(probe.get('authenticated')),
+                    'provider': 'radeon',
+                    'auth_mode': 'rcc',
+                    'status': 'authorized' if probe.get('authenticated') else str(probe.get('reason') or 'expired'),
+                    **probe,
+                }
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+                return 0 if out['ok'] else 1
+            from compute import radeon as compute_radeon
+            login_state, st_data, _ = compute_radeon.radeon_status_with_refresh(
+                config, allow_browser_fallback=False, root=data_dir,
+            )
+            out = {
+                'ok': login_state == 'ready',
+                'authenticated': login_state == 'ready',
+                'provider': 'radeon',
+                'auth_mode': 'cookie' if login_state != 'unconfigured' else 'unconfigured',
+                'status': 'authorized' if login_state == 'ready' else login_state,
+                'instance': st_data if isinstance(st_data, dict) else {},
+            }
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0 if out['ok'] else 1
         if args.logout:
             res = radeon_rcc.rcc_logout(config, root=data_dir)
             print(json.dumps({'ok': True, 'provider': 'radeon', **res}, ensure_ascii=False, indent=2))
@@ -1728,7 +1782,7 @@ def main(argv=None):
         default='up',
         help='子命令：up/desktop（智能启动）、serve（无头网关）、open（浏览器）、doctor（自检）、auth/pair/sync-export/sync-import/login/status/stop',
     )
-    parser.add_argument('target', nargs='?', default='', help='子命令目标（auth: radeon/colab/kaggle；login: modelscope/radeon；sync-import: 文件路径）')
+    parser.add_argument('target', nargs='?', default='', help='子命令目标（auth: modelscope/radeon/colab/kaggle；login: modelscope/radeon；sync-import: 文件路径）')
     parser.add_argument('--home', type=str, default=None, help='数据目录路径（默认：wheel 安装用 ~/.aetherhub，源码/便携包用当前目录）')
     parser.add_argument('--headless', action='store_true', help='仅启动 API 与 /v1 网关，不打开窗口')
     parser.add_argument('--no-open', action='store_true', help='启动服务但不自动打开桌面窗口或浏览器')

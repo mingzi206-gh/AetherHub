@@ -115,7 +115,10 @@ def stop_bridges(config, record):
         lp = record.get('local_process')
         if lp:
             return stop_local(lp['pid_file'], lp['script'], lp.get('required_args', []))
-        root = Path(config['language_root'])
+        raw_root = config.get('language_root')
+        if not raw_root:
+            return {'state': 'no_local_bridge'}
+        root = Path(raw_root)
         return stop_local(root / 'private/bridge.pid', root / 'bridge.py')
     if provider in {'modelscope-nvidia', 'modelscope-amd'}:
         if record['kind'] == 'image':

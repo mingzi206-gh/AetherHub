@@ -2,8 +2,35 @@
 import json
 import time
 
+import requests
+
 import deployment_progress
 from gateway import Attention, Stopped
+
+
+LONG_COMPUTE_STAGES = frozenset({
+    'compiling_hip_engine',
+    'compiling',
+    'building',
+    'installing_build_tools',
+    'installing_deps',
+    'downloading_strata_runtime',
+    'downloading_engine_source',
+    'loading_model',
+    'warming_up',
+})
+
+
+def _is_transient_probe_error(exc: Exception) -> bool:
+    if isinstance(exc, (requests.RequestException, OSError, TimeoutError)):
+        return True
+    name = exc.__class__.__name__.lower()
+    if 'timeout' in name or 'websocket' in name or 'connection' in name:
+        return True
+    if isinstance(exc, Attention):
+        msg = str(exc).lower()
+        return any(tok in msg for tok in ('超时', 'timeout', '波动', '中断', '连接', 'timed out'))
+    return False
 
 
 def check_worker_alive(gateway, *, remote_root, pid_file='worker.pid', script_name='', log_file='worker.log', tail_lines=12):
@@ -42,7 +69,7 @@ if not alive and lf.is_file():
 result = {'alive': alive, 'pid': pid, 'tail': tail}
 """
     )
-    return gateway.run(code, timeout=20)
+    return gateway.run(code, timeout=35)
 
 
 def launch_detached_worker(
@@ -146,6 +173,7 @@ def poll_detached_worker(
     poll_interval=5,
     liveness_check_every=4,
     stall_timeout=900,
+    max_consecutive_errors=0,
 ):
     """Poll remote status.json until ready/failed, detecting worker crash or progress stall."""
     deadline = time.monotonic() + timeout
@@ -153,12 +181,29 @@ def poll_detached_worker(
     last_state_key = None
     previous_msg = None
     polls_without_change = 0
+    consecutive_errors = 0
 
     while time.monotonic() < deadline:
         if cancel is not None and cancel.is_set():
             raise Stopped('已取消等待；云端后台任务仍继续运行，下次可自动续接。')
 
-        state = gateway.read(status_file, {})
+        try:
+            state = gateway.read(status_file, {})
+            consecutive_errors = 0
+        except (requests.RequestException, OSError):
+            if max_consecutive_errors <= 0:
+                raise
+            consecutive_errors += 1
+            if consecutive_errors == 1 and emit:
+                emit('Radeon 连接短暂波动，正在自动重连并继续读取云端进度…')
+            if consecutive_errors >= max_consecutive_errors:
+                raise Attention('与 Radeon 云端持续通信中断，云端下载/编译任务已保留，可稍后重试续接。') from None
+            if cancel is not None:
+                if cancel.wait(poll_interval):
+                    raise Stopped('已取消等待；云端后台任务保持原状，下次可自动续接。')
+            else:
+                time.sleep(poll_interval)
+            continue
         if not isinstance(state, dict):
             state = {}
         stage = state.get('stage')
@@ -185,17 +230,38 @@ def poll_detached_worker(
         if stage == 'failed':
             raise Attention(f"{error_prefix}：{state.get('error', '请查看云端 ' + log_file)}")
 
-        if liveness_check_every > 0 and polls_without_change >= liveness_check_every and polls_without_change % liveness_check_every == 0:
-            probe = check_worker_alive(
-                gateway,
-                remote_root=remote_root,
-                pid_file=pid_file,
-                script_name=script_name,
-                log_file=log_file,
-            )
+        effective_liveness = max(liveness_check_every, 12) if (liveness_check_every > 0 and stage in LONG_COMPUTE_STAGES) else liveness_check_every
+        if effective_liveness > 0 and polls_without_change >= effective_liveness and polls_without_change % effective_liveness == 0:
+            try:
+                probe = check_worker_alive(
+                    gateway,
+                    remote_root=remote_root,
+                    pid_file=pid_file,
+                    script_name=script_name,
+                    log_file=log_file,
+                )
+            except Exception as exc:
+                if _is_transient_probe_error(exc) and (max_consecutive_errors > 0 or stage in LONG_COMPUTE_STAGES):
+                    consecutive_errors += 1
+                    err_budget = max(max_consecutive_errors, 12)
+                    if consecutive_errors == 1 and emit:
+                        emit(f'{prefix}云端处于耗时阶段（{stage or "running"}），探活响应较慢，继续等待…')
+                    if consecutive_errors >= err_budget:
+                        raise Attention('与 Radeon 云端持续通信中断，云端下载/编译任务已保留，可稍后重试续接。') from None
+                    if cancel is not None:
+                        if cancel.wait(poll_interval):
+                            raise Stopped('已取消等待；云端后台任务保持原状，下次可自动续接。')
+                    else:
+                        time.sleep(poll_interval)
+                    continue
+                raise
+            consecutive_errors = 0
             if not probe.get('alive'):
                 # Re-read status once in case the worker exited right after writing ready/failed
-                final_state = gateway.read(status_file, {})
+                try:
+                    final_state = gateway.read(status_file, {})
+                except (requests.RequestException, OSError):
+                    final_state = {}
                 if isinstance(final_state, dict):
                     if final_state.get('stage') == 'ready':
                         return final_state
@@ -204,9 +270,13 @@ def poll_detached_worker(
                 tail = (probe.get('tail') or '').strip()
                 hint = f' 日志末尾：{tail.splitlines()[-1]}' if tail else ''
                 raise Attention(f'{error_prefix}：云端后台进程已意外退出（PID {probe.get("pid")}）。{hint}')
+            elif stage in LONG_COMPUTE_STAGES:
+                # Worker confirmed alive during a heavy compile/build phase; refresh stall timer.
+                last_change = time.monotonic()
 
-        if stall_timeout > 0 and (time.monotonic() - last_change) >= stall_timeout:
-            raise Attention(f'{error_prefix}：云端进度已停滞超过 {int(stall_timeout)} 秒，已保留现场，可稍后重试续接。')
+        effective_stall = max(stall_timeout, 2100) if (stall_timeout > 0 and stage in LONG_COMPUTE_STAGES) else stall_timeout
+        if effective_stall > 0 and (time.monotonic() - last_change) >= effective_stall:
+            raise Attention(f'{error_prefix}：云端进度已停滞超过 {int(effective_stall)} 秒，已保留现场，可稍后重试续接。')
 
         if cancel is not None:
             if cancel.wait(poll_interval):

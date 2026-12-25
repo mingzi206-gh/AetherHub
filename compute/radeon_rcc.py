@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
+import subprocess
 import time
 import uuid
 import webbrowser
@@ -333,6 +335,134 @@ def _rcc_headers(token: str) -> dict[str, str]:
     }
 
 
+def extract_rcc_queue_info(payload: dict | None) -> dict:
+    """Extract normalized queue/allocation telemetry from an RCC instance or create response."""
+    if not isinstance(payload, dict):
+        return {}
+    sources = [payload]
+    for nested_key in ('instance', 'queue', 'launch_job', 'allocation', 'data'):
+        sub = payload.get(nested_key)
+        if isinstance(sub, dict):
+            sources.append(sub)
+
+    def _first(*keys):
+        for src in sources:
+            for k in keys:
+                val = src.get(k)
+                if val is not None and val != '':
+                    return val
+        return None
+
+    status = str(_first('status', 'state') or '').strip().lower()
+    phase = str(_first('phase', 'stage', 'queue_phase', 'allocation_phase') or '').strip().lower()
+    raw_pos = _first('queue_position', 'position', 'queue_rank', 'rank')
+    raw_size = _first('queue_size', 'queue_limit', 'queue_total', 'total_in_queue', 'max_queue_size')
+    qpos = int(raw_pos) if isinstance(raw_pos, (int, float)) and not isinstance(raw_pos, bool) and int(raw_pos) > 0 else None
+    qsize = int(raw_size) if isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool) and int(raw_size) > 0 else None
+    gpu_allocated = _first('gpu_allocated', 'has_gpu')
+    status_url = str(_first('status_url', 'job_url') or '').strip()
+    instance_id = str(_first('instance_id', 'id') or '').strip()
+    out: dict = {}
+    if status:
+        out['status'] = status
+    if phase:
+        out['phase'] = phase
+    if qpos is not None:
+        out['queue_position'] = qpos
+    if qsize is not None:
+        out['queue_size'] = qsize
+    if isinstance(gpu_allocated, bool):
+        out['gpu_allocated'] = gpu_allocated
+    if status_url:
+        out['status_url'] = status_url
+    if instance_id:
+        out['instance_id'] = instance_id
+    return out
+
+
+def _find_or_create_ssh_public_key(config=None, *, root=ROOT) -> str | None:
+    """Return an existing local SSH public key, or generate a dedicated Ed25519 key under private/ssh."""
+    ssh_dir = Path.home() / '.ssh'
+    candidates = [
+        ssh_dir / 'id_ed25519.pub',
+        ssh_dir / 'id_rsa.pub',
+        ssh_dir / 'id_ecdsa.pub',
+        _data_root(config, root) / 'private' / 'ssh' / 'aetherhub_ed25519.pub',
+    ]
+    for path in candidates:
+        try:
+            if path.is_file():
+                text = path.read_text(encoding='utf8', errors='replace').strip()
+                if text.startswith(('ssh-', 'ecdsa-', 'sk-')):
+                    return text
+        except OSError:
+            continue
+
+    key_dir = _data_root(config, root) / 'private' / 'ssh'
+    priv_path = key_dir / 'aetherhub_ed25519'
+    pub_path = key_dir / 'aetherhub_ed25519.pub'
+    keygen = shutil.which('ssh-keygen')
+    if not keygen:
+        return None
+    try:
+        key_dir.mkdir(parents=True, exist_ok=True)
+        if not pub_path.is_file():
+            subprocess.run(
+                [keygen, '-t', 'ed25519', '-N', '', '-C', 'aetherhub@local', '-f', str(priv_path)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+            if os.name != 'nt' and priv_path.is_file():
+                os.chmod(priv_path, 0o600)
+        if pub_path.is_file():
+            text = pub_path.read_text(encoding='utf8', errors='replace').strip()
+            if text.startswith(('ssh-', 'ecdsa-', 'sk-')):
+                return text
+    except Exception:
+        return None
+    return None
+
+
+def rcc_ensure_ssh_key(
+    config,
+    *,
+    client=None,
+    base_url: str | None = None,
+    headers: dict | None = None,
+    root=ROOT,
+    session_factory=session,
+) -> dict:
+    """Register a local SSH public key via official /api/cli/ssh-key so first-time RCC launches succeed."""
+    pub_key = _find_or_create_ssh_public_key(config, root=root)
+    if not pub_key:
+        return {'configured': False, 'reason': 'no_local_ssh_key'}
+    own_client = client is None
+    if own_client:
+        cred = load_rcc_credential(config, root=root)
+        if not cred:
+            return {'configured': False, 'reason': 'no_token'}
+        base_url = cred['base_url'].rstrip('/')
+        headers = _rcc_headers(cred['access_token'])
+        client = session_factory()
+    try:
+        r = client.post(
+            f'{base_url}/api/cli/ssh-key',
+            json={'public_key': pub_key, 'ssh_public_key': pub_key, 'name': 'aetherhub'},
+            headers=headers,
+            timeout=15,
+        )
+        if r.status_code in {200, 201, 204, 409}:
+            return {'configured': True, 'http_status': r.status_code}
+        return {'configured': False, 'http_status': r.status_code, 'reason': r.text[:200]}
+    except requests.RequestException as exc:
+        return {'configured': False, 'reason': str(exc)}
+    finally:
+        if own_client and hasattr(client, 'close'):
+            client.close()
+
+
 def rcc_probe_account_and_instance(config, *, root=ROOT, session_factory=session) -> dict:
     """Query /api/cli/account and /api/cli/instances/current using the saved RCC token."""
     cred = load_rcc_credential(config, root=root)
@@ -368,6 +498,7 @@ def rcc_probe_account_and_instance(config, *, root=ROOT, session_factory=session
         except requests.RequestException:
             pass
 
+        inst_dict = inst if isinstance(inst, dict) else {}
         return {
             'authenticated': True,
             'via': 'rcc',
@@ -377,7 +508,8 @@ def rcc_probe_account_and_instance(config, *, root=ROOT, session_factory=session
             'user': acc.get('user') if isinstance(acc.get('user'), dict) else acc,
             'credits': float(credits) if isinstance(credits, (int, float)) else None,
             'unlimited_credits': unlimited,
-            'instance': inst if isinstance(inst, dict) else {},
+            'instance': inst_dict,
+            'queue': extract_rcc_queue_info(inst_dict),
             'capabilities': caps if isinstance(caps, dict) else {},
         }
     except requests.RequestException as exc:
@@ -405,10 +537,13 @@ def rcc_create_instance(
         pod_type = 'one-click'
         resource_template = 'resource-16c55g1u'
         environment = None
+        ssh_configured = None
         try:
             r_cat = client.get(f'{base}/api/cli/catalog', headers=hdr, timeout=15)
             if r_cat.ok:
                 cat = r_cat.json()
+                if isinstance(cat, dict) and 'ssh_configured' in cat:
+                    ssh_configured = bool(cat.get('ssh_configured'))
                 pools = cat.get('resource_pools') or cat.get('pools') or []
                 if isinstance(pools, list) and pools:
                     first_pool = pools[0] if isinstance(pools[0], dict) else {}
@@ -424,34 +559,63 @@ def rcc_create_instance(
         except Exception:
             pass
 
-        body = {
-            'pod_type': pod_type,
-            'resource_template': resource_template,
-            'instance_type': 'jupyter',
-            'ssh_enabled': bool(ssh_enabled),
-        }
-        if environment:
-            body['environment'] = environment
+        effective_ssh = bool(ssh_enabled)
+        ssh_key_uploaded = False
+        if effective_ssh and ssh_configured is False:
+            key_res = rcc_ensure_ssh_key(config, client=client, base_url=base, headers=hdr, root=root)
+            if key_res.get('configured'):
+                ssh_key_uploaded = True
+            else:
+                # AetherHub operates via Jupyter Terminal WebSocket; degrade cleanly if SSH key unavailable.
+                effective_ssh = False
 
-        r = client.post(
-            f'{base}/api/cli/instances',
-            json=body,
-            headers={**hdr, 'Idempotency-Key': str(uuid.uuid4())},
-            timeout=30,
-        )
-        payload = {}
-        try:
-            payload = r.json() if r.content else {}
-        except ValueError:
-            payload = {'detail': r.text[:240]}
-        detail = payload.get('detail') if isinstance(payload, dict) else {}
-        code = str((detail.get('code') if isinstance(detail, dict) else '') or payload.get('code') or '').lower()
-        msg = str((detail.get('message') if isinstance(detail, dict) else detail) or payload.get('message') or '')
+        def _submit_create(use_ssh: bool):
+            body = {
+                'pod_type': pod_type,
+                'resource_template': resource_template,
+                'instance_type': 'jupyter',
+                'ssh_enabled': bool(use_ssh),
+            }
+            if environment:
+                body['environment'] = environment
+            resp = client.post(
+                f'{base}/api/cli/instances',
+                json=body,
+                headers={**hdr, 'Idempotency-Key': str(uuid.uuid4())},
+                timeout=30,
+            )
+            pl = {}
+            try:
+                pl = resp.json() if resp.content else {}
+            except ValueError:
+                pl = {'detail': resp.text[:240]}
+            det = pl.get('detail') if isinstance(pl, dict) else {}
+            cd = str((det.get('code') if isinstance(det, dict) else '') or pl.get('code') or '').lower()
+            ms = str((det.get('message') if isinstance(det, dict) else det) or pl.get('message') or '')
+            return resp, pl, cd, ms
+
+        r, payload, code, msg = _submit_create(effective_ssh)
+        # Auto-heal if the platform rejects first-time launch due to missing SSH key.
+        if (
+            effective_ssh
+            and r.status_code in {400, 422}
+            and ('ssh' in code or 'ssh' in msg.lower() or 'public key' in msg.lower() or 'add-key' in msg.lower())
+        ):
+            if not ssh_key_uploaded:
+                key_res = rcc_ensure_ssh_key(config, client=client, base_url=base, headers=hdr, root=root)
+                if key_res.get('configured'):
+                    ssh_key_uploaded = True
+                    r, payload, code, msg = _submit_create(True)
+            if r.status_code in {400, 422}:
+                r, payload, code, msg = _submit_create(False)
+
         if r.status_code in {200, 201, 202}:
             return {
                 'status': 'queued' if r.status_code == 202 else 'ready',
                 'via': 'rcc',
                 'instance': payload,
+                'queue': extract_rcc_queue_info(payload),
+                'ssh_key_uploaded': ssh_key_uploaded,
                 'message': msg or '已通过官方 RCC API 提交 Radeon Cloud 开机请求。',
             }
         if r.status_code == 409 and code in {'pool_wait_full', 'launch_queue_full', 'pool_wait_expired', 'pool_full'}:

@@ -22,7 +22,7 @@ def language_record(config, selection):
     selection, provider, model = catalog.details(selection, config=config)
     root = Path(config.get('workbench_root', ROOT))
     connection_file = language_options.connection_path(config, selection)
-    if selection['provider'] == 'radeon' and not catalog.is_new(selection):
+    if selection['provider'] == 'radeon' and not catalog.is_new(selection) and config.get('language_root'):
         connection_file = Path(config['language_root']) / 'private/connection.json'
     elif selection['provider'] == 'colab-a100' and not catalog.is_new(selection):
         connection_file = Path(config.get('colab_root', ROOT.parent / 'colab-qwen38')) / '.private/connection.json'

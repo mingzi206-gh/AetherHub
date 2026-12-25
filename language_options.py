@@ -82,14 +82,16 @@ def verify_connection(value, selection, chat=True, cancel=None, config=None):
     client = session()
     _check_cancel(cancel, '已取消连接验证，尚未发起外部请求。')
     is_https_tunnel = base.startswith('https://')
-    deadline = time.monotonic() + (45.0 if is_https_tunnel else 0.0)
+    is_loopback = base.startswith(('http://127.0.0.1', 'http://localhost'))
+    deadline = time.monotonic() + (45.0 if is_https_tunnel else (30.0 if is_loopback else 0.0))
+    req_timeout = 20 if is_loopback else 12
     last_exc = None
     r = None
     while True:
         _check_cancel(cancel, '已取消连接验证。')
         try:
-            r = client.get(base + '/models', headers=headers, timeout=12)
-            if r.status_code in {502, 503, 504} and is_https_tunnel and time.monotonic() < deadline:
+            r = client.get(base + '/models', headers=headers, timeout=req_timeout)
+            if r.status_code in {502, 503, 504} and (is_https_tunnel or is_loopback) and time.monotonic() < deadline:
                 last_exc = requests.HTTPError(f'HTTP {r.status_code}')
                 if cancel is not None and hasattr(cancel, 'wait'):
                     if cancel.wait(3.0):
@@ -101,7 +103,7 @@ def verify_connection(value, selection, chat=True, cancel=None, config=None):
             break
         except (requests.exceptions.SSLError, requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
             last_exc = exc
-            if not is_https_tunnel or time.monotonic() >= deadline:
+            if not (is_https_tunnel or is_loopback) or time.monotonic() >= deadline:
                 raise
             if cancel is not None and hasattr(cancel, 'wait'):
                 if cancel.wait(3.0):
@@ -125,7 +127,7 @@ def verify_connection(value, selection, chat=True, cancel=None, config=None):
     try:
         _check_cancel(cancel, '已取消上下文核验。')
         if engine == 'ollama':
-            response = client.get(base[:-3] + '/api/ps', headers=headers, timeout=12)
+            response = client.get(base[:-3] + '/api/ps', headers=headers, timeout=req_timeout)
             response.raise_for_status()
             models = response.json().get('models', [])
             loaded = next(
@@ -139,7 +141,7 @@ def verify_connection(value, selection, chat=True, cancel=None, config=None):
             )
             actual_context = loaded.get('context_length') if loaded else None
         elif engine == 'llama.cpp':
-            response = client.get(base[:-3] + '/props', headers=headers, timeout=12)
+            response = client.get(base[:-3] + '/props', headers=headers, timeout=req_timeout)
             response.raise_for_status()
             actual_context = response.json().get('default_generation_settings', {}).get('n_ctx')
         elif engine in {'strata', 'vllm', 'audio', 'media'}:

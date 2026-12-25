@@ -110,11 +110,23 @@ def engine(client, save, cfg=None):
         save('downloading_engine_source')
         part = archive.with_suffix('.part')
         base_url = f'https://codeload.github.com/ggml-org/llama.cpp/tar.gz/{ref}'
-        urls = [base_url, 'https://gh-proxy.com/' + base_url, 'https://ghfast.top/' + base_url] if modern else [base_url]
+        urls = (
+            [
+                base_url,
+                'https://gh-proxy.org/' + base_url,
+                'https://cdn.gh-proxy.org/' + base_url,
+                'https://gh-proxy.com/' + base_url,
+                'https://ghfast.top/' + base_url,
+            ]
+            if modern
+            else [base_url]
+        )
         last_err = None
         for url in urls:
             try:
-                with client.get(url, stream=True, timeout=(30, 180)) as r:
+                host = url.split('/')[2] if '://' in url else url
+                save('downloading_engine_source', detail=f'源：{host}')
+                with client.get(url, stream=True, timeout=(10, 60)) as r:
                     r.raise_for_status()
                     length = r.headers.get('Content-Length', '')
                     total = int(length) if length.isdecimal() and not r.headers.get('Content-Encoding') else None
@@ -127,7 +139,7 @@ def engine(client, save, cfg=None):
                             output.write(block)
                             received += len(block)
                             if time.monotonic() - last >= 5:
-                                save('downloading_engine_source', written_bytes=received, total_bytes=total)
+                                save('downloading_engine_source', written_bytes=received, total_bytes=total, detail=f'源：{host}')
                                 last = time.monotonic()
                 part.replace(archive)
                 last_err = None
@@ -182,12 +194,45 @@ def engine(client, save, cfg=None):
     else:
         cmake_args.extend(['-DLLAMA_BUILD_APP=OFF', '-DLLAMA_USE_PREBUILT_UI=OFF', '-DLLAMA_BUILD_UI=OFF'])
     subprocess.run(cmake_args, check=True, env=env, timeout=300)
-    subprocess.run(
-        ['cmake', '--build', str(build), '--target', 'llama-server', '-j', str(min(16, os.cpu_count() or 8))],
-        check=True,
+    build_jobs = max(2, _cgroup_cpu_cores() - 1)
+    save('compiling_hip_engine', detail=f'Ninja 并行编译（-j {build_jobs}）')
+    build_proc = subprocess.Popen(
+        ['cmake', '--build', str(build), '--target', 'llama-server', '-j', str(build_jobs)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding='utf8',
+        errors='replace',
+        bufsize=1,
         env=env,
-        timeout=1800,
     )
+    build_deadline = time.monotonic() + 1800
+    last_hb = time.monotonic()
+    last_step = ''
+    recent_lines = []
+    assert build_proc.stdout is not None
+    for line in build_proc.stdout:
+        stripped = line.strip()
+        if stripped:
+            sys.stdout.write(line)
+            recent_lines.append(stripped)
+            if len(recent_lines) > 20:
+                recent_lines.pop(0)
+            m_step = re.search(r'\[(\d+)/(\d+)\]', stripped)
+            if m_step:
+                last_step = f'{m_step.group(1)}/{m_step.group(2)}'
+        now = time.monotonic()
+        if now > build_deadline:
+            build_proc.kill()
+            raise RuntimeError('ROCm llama.cpp compile timed out after 1800s')
+        if now - last_hb >= 8.0:
+            detail_msg = f'编译进度 {last_step}（-j {build_jobs}）' if last_step else f'Ninja 编译中（-j {build_jobs}）'
+            save('compiling_hip_engine', detail=detail_msg, heartbeat=int(now))
+            last_hb = now
+    rc = build_proc.wait(timeout=30)
+    if rc != 0:
+        tail_err = ' | '.join(recent_lines[-3:]) if recent_lines else f'exit code {rc}'
+        raise RuntimeError(f'ROCm llama.cpp build failed (rc={rc}): {tail_err}')
     _copy_runtime_dir(build / 'bin', shared_runtime)
     _copy_runtime_dir(shared_runtime, runtime)
     receipt.write_text(tag_short, encoding='utf8')
