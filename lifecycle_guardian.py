@@ -72,10 +72,18 @@ def service_lifecycle_info(
         remaining_sec = None
 
     h_info = (health_services or {}).get(sid) if isinstance(health_services, dict) else None
+    remote_status = (
+        str(h_info.get('remote_status')).strip()
+        if isinstance(h_info, dict) and isinstance(h_info.get('remote_status'), str) and h_info.get('remote_status').strip()
+        else None
+    )
     unreachable = bool(
-        isinstance(h_info, dict)
-        and h_info.get('ready') is False
-        and (h_info.get('unreachable') is True or h_info.get('status_code') in {502, 530})
+        remote_status == 'reclaimed'
+        or (
+            isinstance(h_info, dict)
+            and h_info.get('ready') is False
+            and (h_info.get('unreachable') is True or h_info.get('status_code') in {502, 530})
+        )
     )
     probe_failures = int(h_info.get('consecutive_failures') or 0) if isinstance(h_info, dict) else 0
 
@@ -103,7 +111,7 @@ def service_lifecycle_info(
     else:
         state = 'healthy'
 
-    return {
+    out = {
         'id': sid,
         'machine': machine,
         'state': state,
@@ -115,6 +123,9 @@ def service_lifecycle_info(
         'draining': draining,
         'degraded': degraded,
     }
+    if remote_status:
+        out['remote_status'] = remote_status
+    return out
 
 
 class LifecycleGuardian:
@@ -236,6 +247,9 @@ class LifecycleGuardian:
         busy_machines = set()
         for s in services:
             if s.get('status') == 'ready' and s.get('machine') != 'local-gpu':
+                h_info = (health_services or {}).get(s.get('id')) if isinstance(health_services, dict) else None
+                if isinstance(h_info, dict) and h_info.get('remote_status') == 'reclaimed':
+                    continue
                 # An unreachable stale service still occupies local registry until dismissed/stopped,
                 # so avoid colliding on the exact same machine in Release.start_row.
                 busy_machines.add(s.get('machine'))
@@ -277,7 +291,7 @@ class LifecycleGuardian:
             self.delivery.save()
             self.manager.start(
                 'release_stop',
-                {'service': sid, 'devices': devices, 'deployment': deployment_meta},
+                {'service': sid, 'devices': devices, 'deployment': deployment_meta, 'auto_drain': True},
                 target=machine,
             )
         self._record_event(alias or sid, 'stop_drained', f'在途请求已排空，自动停止旧算力节点 {sid} ({machine})', ts=now)

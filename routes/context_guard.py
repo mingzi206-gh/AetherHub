@@ -12,6 +12,8 @@ DEFAULT_GATEWAY_SETTINGS = {
     'context_guard_mode': 'safe',  # 'off' | 'clamp_only' | 'safe'
     'compact_tools_on_pressure': True,
     'loop_guard_enabled': True,
+    'auto_requeue_radeon': False,
+    'radeon_min_credits_floor': 5.0,
 }
 
 _THINK_TAG_RE = re.compile(r'<think>.*?</think>\s*', re.DOTALL | re.IGNORECASE)
@@ -37,6 +39,11 @@ def normalize_gateway_settings(raw: dict | None) -> dict:
         out['compact_tools_on_pressure'] = raw['compact_tools_on_pressure']
     if isinstance(raw.get('loop_guard_enabled'), bool):
         out['loop_guard_enabled'] = raw['loop_guard_enabled']
+    if isinstance(raw.get('auto_requeue_radeon'), bool):
+        out['auto_requeue_radeon'] = raw['auto_requeue_radeon']
+    raw_floor = raw.get('radeon_min_credits_floor')
+    if isinstance(raw_floor, (int, float)) and not isinstance(raw_floor, bool):
+        out['radeon_min_credits_floor'] = round(max(0.0, min(float(raw_floor), 10000.0)), 2)
     return out
 
 

@@ -267,6 +267,19 @@ class AetherHubMcpServer:
                         'state': row.get('state'),
                         'message': row.get('message'),
                     })
+        health_svcs = (state.get('health') or {}).get('services') or {}
+        unhealthy_services = {}
+        if isinstance(health_svcs, dict):
+            for sid, info in health_svcs.items():
+                if not isinstance(info, dict) or sid == 'image':
+                    continue
+                rstatus = info.get('remote_status')
+                if info.get('ready') is False or rstatus in {'reclaimed', 'auth_expired', 'bridge_dead', 'server_down'}:
+                    item = {'label': info.get('label', '')}
+                    for field in ('remote_status', 'bridge_alive', 'credits_remaining', 'reconciled_at', 'reclaim_reason'):
+                        if field in info:
+                            item[field] = info[field]
+                    unhealthy_services[sid] = item
         return {
             'gateway_base_url': gw.get('base_url'),
             'active_count': gw.get('active_count', 0),
@@ -277,6 +290,8 @@ class AetherHubMcpServer:
             'gateway_settings': gw.get('settings') or {},
             'active_deployments': active_deployments,
             'status_probes_paused': bool(state.get('status_probes_paused')),
+            'alerts': state.get('alerts') or [],
+            'unhealthy_services': unhealthy_services,
         }
 
     def _tool_compute_status(self, args: dict) -> dict:

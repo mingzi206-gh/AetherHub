@@ -247,7 +247,13 @@ def probe_webapp(bridge_base, health_path='/', *, http_client=None):
 
 
 def ensure_local_bridge(config, spec, emit, *, cancel=None):
-    """Adopt an existing healthy bridge or spawn a detached local radeon_webapp_bridge.py."""
+    """Delegate to the in-process BridgeManager when active, or adopt/spawn a detached bridge subprocess."""
+    from compute import bridge_manager
+
+    mgr = bridge_manager.get_active_bridge_manager()
+    if mgr is not None:
+        return mgr.ensure_radeon_bridge(config, spec, emit=emit, cancel=cancel)
+
     paths = bridge_paths(config, spec['slug'])
     bridge_base = spec['bridge_base']
     with session() as client:
@@ -790,6 +796,8 @@ except Exception as exc:
         'local_port': spec['local_port'],
         'remote_port': spec['remote_port'],
         'remote_root': spec['remote_root'],
+        'remote_script': spec['remote_script'],
+        'slug': spec['slug'],
         'remote_processes': [list(p) for p in spec['remote_processes']],
         'bridge_pid_file': bridge_info['bridge_pid_file'],
         'bridge_log': bridge_info['bridge_log'],
@@ -858,6 +866,8 @@ def adopt_running_webapp(config, model_id='radeon-pih3', *, http_client=None):
             'local_port': spec['local_port'],
             'remote_port': spec['remote_port'],
             'remote_root': spec['remote_root'],
+            'remote_script': spec['remote_script'],
+            'slug': spec['slug'],
             'remote_processes': [list(p) for p in spec['remote_processes']],
             'bridge_pid_file': str(paths['pid_file']),
             'bridge_log': str(paths['log_file']),
@@ -900,7 +910,35 @@ def stop_radeon_webapp(config, service, emit, cancel, *, radeon_notebook_fn=None
         radeon_notebook_fn=radeon_notebook_fn,
     )
     local_result = {'state': 'no_local_bridge'}
-    if pid_file:
-        local_result = service_lifecycle.stop_local(pid_file, BRIDGE_SCRIPT, required_args)
+    from compute import bridge_manager
+    from urllib.parse import urlsplit
+
+    mgr = bridge_manager.get_active_bridge_manager()
+    local_port = service.get('local_port')
+    if local_port is None:
+        raw_base = service.get('bridge_base') or service.get('ui_url') or ''
+        try:
+            local_port = urlsplit(str(raw_base)).port
+        except ValueError:
+            local_port = None
+    stopped_in_process = False
+    if mgr is not None:
+        stopped_in_process = mgr.stop_bridge(
+            service_id=service.get('id') or spec_id,
+            local_port=local_port,
+        )
+        if stopped_in_process:
+            local_result = {'state': 'stopped', 'mode': 'in_process'}
+    if not stopped_in_process and pid_file:
+        skip_self = False
+        try:
+            pf = Path(pid_file)
+            if pf.is_file() and pf.read_text(encoding='utf8').strip() == str(os.getpid()):
+                pf.unlink(missing_ok=True)
+                skip_self = True
+        except OSError:
+            pass
+        if not skip_self:
+            local_result = service_lifecycle.stop_local(pid_file, BRIDGE_SCRIPT, required_args)
     managed_services.set_state(config, record, 'stopped')
     return {'remote': remote_result, 'local': local_result, 'state': 'stopped'}

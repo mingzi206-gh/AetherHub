@@ -16,6 +16,8 @@ import aetherhub_paths
 from compute import colab as compute_colab
 from compute import local as compute_local
 from compute import radeon_apps as compute_radeon_apps
+from compute.bridge_manager import BridgeManager, get_active_bridge_manager, set_active_bridge_manager
+from compute.radeon_reconciler import RadeonReconciler
 import compute_status
 import engines
 from gateway import Attention, atomic_json
@@ -31,6 +33,8 @@ import verify as verifier
 
 ROOT = Path(__file__).resolve().parent
 HTTP_CLIENT_KEY = web.AppKey('http', ClientSession)
+BRIDGE_MANAGER_KEY = web.AppKey('bridge_manager', BridgeManager)
+RECONCILER_KEY = web.AppKey('reconciler', RadeonReconciler)
 
 
 def _save_config_file(manager, config):
@@ -214,6 +218,17 @@ def create_app(config=None, jobs=None):
 
     manager.subscribe(broadcast)
     guardian = lifecycle_guardian.LifecycleGuardian(delivery, manager, metrics, broadcast=broadcast)
+    bridge_mgr = BridgeManager(config, root=manager.root)
+    reconciler = RadeonReconciler(
+        config,
+        delivery,
+        manager,
+        metrics,
+        bridge_manager=bridge_mgr,
+        broadcast=broadcast,
+    )
+    app[BRIDGE_MANAGER_KEY] = bridge_mgr
+    app[RECONCILER_KEY] = reconciler
 
     async def refresh_local(force=False):
         if force or local_cache['snapshot'] is None or time.monotonic() - local_cache['checked_at'] > 45:
@@ -223,6 +238,7 @@ def create_app(config=None, jobs=None):
         return local_cache['snapshot']
 
     async def refresh_loop(app):
+        loop = asyncio.get_running_loop()
         while True:
             try:
                 if delivery.sync_from_disk():
@@ -247,12 +263,19 @@ def create_app(config=None, jobs=None):
                     for stale_sid in list(failure_counts.keys()):
                         if stale_sid not in services:
                             failure_counts.pop(stale_sid, None)
+                    services_snap = delivery.services_snapshot()
+                    await loop.run_in_executor(
+                        reconciler.executor,
+                        reconciler.tick,
+                        services_snap,
+                        services,
+                    )
                     health.update(services=services, checked_at=time.time(), checking=False, paused=False)
                     await asyncio.to_thread(guardian.tick, health_services=services)
                     await asyncio.to_thread(
                         compute_colab.ping_paid_colab_keepalive,
                         config,
-                        delivery.data.get('services', {}),
+                        services_snap,
                         metrics_snapshot=metrics.snapshot(),
                         health_services=services,
                         delivery=delivery,
@@ -268,12 +291,24 @@ def create_app(config=None, jobs=None):
     async def lifecycle(app):
         loop_ref['loop'] = asyncio.get_running_loop()
         app[HTTP_CLIENT_KEY] = ClientSession(timeout=ClientTimeout(total=None, sock_connect=10, sock_read=300))
+        await asyncio.to_thread(bridge_mgr.cleanup_stale_pid_files)
+        bridge_mgr.start()
+        set_active_bridge_manager(bridge_mgr)
+        if not probe_state['paused']:
+            try:
+                await asyncio.to_thread(bridge_mgr.reconcile_bridges, delivery.services_snapshot())
+            except Exception:
+                pass
         task = asyncio.create_task(refresh_loop(app))
         yield
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await compute.close()
         await app[HTTP_CLIENT_KEY].close()
+        reconciler.shutdown(wait=False)
+        if get_active_bridge_manager() is bridge_mgr:
+            set_active_bridge_manager(None)
+        await asyncio.to_thread(bridge_mgr.stop_all, shutdown_timeout=3.0)
         manager.unsubscribe(broadcast)
 
     app.cleanup_ctx.append(lifecycle)
@@ -306,6 +341,7 @@ def create_app(config=None, jobs=None):
             'engines': engines.list_engines(),
             'release': delivery.snapshot(),
             'health': health,
+            'alerts': reconciler.alerts_snapshot(),
             'jobs': manager.recent(),
             'latest_job': manager.latest(),
             'catalog': catalog_data,

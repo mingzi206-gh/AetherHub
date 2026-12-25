@@ -1135,6 +1135,15 @@ result = {'submitted': True, 'reused_worker': active}
     }
     bridge_info = ensure_bridge_fn(config, bridge_spec, emit, cancel=cancel)
     conn_file = language_options.connection_path(config, selection)
+    auth_path = Path(config.get('radeon_auth') or (Path(config.get('workbench_root', ROOT)) / 'private/radeon/connection.json'))
+    instance_id = ''
+    if auth_path.is_file():
+        try:
+            auth_meta = json.loads(auth_path.read_text(encoding='utf8'))
+            if isinstance(auth_meta, dict):
+                instance_id = str(auth_meta.get('instance_id') or '').strip()
+        except (OSError, ValueError):
+            instance_id = ''
     connection_data = {
         'base_url': f"http://127.0.0.1:{spec['local_port']}/v1",
         'api_key': api_key,
@@ -1143,6 +1152,8 @@ result = {'submitted': True, 'reused_worker': active}
         'remote_port': spec['remote_port'],
         'local_port': spec['local_port'],
         'remote_root': remote_root,
+        'remote_script': bridge_spec['remote_script'],
+        'slug': remote_name,
         'remote_processes': [['server.pid', 'runtime/llama-server' if engine_id == 'llama.cpp' else 'radeon-amd-worker.py']],
         'local_process': {
             'pid_file': bridge_info['bridge_pid_file'],
@@ -1150,6 +1161,8 @@ result = {'submitted': True, 'reused_worker': active}
             'required_args': [bridge_info['bridge_log']],
         },
     }
+    if instance_id:
+        connection_data['instance_id'] = instance_id
     atomic_json(conn_file, connection_data)
     emit(f"Radeon 模型隧道已建立：http://127.0.0.1:{spec['local_port']}/v1")
     return connection_data
@@ -1609,12 +1622,42 @@ def destroy_radeon_notebook(config, *, secret_store_fn=None, session_fn=None):
     raise Attention(f'Radeon 平台拒绝释放实例（HTTP {resp.status_code}）：{message or "请在平台手动检查"}')
 
 
+def _radeon_instance_confirmed_gone(config) -> bool:
+    """Return True only when RCC or portal status explicitly confirms the Radeon instance is stopped/reclaimed."""
+    try:
+        from compute import radeon_rcc
+        probe = radeon_rcc.rcc_probe_account_and_instance(config)
+        if isinstance(probe, dict) and probe.get('authenticated'):
+            inst = probe.get('instance') or {}
+            st = str(inst.get('status') or '').strip().lower()
+            if inst.get('ready') is not True and st in {'not_found', 'stopped', 'deleted', 'terminated', 'idle', 'none'}:
+                return True
+    except Exception:
+        pass
+    try:
+        login_state, state, _ = radeon_status_with_refresh(config, allow_browser_fallback=False)
+        if login_state == 'ready' and isinstance(state, dict) and not state.get('ready'):
+            st = str(state.get('status') or '').strip().lower()
+            if st in {'', 'not_found', 'stopped', 'deleted', 'terminated', 'idle', 'none'}:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def stop_radeon_service(config, record, emit, cancel, *, radeon_notebook_fn=None, remote_stop_code_fn=None):
     from compute.modelscope import remote_stop_code as default_remote_stop_code
 
     notebook_fn = radeon_notebook_fn or radeon_notebook
     stop_code_fn = remote_stop_code_fn or default_remote_stop_code
-    gateway = notebook_fn(config, emit)
+    try:
+        gateway = notebook_fn(config, emit)
+    except (Attention, requests.RequestException):
+        if _radeon_instance_confirmed_gone(config):
+            if emit:
+                emit('检测到 Radeon 云端实例已回收或关机，跳过远端进程停止并继续清理本机桥接。')
+            return {'state': 'already_stopped', 'reason': 'remote_instance_gone'}
+        raise
     if record.get('remote_root'):
         remote = record['remote_root']
         if not remote.startswith('/workspace/') or '..' in remote.split('/'):
@@ -1626,6 +1669,13 @@ def stop_radeon_service(config, record, emit, cancel, *, radeon_notebook_fn=None
     if port is None and record.get('connection_file'):
         connection = json.loads(Path(record['connection_file']).read_text(encoding='utf8'))
         port = connection.get('remote_port', 18081 if record['kind'] == 'language' else None)
-    result = gateway.run(stop_code_fn(gateway.remote, record['kind'], processes, port), timeout=55)
+    try:
+        result = gateway.run(stop_code_fn(gateway.remote, record['kind'], processes, port), timeout=55)
+    except (Attention, requests.RequestException):
+        if _radeon_instance_confirmed_gone(config):
+            if emit:
+                emit('检测到 Radeon 云端实例已回收或关机，跳过远端进程停止并继续清理本机桥接。')
+            return {'state': 'already_stopped', 'reason': 'remote_instance_gone'}
+        raise
     result['state'] = 'stopped'
     return result

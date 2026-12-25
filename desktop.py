@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import signal
 import socket
 import sys
 import threading
@@ -380,7 +381,7 @@ class BackendServer:
         if self.loop and not self.loop.is_closed() and hasattr(self, 'stop_event'):
             self.loop.call_soon_threadsafe(self.stop_event.set)
         if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=5)
+            self.thread.join(timeout=8)
 
 
 def _is_existing_aetherhub(config):
@@ -746,12 +747,26 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
 
         if headless:
             print(f'AetherHub v{aetherhub_paths.APP_VERSION} running headless at {base_url} (data: {data_dir})', flush=True)
+            stop_requested = threading.Event()
+            prev_sigterm = None
+            if hasattr(signal, 'SIGTERM') and threading.current_thread() is threading.main_thread():
+                def _handle_sigterm(_signum, _frame):
+                    stop_requested.set()
+                try:
+                    prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+                except (ValueError, OSError):
+                    prev_sigterm = None
             try:
-                while True:
-                    time.sleep(1)
+                while not stop_requested.is_set():
+                    stop_requested.wait(1.0)
             except KeyboardInterrupt:
                 pass
             finally:
+                if prev_sigterm is not None:
+                    try:
+                        signal.signal(signal.SIGTERM, prev_sigterm)
+                    except (ValueError, OSError):
+                        pass
                 if owns_server and server:
                     server.stop()
             return 0

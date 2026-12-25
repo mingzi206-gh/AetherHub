@@ -10,6 +10,7 @@ import re
 import secrets
 import threading
 import time
+from urllib.parse import urlsplit
 
 from PIL import Image, ImageStat
 
@@ -34,6 +35,55 @@ def stamp():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _resolve_service_local_port(svc):
+    if not isinstance(svc, dict):
+        return None
+    raw_port = svc.get("local_port")
+    if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535:
+        return raw_port
+    for key in ("bridge_base", "base_url", "ui_url"):
+        raw_url = str(svc.get(key) or "").strip()
+        if raw_url:
+            try:
+                parsed = urlsplit(raw_url)
+                if parsed.hostname in {"127.0.0.1", "localhost"} and parsed.port:
+                    return int(parsed.port)
+            except ValueError:
+                pass
+    conn_file = svc.get("connection_file")
+    if isinstance(conn_file, str) and conn_file:
+        try:
+            path = Path(conn_file)
+            if path.is_file():
+                data = json.loads(path.read_text(encoding="utf8"))
+                if isinstance(data, dict):
+                    cp = data.get("local_port")
+                    if isinstance(cp, int) and not isinstance(cp, bool) and 1 <= cp <= 65535:
+                        return cp
+                    bu = str(data.get("base_url") or "").strip()
+                    if bu:
+                        parsed = urlsplit(bu)
+                        if parsed.hostname in {"127.0.0.1", "localhost"} and parsed.port:
+                            return int(parsed.port)
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _stop_active_bridge_for_service(svc, *, service_id=None):
+    try:
+        from compute import bridge_manager
+        mgr = bridge_manager.get_active_bridge_manager()
+        if mgr is not None:
+            local_port = _resolve_service_local_port(svc)
+            sid = service_id or (svc.get("id") if isinstance(svc, dict) else None)
+            if sid or local_port is not None:
+                return bool(mgr.stop_bridge(service_id=sid, local_port=local_port))
+    except Exception:
+        pass
+    return False
+
+
 class Release:
     def __init__(self, manager):
         self.manager = manager
@@ -55,6 +105,7 @@ class Release:
             dirty = True
         self.config = manager.config
         self.inflight = {}
+        self.last_manual_stop_at = 0.0
         self._disk_stamp = self._file_stamp()
         self._last_saved = copy.deepcopy(self.data)
         for batch in self.data["batches"].values():
@@ -142,6 +193,11 @@ class Release:
         if changed and notify:
             self.manager.notify("release")
         return changed
+
+    def services_snapshot(self):
+        with self.lock:
+            self._merge_from_disk_locked()
+            return copy.deepcopy(self.data.get("services") or {})
 
     def save(self):
         with self.lock:
@@ -323,6 +379,9 @@ class Release:
             self._merge_from_disk_locked()
             return self._gateway_settings_locked()
 
+    def gateway_settings_snapshot(self):
+        return self.get_gateway_settings()
+
     def set_gateway_settings(self, patch):
         if not isinstance(patch, dict):
             raise Attention("网关配置格式无效。")
@@ -413,7 +472,7 @@ class Release:
             self.save()
             return True
 
-    def dismiss_service(self, identity):
+    def dismiss_service(self, identity, *, manual=True):
         """Force-clear a stale/unreachable ready service locally without calling remote stop."""
         if not isinstance(identity, str) or not identity:
             raise Attention("请提供有效的服务 ID。")
@@ -422,6 +481,8 @@ class Release:
             svc = self.data["services"].get(identity)
             if not svc:
                 raise Attention("未找到该服务记录。")
+            if manual:
+                self.last_manual_stop_at = time.time()
             svc_copy = dict(svc)
             svc["status"] = "stopped"
             for batch in self.data["batches"].values():
@@ -429,6 +490,7 @@ class Release:
                     if item.get("service") == identity and item.get("state") in {"success", "running", "attention", "interrupted"}:
                         item.update(state="stopped", message="已清理失联本地记录（未操作远端）")
             self.save()
+        _stop_active_bridge_for_service(svc_copy, service_id=identity)
         # Keep legacy managed-services.json synchronized so shutdown_all never trips on dismissed ghosts.
         try:
             import managed_services
@@ -885,6 +947,7 @@ class Release:
                 service_lifecycle.stop_model(config, record, emit, cancel)
                 service_lifecycle.stop_bridges(config, record)
                 managed_services.set_state(config, record, "stopped")
+            _stop_active_bridge_for_service(svc, service_id=sid)
             with self.lock:
                 if sid in self.data["services"]:
                     self.data["services"][sid]["status"] = "stopped"
@@ -953,9 +1016,44 @@ class Release:
                 conn = language_options.connection(config, selection, cancel)
                 conn_file = language_options.connection_path(config, selection)
                 endpoint = {k: conn.get(k, "") for k in ("base_url", "model", "api_key")}
-                for meta_k in ("colab_endpoint", "colab_account", "remote_root", "remote_port", "deployment_id"):
+                for meta_k in (
+                    "colab_endpoint",
+                    "colab_account",
+                    "remote_root",
+                    "remote_port",
+                    "local_port",
+                    "remote_script",
+                    "slug",
+                    "instance_id",
+                    "engine",
+                    "deployment_id",
+                ):
                     if conn.get(meta_k):
                         endpoint[meta_k] = conn[meta_k]
+                if row["machine"] == "radeon":
+                    if not endpoint.get("local_port") and endpoint.get("base_url"):
+                        try:
+                            parsed_port = urlsplit(str(endpoint["base_url"])).port
+                            if parsed_port:
+                                endpoint["local_port"] = int(parsed_port)
+                        except ValueError:
+                            pass
+                    if not endpoint.get("remote_script") and endpoint.get("remote_root"):
+                        endpoint["remote_script"] = str(endpoint["remote_root"]).rstrip("/") + "/terminal-relay.py"
+                    if not endpoint.get("slug") and endpoint.get("remote_root"):
+                        endpoint["slug"] = str(endpoint["remote_root"]).rstrip("/").split("/")[-1]
+                    if not endpoint.get("instance_id"):
+                        auth_path = Path(
+                            config.get("radeon_auth")
+                            or (Path(config.get("workbench_root", ROOT)) / "private/radeon/connection.json")
+                        )
+                        try:
+                            if auth_path.is_file():
+                                auth_meta = json.loads(auth_path.read_text(encoding="utf8"))
+                                if isinstance(auth_meta, dict) and auth_meta.get("instance_id"):
+                                    endpoint["instance_id"] = str(auth_meta["instance_id"])
+                        except (OSError, ValueError):
+                            pass
                 if conn.get("runtime_id"):
                     endpoint["colab_runtime_id"] = conn["runtime_id"]
                 if conn_file.is_file():
@@ -1769,7 +1867,10 @@ class Release:
         return None
 
     def stop_service(self, config, emit, cancel):
-        identity = config["release_task"]["service"]
+        task_meta = config.get("release_task") or {}
+        identity = task_meta["service"]
+        if not task_meta.get("auto_drain"):
+            self.last_manual_stop_at = time.time()
         with self.lock:
             self._merge_from_disk_locked()
             raw_service = self.data["services"].get(identity)
@@ -1813,6 +1914,7 @@ class Release:
             service_lifecycle.stop_model(config, record, emit, cancel)
             service_lifecycle.stop_bridges(config, record)
             managed_services.set_state(config, record, "stopped")
+        _stop_active_bridge_for_service(service, service_id=identity)
         with self.lock:
             if identity in self.data["services"]:
                 self.data["services"][identity]["status"] = "stopped"

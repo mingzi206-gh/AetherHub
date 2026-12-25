@@ -1,6 +1,9 @@
 """Scoped lifecycle planner: model service != cloud GPU instance."""
+import json
+import os
 from pathlib import Path
 import socket
+from urllib.parse import urlsplit
 
 from compute import colab as _colab
 from compute import kaggle as _kaggle
@@ -106,27 +109,86 @@ def stop_model(config, record, emit, cancel):
     raise Attention('该服务未登记停止适配器，未操作其他模型。')
 
 
+def _resolve_record_local_port(record):
+    if not isinstance(record, dict):
+        return None
+    raw_port = record.get('local_port')
+    if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535:
+        return raw_port
+    for key in ('bridge_base', 'ui_url', 'base_url'):
+        raw_url = str(record.get(key) or '').strip()
+        if raw_url:
+            try:
+                parsed = urlsplit(raw_url)
+                if parsed.hostname in {'127.0.0.1', 'localhost'} and parsed.port:
+                    return int(parsed.port)
+            except ValueError:
+                pass
+    conn_file = record.get('connection_file')
+    if isinstance(conn_file, str) and conn_file:
+        try:
+            path = Path(conn_file)
+            if path.is_file():
+                data = json.loads(path.read_text(encoding='utf8'))
+                if isinstance(data, dict):
+                    cp = data.get('local_port')
+                    if isinstance(cp, int) and not isinstance(cp, bool) and 1 <= cp <= 65535:
+                        return cp
+                    bu = str(data.get('base_url') or '').strip()
+                    if bu:
+                        parsed = urlsplit(bu)
+                        if parsed.hostname in {'127.0.0.1', 'localhost'} and parsed.port:
+                            return int(parsed.port)
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _safe_stop_local(pidfile, script, required_args=()):
+    path = Path(pidfile)
+    if path.is_file():
+        try:
+            if int(path.read_text(encoding='utf8').strip()) == os.getpid():
+                return {'state': 'already_stopped'}
+        except (OSError, ValueError):
+            pass
+    return stop_local(pidfile, script, required_args)
+
+
 def stop_bridges(config, record):
+    local_port = _resolve_record_local_port(record)
+    mgr = None
+    try:
+        from compute import bridge_manager
+        mgr = bridge_manager.get_active_bridge_manager()
+    except Exception:
+        mgr = None
+    if mgr is not None and (record.get('id') or local_port is not None):
+        if mgr.stop_bridge(service_id=record.get('id'), local_port=local_port):
+            return {'state': 'stopped', 'mode': 'in_process', 'local_port': local_port}
+        if local_port is not None and mgr.is_in_process_port(local_port):
+            return {'state': 'already_stopped', 'mode': 'in_process'}
+
     provider = record['provider']
     if record['kind'] not in {'language', 'image'}:
         process = record.get('local_process')
-        return stop_local(process['pid_file'], process['script'], process.get('required_args', [])) if process else {'state': 'no_local_bridge'}
+        return _safe_stop_local(process['pid_file'], process['script'], process.get('required_args', [])) if process else {'state': 'no_local_bridge'}
     if provider == 'radeon':
         lp = record.get('local_process')
         if lp:
-            return stop_local(lp['pid_file'], lp['script'], lp.get('required_args', []))
+            return _safe_stop_local(lp['pid_file'], lp['script'], lp.get('required_args', []))
         raw_root = config.get('language_root')
         if not raw_root:
             return {'state': 'no_local_bridge'}
         root = Path(raw_root)
-        return stop_local(root / 'private/bridge.pid', root / 'bridge.py')
+        return _safe_stop_local(root / 'private/bridge.pid', root / 'bridge.py')
     if provider in {'modelscope-nvidia', 'modelscope-amd'}:
         if record['kind'] == 'image':
             root = Path(config['image_root'])
-            return stop_local(root / 'logs/bridge.pid', root / 'bridge.py')
+            return _safe_stop_local(root / 'logs/bridge.pid', root / 'bridge.py')
         root = Path(config.get('workbench_root', ROOT))
         folder = Path(record.get('bridge_folder') or (root / 'private/language-options' / provider))
-        return stop_local(folder / 'bridge.pid', ROOT / 'notebook_model_bridge.py', [record['connection_file']])
+        return _safe_stop_local(folder / 'bridge.pid', ROOT / 'notebook_model_bridge.py', [record['connection_file']])
     return {'state': 'no_local_bridge'}
 
 
@@ -186,6 +248,13 @@ def stop_services(config, emit, cancel):
                 else:
                     # Mark cloud services whose managed stop succeeded as stopped in unified store.
                     if not config['_close_blocked_instances']:
+                        try:
+                            from compute import bridge_manager
+                            mgr = bridge_manager.get_active_bridge_manager()
+                            if mgr is not None:
+                                mgr.stop_bridge(service_id=sid, local_port=_resolve_record_local_port(svc))
+                        except Exception:
+                            pass
                         svc['status'] = 'stopped'
                         dep_changed = True
             if dep_changed:

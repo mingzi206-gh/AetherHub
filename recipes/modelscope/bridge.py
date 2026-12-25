@@ -2,23 +2,39 @@
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
+import ssl
 from urllib.parse import urlsplit
-from aiohttp import ClientSession,ClientTimeout,CookieJar,WSMsgType,web
+from aiohttp import ClientSession,ClientTimeout,CookieJar,TCPConnector,WSMsgType,web
 from yarl import URL
 
 ROOT=Path(__file__).parent
 CONFIG=ROOT/'private/connection.json'
 HOP={'connection','keep-alive','proxy-authenticate','proxy-authorization','te','trailer','transfer-encoding','upgrade','host','cookie','origin','content-length'}
+_ENV_PROXY_KEYS=('HTTPS_PROXY','https_proxy','HTTP_PROXY','http_proxy','ALL_PROXY','all_proxy')
+_LOOPBACK_HOSTS={'127.0.0.1','localhost','::1'}
 refresh_lock=asyncio.Lock()
 log=logging.getLogger('comfy-bridge')
+
+def _has_explicit_env_proxy():
+    return any(bool(os.environ.get(k,'').strip()) for k in _ENV_PROXY_KEYS)
 
 async def setup(app):
     c=json.loads(CONFIG.read_text(encoding='utf8'))
     state=json.loads(Path(c['gateway_session']).read_text(encoding='utf8'))
     app['config']=c;app['state']=state
     app['runtime']={'state_stamp':Path(c['gateway_session']).stat().st_mtime_ns}
-    app['http']=ClientSession(cookies=state['cookies'],cookie_jar=CookieJar(unsafe=True),trust_env=False,
+    api_host=(urlsplit(str(state.get('api') or '')).hostname or '').strip().lower()
+    is_loopback=api_host in _LOOPBACK_HOSTS
+    use_proxy=(not is_loopback) and _has_explicit_env_proxy()
+    connector=None
+    if not is_loopback:
+        ssl_ca=os.environ.get('SSL_CERT_FILE','').strip()
+        if ssl_ca and Path(ssl_ca).is_file():
+            connector=TCPConnector(ssl=ssl.create_default_context(cafile=ssl_ca))
+    app['http']=ClientSession(cookies=state['cookies'],cookie_jar=CookieJar(unsafe=True),
+                              connector=connector,trust_env=use_proxy,
                               timeout=ClientTimeout(total=None,sock_connect=15,sock_read=900),auto_decompress=False)
     yield
     await app['http'].close()
