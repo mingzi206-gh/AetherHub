@@ -130,7 +130,7 @@ class LinuxHeadlessAndLiveBugfixTests(unittest.TestCase):
             'LICENSE',
             'NOTICE',
             'README.md',
-            'README_EN.md',
+            'README_ZH.md',
             'SECURITY.md',
             'CONTRIBUTING.md',
             'pyproject.toml',

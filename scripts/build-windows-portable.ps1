@@ -9,7 +9,7 @@
   powershell -ExecutionPolicy Bypass -File scripts\build-windows-portable.ps1 -Mode Both
 #>
 param(
-  [string]$Version = "0.2.7",
+  [string]$Version = "0.2.8",
   [ValidateSet("Lite", "Standalone", "Both")]
   [string]$Mode = "Lite",
   [string]$PythonVersion = "3.12.10",
@@ -48,7 +48,7 @@ function Copy-AetherHubAppFiles {
   New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
   $RootFiles = @(
-    "LICENSE", "NOTICE", "README.md", "README_EN.md", "SECURITY.md", "CONTRIBUTING.md",
+    "LICENSE", "NOTICE", "README.md", "README_ZH.md", "SECURITY.md", "CONTRIBUTING.md",
     "pyproject.toml", "config.example.json", "model-manifests.json", "启动工作台.cmd"
   )
   foreach ($f in $RootFiles) {
