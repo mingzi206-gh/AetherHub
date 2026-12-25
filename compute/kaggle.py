@@ -7,6 +7,8 @@ import re
 import secrets
 import time
 
+import requests
+
 from gateway import Attention, Stopped, atomic_json, session
 import model_catalog as catalog
 
