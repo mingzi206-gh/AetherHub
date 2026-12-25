@@ -257,6 +257,9 @@ export default function App() {
         <div className="mb-5 flex items-center gap-2.5 px-2">
           <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#111113] text-white shadow-[0_2px_6px_rgba(17,17,19,0.2)] ring-1 ring-black/10">
             <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2.1">
+              <line x1="12" y1="7.8" x2="12" y2="2.5" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.4" />
+              <line x1="15.6" y1="14.1" x2="20.6" y2="16.8" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.4" />
+              <line x1="8.4" y1="14.1" x2="3.4" y2="16.8" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.4" />
               <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2" />
               <circle cx="12" cy="12" r="2.7" fill="#10B981" stroke="none" />
             </svg>

@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="https://raw.githubusercontent.com/mingzi206-gh/AetherHub/main/docs/assets/logo.png" alt="AetherHub Logo" width="88" height="88" />
+
 # AetherHub · 以太中枢
 
 **跨平台开源 AI 算力编排与统一 OpenAI / Anthropic / Responses / MCP 推理网关**

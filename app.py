@@ -165,7 +165,7 @@ def create_app(config=None, jobs=None):
 
         is_v1 = request.path.startswith('/v1/')
         is_auth_route = request.path in {'/api/auth/login', '/api/auth/status', '/api/compute/auth/pair/push'}
-        if admin_token and not is_v1 and not is_auth_route and not request.path.startswith(('/assets/', '/static/')):
+        if admin_token and not is_v1 and not is_auth_route and request.path != '/favicon.svg' and not request.path.startswith(('/assets/', '/static/')):
             if not _admin_authorized(request):
                 if request.path == '/' and request.method == 'GET':
                     return web.Response(text=_REMOTE_AUTH_HTML, content_type='text/html', status=401)
@@ -424,8 +424,15 @@ def create_app(config=None, jobs=None):
     )
     register_all_routes(app, ctx)
 
+    async def favicon_svg(request):
+        icon = aetherhub_paths.web_dir(ROOT) / 'favicon.svg'
+        if not icon.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(icon, headers={'Content-Type': 'image/svg+xml'})
+
     # SPA frontend
     app.router.add_get('/', page)
+    app.router.add_get('/favicon.svg', favicon_svg)
     web_dir = aetherhub_paths.web_dir(ROOT)
     assets_dir = web_dir / 'assets'
     if assets_dir.is_dir():

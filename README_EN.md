@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="https://raw.githubusercontent.com/mingzi206-gh/AetherHub/main/docs/assets/logo.png" alt="AetherHub Logo" width="88" height="88" />
+
 # AetherHub
 
 **Cross-Platform AI Compute Orchestrator & Unified OpenAI / Anthropic / Responses / MCP Inference Gateway**

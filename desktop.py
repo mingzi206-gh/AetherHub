@@ -35,9 +35,11 @@ def _make_brand_image(size=256):
     draw = ImageDraw.Draw(img)
     pad = int(hi * 0.05)
     radius = int(hi * 0.23)
-    # Crisp obsidian squircle base with subtle light inner border
+    # Crisp obsidian squircle base with subtle light inner border (alpha-composited so interior stays 100% opaque)
     draw.rounded_rectangle([pad, pad, hi - pad, hi - pad], radius=radius, fill=(17, 17, 19, 255))
-    draw.rounded_rectangle(
+    overlay = Image.new('RGBA', (hi, hi), (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+    odraw.rounded_rectangle(
         [pad + 4, pad + 4, hi - pad - 4, hi - pad - 4],
         radius=max(1, radius - 4),
         outline=(255, 255, 255, 36),
@@ -54,18 +56,24 @@ def _make_brand_image(size=256):
         (cx - r * 0.866, cy - r * 0.5),
     ]
     stroke = max(4, hi // 22)
-    draw.polygon(pts, outline=(255, 255, 255, 245), width=stroke)
-    # Subtle spokes to center node
+    # Subtle spokes to center node (composited over #111113 and inset cleanly inside the white hexagon vertices)
     inner_r = r * 0.42
+    outer_r = r * 0.88
     for idx in (0, 2, 4):
         px, py = pts[idx]
         vx, vy = px - cx, py - cy
         dist = (vx * vx + vy * vy) ** 0.5
-        draw.line(
-            [(cx + vx * (inner_r / dist), cy + vy * (inner_r / dist)), (px, py)],
-            fill=(255, 255, 255, 110),
+        odraw.line(
+            [
+                (cx + vx * (inner_r / dist), cy + vy * (inner_r / dist)),
+                (cx + vx * (outer_r / dist), cy + vy * (outer_r / dist)),
+            ],
+            fill=(255, 255, 255, 115),
             width=max(2, stroke // 2),
         )
+    img = Image.alpha_composite(img, overlay)
+    draw = ImageDraw.Draw(img)
+    draw.polygon(pts, outline=(255, 255, 255, 255), width=stroke)
     dot_r = hi * 0.085
     draw.ellipse([cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r], fill=(16, 185, 129, 255))
     return img.resize((size, size), Image.Resampling.LANCZOS)

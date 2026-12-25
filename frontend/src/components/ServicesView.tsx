@@ -514,6 +514,9 @@ export function ServicesView({
               <div className="mx-auto max-w-[680px] text-center">
                 <div className="mx-auto mb-3.5 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#111113] text-white shadow-md">
                   <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2">
+                    <line x1="12" y1="7.8" x2="12" y2="2.5" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.35" />
+                    <line x1="15.6" y1="14.1" x2="20.6" y2="16.8" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.35" />
+                    <line x1="8.4" y1="14.1" x2="3.4" y2="16.8" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.35" />
                     <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2" />
                     <circle cx="12" cy="12" r="2.6" fill="#10B981" stroke="none" />
                   </svg>
@@ -596,6 +599,9 @@ export function ServicesView({
             <div className="bg-dot-subtle flex flex-col items-center justify-center rounded-2xl border border-[#E6E8EC] bg-white px-6 py-16 text-center">
               <div className="mb-3.5 flex h-11 w-11 items-center justify-center rounded-2xl bg-[#111113] text-white shadow-md">
                 <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="2">
+                  <line x1="12" y1="7.8" x2="12" y2="2.5" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.35" />
+                  <line x1="15.6" y1="14.1" x2="20.6" y2="16.8" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.35" />
+                  <line x1="8.4" y1="14.1" x2="3.4" y2="16.8" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.35" />
                   <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2" />
                   <circle cx="12" cy="12" r="2.6" fill="#10B981" stroke="none" />
                 </svg>
