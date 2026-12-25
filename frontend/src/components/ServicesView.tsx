@@ -31,8 +31,10 @@ import {
   formatRelativeTime,
   openExternalUrl,
 } from '../lib/api';
+import { useI18n } from '../lib/i18n';
 
 function LiveLogBox({ lines }: { lines: string[] }) {
+  const { tx } = useI18n();
   const preRef = useRef<HTMLPreElement>(null);
   useEffect(() => {
     const el = preRef.current;
@@ -43,7 +45,7 @@ function LiveLogBox({ lines }: { lines: string[] }) {
       ref={preRef}
       className="mt-3 max-h-48 overflow-y-auto rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-3 font-mono text-[11px] leading-relaxed text-[#3F434D] whitespace-pre-wrap break-all"
     >
-      {lines.length ? lines.join('\n') : '等待日志输出…'}
+      {lines.length ? lines.join('\n') : tx('Waiting for log output…', '等待日志输出…')}
     </pre>
   );
 }
@@ -67,17 +69,17 @@ interface FlatTask {
   index: number;
 }
 
-const STATE_LABELS: Record<string, string> = {
-  queued: '排队中',
-  running: '部署中',
-  withdrawing: '取消中',
-  attention: '需处理',
-  failed: '失败',
-  invalid: '配置无效',
-  cancelled: '已取消等待',
-  withdrawn: '已撤销',
-  interrupted: '已中断',
-  stopped: '已停止',
+const STATE_LABELS: Record<string, { en: string; zh: string }> = {
+  queued: { en: 'Queued', zh: '排队中' },
+  running: { en: 'Deploying', zh: '部署中' },
+  withdrawing: { en: 'Cancelling', zh: '取消中' },
+  attention: { en: 'Attention', zh: '需处理' },
+  failed: { en: 'Failed', zh: '失败' },
+  invalid: { en: 'Invalid', zh: '配置无效' },
+  cancelled: { en: 'Cancelled', zh: '已取消等待' },
+  withdrawn: { en: 'Withdrawn', zh: '已撤销' },
+  interrupted: { en: 'Interrupted', zh: '已中断' },
+  stopped: { en: 'Stopped', zh: '已停止' },
 };
 
 export function ServicesView({
@@ -92,6 +94,8 @@ export function ServicesView({
   onOpenJobLog,
   onNotify,
 }: ServicesViewProps) {
+  const { isZh, tx, tProvider } = useI18n();
+  const stateLabel = (s: string) => (STATE_LABELS[s] ? (isZh ? STATE_LABELS[s].zh : STATE_LABELS[s].en) : s);
   const [copiedId, setCopiedId] = useState('');
   const [busyId, setBusyId] = useState('');
   const [showArchive, setShowArchive] = useState(false);
@@ -131,9 +135,15 @@ export function ServicesView({
     for (const { batch, row, index } of allTasks) {
       const k = `${batch.id}-${index}`;
       if (prev.has(k) && ['attention', 'failed', 'invalid'].includes(row.state)) {
-        onNotify(`部署未完成（${row.title}）：${row.message || '请查看日志'}`, 'error');
+        onNotify(
+          tx(
+            `Deployment incomplete (${row.title}): ${row.message || 'Check logs'}`,
+            `部署未完成（${row.title}）：${row.message || '请查看日志'}`,
+          ),
+          'error',
+        );
       } else if (prev.has(k) && row.state === 'success') {
-        onNotify(`服务已就绪：${row.title}`);
+        onNotify(tx(`Service ready: ${row.title}`, `服务已就绪：${row.title}`));
       }
     }
     prevActiveRef.current = new Set(activeTasks.map((t) => `${t.batch.id}-${t.index}`));
@@ -154,7 +164,7 @@ export function ServicesView({
   const doCopy = async (id: string, value: string, label: string) => {
     if (await copyToClipboard(value)) {
       setCopiedId(id);
-      onNotify(`已复制${label}`);
+      onNotify(tx(`Copied ${label}`, `已复制${label}`));
       setTimeout(() => setCopiedId(''), 1500);
     }
   };
@@ -165,7 +175,7 @@ export function ServicesView({
       await fn();
       await onRefresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '操作失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Action failed', '操作失败'), 'error');
     } finally {
       setBusyId('');
     }
@@ -208,13 +218,13 @@ export function ServicesView({
                 healthyCount > 0 ? 'bg-emerald-500' : readyServices.length > 0 ? 'bg-amber-500' : 'bg-neutral-300'
               }`}
             />
-            统一网关
+            {tx('Unified Gateway', '统一网关')}
           </span>
           <button
             type="button"
-            onClick={() => doCopy('gw-url', state.gateway.base_url, '网关地址')}
+            onClick={() => doCopy('gw-url', state.gateway.base_url, tx('gateway URL', '网关地址'))}
             className="group inline-flex max-w-full items-center gap-1.5 rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] px-2.5 py-1 font-mono text-[12px] text-[#111113] transition-colors hover:border-[#111113] hover:bg-white"
-            title="点击复制 OpenAI / Anthropic 统一网关地址"
+            title={tx('Click to copy OpenAI / Anthropic unified gateway URL', '点击复制 OpenAI / Anthropic 统一网关地址')}
           >
             <span className="truncate">{state.gateway.base_url}</span>
             {copiedId === 'gw-url' ? (
@@ -225,11 +235,11 @@ export function ServicesView({
           </button>
           <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-[#646873] tabular-nums">
             <span className="rounded-full bg-[#F4F5F7] px-2 py-0.5 font-mono text-[#3F434D]">
-              {healthyCount}/{readyServices.length} 在线
+              {healthyCount}/{readyServices.length} {tx('online', '在线')}
             </span>
             {aliasCount > 0 && (
               <span className="rounded-full bg-[#F4F5F7] px-2 py-0.5 font-mono text-[#4A4E5A]">
-                {aliasCount} 别名
+                {tx(`${aliasCount} aliases`, `${aliasCount} 别名`)}
               </span>
             )}
             {(enabledHandoverCount > 0 || activeHandoverCount > 0) && (
@@ -238,18 +248,20 @@ export function ServicesView({
                   activeHandoverCount > 0 ? 'bg-amber-50 text-amber-800' : 'bg-emerald-50 text-emerald-700'
                 }`}
               >
-                {activeHandoverCount > 0 ? `热备切换中 (${activeHandoverCount})` : `热备已启 (${enabledHandoverCount})`}
+                {activeHandoverCount > 0
+                  ? tx(`Handover active (${activeHandoverCount})`, `热备切换中 (${activeHandoverCount})`)
+                  : tx(`Handover ready (${enabledHandoverCount})`, `热备已启 (${enabledHandoverCount})`)}
               </span>
             )}
             <button
               type="button"
               onClick={onOpenCompute}
               className="inline-flex items-center gap-1 rounded-full border border-[#E6E8EC] bg-white px-2 py-0.5 text-[#3F434D] transition-colors hover:border-[#111113] hover:text-[#111113]"
-              title="查看算力节点与配额"
+              title={tx('Inspect compute nodes and quotas', '查看算力节点与配额')}
             >
               <Cpu className="h-3 w-3" />
               <span className="font-mono">{availableNodesCount}</span>
-              节点
+              {tx('nodes', '节点')}
               <ArrowUpRight className="h-3 w-3 text-[#8A8F98]" />
             </button>
           </div>
@@ -261,7 +273,7 @@ export function ServicesView({
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800"
           >
             <KeyRound className="h-3.5 w-3.5" />
-            密钥与路由
+            {tx('Keys & Routing', '密钥与路由')}
           </button>
         </div>
       </section>
@@ -271,7 +283,7 @@ export function ServicesView({
         <section className="space-y-2.5">
           <div className="flex items-center gap-2 text-[11.5px] font-semibold uppercase tracking-wider text-[#646873]">
             <span className="h-2 w-2 rounded-full bg-amber-500 animate-status-pulse" />
-            正在部署 ({activeTasks.length})
+            {tx(`Deploying (${activeTasks.length})`, `正在部署 (${activeTasks.length})`)}
           </div>
           <div className="space-y-2.5">
             {activeTasks.map(({ batch, row, index }) => {
@@ -301,7 +313,7 @@ export function ServicesView({
                       <div className="flex flex-wrap items-center gap-2 min-w-0">
                         <span className="text-[14px] font-semibold text-[#111113]">{row.title}</span>
                         <span className="rounded-md bg-[#F4F5F7] px-2 py-0.5 text-[11.5px] text-[#4A4E5A]">
-                          {row.machine_name}
+                          {tProvider(row.machine || '', row.machine_name)}
                         </span>
                         {row.context && (
                           <span className="font-mono text-[11.5px] text-[#646873]">
@@ -310,13 +322,13 @@ export function ServicesView({
                         )}
                         {modelMeta?.shard_count && modelMeta.shard_count > 1 && (
                           <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10.5px] font-medium text-blue-700">
-                            {modelMeta.shard_count}分片
+                            {tx(`${modelMeta.shard_count} shards`, `${modelMeta.shard_count}分片`)}
                           </span>
                         )}
                       </div>
                       {modelMeta?.source && (
                         <div className="mt-0.5 truncate font-mono text-[11px] text-[#8A8F98]">
-                          来源：{modelMeta.source}
+                          {tx('Source: ', '来源：')}{modelMeta.source}
                         </div>
                       )}
                     </div>
@@ -329,7 +341,7 @@ export function ServicesView({
                           onClick={() => openExternalUrl('https://www.modelscope.cn/my/mynotebook')}
                           className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[12px] font-medium text-amber-900 hover:bg-amber-100"
                         >
-                          启动魔搭 GPU
+                          {tx('Start ModelScope GPU', '启动魔搭 GPU')}
                           <ExternalLink className="h-3 w-3" />
                         </button>
                       )}
@@ -344,8 +356,8 @@ export function ServicesView({
                           }
                         >
                           {(row.message || '').includes('验证') || (row.message || '').includes('弹出平台开机页')
-                            ? '启动 Radeon GPU'
-                            : 'Radeon 控制台'}
+                            ? tx('Launch Radeon GPU', '启动 Radeon GPU')
+                            : tx('Radeon Console', 'Radeon 控制台')}
                           <ExternalLink className="h-3 w-3" />
                         </button>
                       )}
@@ -356,7 +368,7 @@ export function ServicesView({
                           className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] px-2.5 py-1 text-[12px] text-[#4A4E5A] hover:bg-neutral-50"
                         >
                           <Terminal className="h-3.5 w-3.5" />
-                          日志
+                          {tx('Logs', '日志')}
                         </button>
                       )}
                       <button
@@ -365,18 +377,18 @@ export function ServicesView({
                         onClick={() =>
                           runAction(`wd-${taskKey}`, async () => {
                             await apiRequest('/api/deployments/withdraw', { body: { id: batch.id, index } });
-                            onNotify('已请求取消本机等待');
+                            onNotify(tx('Cancellation requested', '已请求取消本机等待'));
                           })
                         }
                         className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] px-2.5 py-1 text-[12px] text-[#646873] hover:border-rose-300 hover:text-rose-600 disabled:opacity-40"
                       >
                         <X className="h-3.5 w-3.5" />
-                        {row.state === 'withdrawing' ? '取消中…' : '取消'}
+                        {row.state === 'withdrawing' ? tx('Cancelling…', '取消中…') : tx('Cancel', '取消')}
                       </button>
                     </div>
                   </div>
 
-                  <p className="mt-2 text-[12.5px] text-[#4A4E5A]">{row.message || '准备中…'}</p>
+                  <p className="mt-2 text-[12.5px] text-[#4A4E5A]">{row.message || tx('Preparing…', '准备中…')}</p>
 
                   <div className="mt-3 space-y-1.5">
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#EFEFF2]">
@@ -398,7 +410,7 @@ export function ServicesView({
                       </div>
                     ) : (
                       <div className="font-mono text-[11px] text-[#8A8F98]">
-                        正在执行云端准备阶段，可点右上角「日志」查看实时进度…
+                        {tx('Preparing cloud runtime; click "Logs" above for live progress…', '正在执行云端准备阶段，可点右上角「日志」查看实时进度…')}
                       </div>
                     )}
                   </div>
@@ -416,7 +428,7 @@ export function ServicesView({
         <section className="space-y-2">
           <div className="flex items-center gap-2 text-[11.5px] font-semibold uppercase tracking-wider text-rose-700">
             <AlertTriangle className="h-3.5 w-3.5" />
-            需处理的部署 ({recentFailedTasks.length})
+            {tx(`Deployments Needing Attention (${recentFailedTasks.length})`, `需处理的部署 (${recentFailedTasks.length})`)}
           </div>
           <div className="space-y-2">
             {recentFailedTasks.map(({ batch, row, index }) => {
@@ -429,12 +441,12 @@ export function ServicesView({
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-semibold text-[#111113]">{row.title || '未命名项'}</span>
+                        <span className="font-semibold text-[#111113]">{row.title || tx('Untitled Item', '未命名项')}</span>
                         <span className="rounded bg-white px-1.5 py-0.5 text-[11px] text-[#4A4E5A] ring-1 ring-rose-200/70">
-                          {row.machine_name}
+                          {tProvider(row.machine || '', row.machine_name)}
                         </span>
                         <span className="rounded-full bg-rose-100 px-2 py-0.5 text-[11px] font-medium text-rose-800">
-                          {STATE_LABELS[row.state] || row.state}
+                          {stateLabel(row.state)}
                         </span>
                       </div>
                       {row.message && (
@@ -448,7 +460,7 @@ export function ServicesView({
                           onClick={() => onOpenJobLog(row.job!)}
                           className="rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#3F434D] hover:bg-rose-50"
                         >
-                          查看日志
+                          {tx('View Logs', '查看日志')}
                         </button>
                       )}
                       {row.model && row.state !== 'invalid' && (
@@ -458,12 +470,12 @@ export function ServicesView({
                           onClick={() =>
                             runAction(`retry-${taskKey}`, async () => {
                               await apiRequest('/api/deployments/retry', { body: { id: batch.id, index } });
-                              onNotify(`已重新提交 ${row.title}`);
+                              onNotify(tx(`Resubmitted ${row.title}`, `已重新提交 ${row.title}`));
                             })
                           }
                           className="rounded-lg bg-[#111113] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
                         >
-                          重试
+                          {tx('Retry', '重试')}
                         </button>
                       )}
                       <button
@@ -475,7 +487,7 @@ export function ServicesView({
                           })
                         }
                         className="rounded-lg p-1 text-rose-700/70 hover:bg-rose-100 hover:text-rose-800"
-                        title="清除此条提示"
+                        title={tx('Dismiss alert', '清除此条提示')}
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
@@ -492,7 +504,7 @@ export function ServicesView({
       <section className="space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-[11.5px] font-semibold uppercase tracking-wider text-[#646873]">
-            已部署服务 ({readyServices.length})
+            {tx(`Deployed Services (${readyServices.length})`, `已部署服务 (${readyServices.length})`)}
           </h2>
         </div>
 
@@ -506,23 +518,29 @@ export function ServicesView({
                     <circle cx="12" cy="12" r="2.6" fill="#10B981" stroke="none" />
                   </svg>
                 </div>
-                <h3 className="text-[16px] font-semibold text-[#111113]">欢迎使用 AetherHub</h3>
+                <h3 className="text-[16px] font-semibold text-[#111113]">{tx('Welcome to AetherHub', '欢迎使用 AetherHub')}</h3>
                 <p className="mt-1.5 text-[12.5px] text-[#646873]">
-                  选一条最顺手的起步方式，无需配置全部平台即可运行第一个模型
+                  {tx(
+                    'Pick the fastest path to deploy your first model — no need to configure every provider upfront.',
+                    '选一条最顺手的起步方式，无需配置全部平台即可运行第一个模型',
+                  )}
                 </p>
 
                 <div className="mt-6 grid grid-cols-1 gap-3.5 text-left sm:grid-cols-2">
                   <div className="flex flex-col justify-between rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] p-4">
                     <div>
                       <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#111113]">
-                        <Cpu className="h-4 w-4 text-emerald-600" />
-                        本机显卡直跑
-                        <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700">
-                          零注册
+                        <Cpu className="h-4 w-4 shrink-0 text-emerald-600" />
+                        <span className="whitespace-nowrap">{tx('Local GPU / Mac', '本机显卡直跑')}</span>
+                        <span className="shrink-0 whitespace-nowrap rounded bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700">
+                          {tx('No Sign-In', '零注册')}
                         </span>
                       </div>
                       <p className="mt-1.5 text-[12px] leading-relaxed text-[#646873]">
-                        连接本机 Ollama，或直接选择磁盘上已有的 .gguf 权重免下载运行
+                        {tx(
+                          'Connect local Ollama or load existing .gguf weights directly from disk with zero download.',
+                          '连接本机 Ollama，或直接选择磁盘上已有的 .gguf 权重免下载运行',
+                        )}
                       </p>
                     </div>
                     <div className="mt-4 flex flex-wrap gap-2">
@@ -532,14 +550,14 @@ export function ServicesView({
                         className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
                       >
                         <FolderOpen className="h-3.5 w-3.5" />
-                        导入本地 GGUF
+                        {tx('Import Local GGUF', '导入本地 GGUF')}
                       </button>
                       <button
                         type="button"
                         onClick={onOpenCompute}
                         className="rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#3F434D] hover:border-[#111113] hover:text-[#111113]"
                       >
-                        配置本机引擎
+                        {tx('Configure Local Engine', '配置本机引擎')}
                       </button>
                     </div>
                   </div>
@@ -547,14 +565,17 @@ export function ServicesView({
                   <div className="flex flex-col justify-between rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] p-4">
                     <div>
                       <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#111113]">
-                        <Cloud className="h-4 w-4 text-sky-600" />
-                        连接免费云端 GPU
-                        <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700">
-                          免本地显卡
+                        <Cloud className="h-4 w-4 shrink-0 text-sky-600" />
+                        <span className="whitespace-nowrap">{tx('Free Cloud GPUs', '连接免费云端 GPU')}</span>
+                        <span className="shrink-0 whitespace-nowrap rounded bg-sky-50 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700">
+                          {tx('No Local GPU', '免本地显卡')}
                         </span>
                       </div>
                       <p className="mt-1.5 text-[12px] leading-relaxed text-[#646873]">
-                        先登录 1 个常用免费平台（如魔搭 24G、Colab 免费 T4 或 Radeon 48G）即可一键部署大模型
+                        {tx(
+                          'Sign in to any free GPU platform (Radeon 48G, ModelScope 24G/192G, Kaggle Dual T4, or Colab T4) to deploy in one click.',
+                          '先登录 1 个常用免费平台（如魔搭 24G、Colab 免费 T4 或 Radeon 48G）即可一键部署大模型',
+                        )}
                       </p>
                     </div>
                     <div className="mt-4">
@@ -563,7 +584,7 @@ export function ServicesView({
                         onClick={onOpenCompute}
                         className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
                       >
-                        去连接 1 个免费云卡
+                        {tx('Connect a Free Cloud GPU', '去连接 1 个免费云卡')}
                         <ArrowUpRight className="h-3.5 w-3.5" />
                       </button>
                     </div>
@@ -579,9 +600,12 @@ export function ServicesView({
                   <circle cx="12" cy="12" r="2.6" fill="#10B981" stroke="none" />
                 </svg>
               </div>
-              <h3 className="text-[15px] font-semibold text-[#111113]">准备就绪，开始部署你的模型</h3>
+              <h3 className="text-[15px] font-semibold text-[#111113]">{tx('Ready to deploy your first model', '准备就绪，开始部署你的模型')}</h3>
               <p className="mt-1.5 max-w-md text-[12.5px] leading-relaxed text-[#646873]">
-                当前已有 {availableNodesCount} 个可用算力节点，支持精选模型、粘贴 HF / 魔搭链接或导入本机 GGUF
+                {tx(
+                  `${availableNodesCount} compute nodes are ready. Deploy from curated presets, paste any Hugging Face / ModelScope link, or import a local GGUF.`,
+                  `当前已有 ${availableNodesCount} 个可用算力节点，支持精选模型、粘贴 HF / 魔搭链接或导入本机 GGUF`,
+                )}
               </p>
               <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
                 <button
@@ -590,7 +614,7 @@ export function ServicesView({
                   className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-4 py-2 text-[13px] font-medium text-white shadow-xs transition hover:bg-neutral-800"
                 >
                   <Plus className="h-4 w-4" />
-                  部署模型
+                  {tx('Deploy Model', '部署模型')}
                 </button>
                 <button
                   type="button"
@@ -598,7 +622,7 @@ export function ServicesView({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCDFE5] bg-white px-4 py-2 text-[13px] font-medium text-[#111113] transition hover:border-[#111113]"
                 >
                   <Cpu className="h-3.5 w-3.5" />
-                  算力节点 ({availableNodesCount})
+                  {tx(`Compute Nodes (${availableNodesCount})`, `算力节点 (${availableNodesCount})`)}
                 </button>
               </div>
             </div>
@@ -607,10 +631,10 @@ export function ServicesView({
           <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
             {readyServices.map((svc) => {
               const linked = findRowForService(svc.id);
-              const platformLabel =
-                linked?.row.machine_name ||
-                state.catalog.providers.find((p) => p.id === svc.machine)?.name ||
-                svc.machine;
+              const platformLabel = tProvider(
+                svc.machine,
+                linked?.row.machine_name || state.catalog.providers.find((p) => p.id === svc.machine)?.name || svc.machine,
+              );
               const modelId = svc.client_model_id || svc.id;
               const isMsImage = svc.kind === 'image' && svc.machine === 'modelscope-nvidia';
               const serviceProbe = state.health?.services?.[svc.id];
@@ -627,14 +651,14 @@ export function ServicesView({
                     : true;
               const endpointStatusLabel =
                 svc.kind === 'webapp' || svc.kind === 'language'
-                  ? serviceProbe?.label || '可达'
+                  ? serviceProbe?.label || tx('Reachable', '可达')
                   : endpointReady
-                    ? '可达'
-                    : '未连通';
+                    ? tx('Reachable', '可达')
+                    : tx('Offline', '未连通');
               const entryLinks = svc.entry_links?.length
                 ? svc.entry_links
                 : svc.ui_url
-                  ? [{ label: '打开应用', url: svc.ui_url }]
+                  ? [{ label: tx('Open App', '打开应用'), url: svc.ui_url }]
                   : [];
               const boundAliases = svc.kind === 'language' ? aliasesForService(svc) : [];
               const hasActiveHandover = boundAliases.some(
@@ -672,7 +696,7 @@ export function ServicesView({
                           </h3>
                           {isDisconnected && (
                             <span className="shrink-0 rounded bg-rose-50 px-1.5 py-0.5 text-[10.5px] font-medium text-rose-700 ring-1 ring-rose-200">
-                              {isMsImage && msGpuStopped ? 'GPU 已关机' : endpointStatusLabel}
+                              {isMsImage && msGpuStopped ? tx('GPU Stopped', 'GPU 已关机') : endpointStatusLabel}
                             </span>
                           )}
                         </div>
@@ -687,7 +711,10 @@ export function ServicesView({
                           {svc.kind === 'language' && svcMetrics && svcMetrics.requests > 0 && (
                             <span
                               className="font-mono text-emerald-700"
-                              title={`累计 ${svcMetrics.requests} 次请求，失败 ${svcMetrics.errors} 次`}
+                              title={tx(
+                                `Total ${svcMetrics.requests} requests, ${svcMetrics.errors} errors`,
+                                `累计 ${svcMetrics.requests} 次请求，失败 ${svcMetrics.errors} 次`,
+                              )}
                             >
                               {svcMetrics.avg_tps ? `${svcMetrics.avg_tps} tok/s` : `${svcMetrics.requests} req`}
                               {svcMetrics.last_ttft_ms ? ` · ${svcMetrics.last_ttft_ms}ms` : ''}
@@ -700,15 +727,15 @@ export function ServicesView({
                                   ? 'font-medium text-amber-700'
                                   : 'text-[#646873]'
                               }`}
-                              title="预估云端单次会话剩余窗口"
+                              title={tx('Estimated remaining cloud session window', '预估云端单次会话剩余窗口')}
                             >
                               <Clock className="h-3 w-3" />
-                              {svcLifecycle?.draining ? '排空退场中' : remainingLabel}
+                              {svcLifecycle?.draining ? tx('Draining', '排空退场中') : remainingLabel}
                             </span>
                           )}
                           {isColabKeepalive && !isDisconnected && (
                             <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700">
-                              保活
+                              {tx('Keepalive', '保活')}
                             </span>
                           )}
                           {(hasActiveHandover || hasHandoverPolicy) && (
@@ -719,7 +746,7 @@ export function ServicesView({
                                   : 'bg-[#F4F5F7] text-[#3F434D]'
                               }`}
                             >
-                              {hasActiveHandover ? '热备接力中' : '热备'}
+                              {hasActiveHandover ? tx('Handover Active', '热备接力中') : tx('Standby', '热备')}
                             </span>
                           )}
                         </div>
@@ -734,10 +761,18 @@ export function ServicesView({
                       <button
                         type="button"
                         onClick={() =>
-                          doCopy(svc.id, copyTarget, svc.kind === 'language' ? '模型 ID' : '访问地址')
+                          doCopy(
+                            svc.id,
+                            copyTarget,
+                            svc.kind === 'language' ? tx('Model ID', '模型 ID') : tx('endpoint URL', '访问地址'),
+                          )
                         }
                         className="group flex w-full items-center justify-between gap-2 rounded-lg border border-[#ECEEF2] bg-[#FAFAFA] px-2.5 py-1.5 text-left transition-colors hover:border-[#111113] hover:bg-white"
-                        title={svc.kind === 'language' ? '点击整条复制 Model ID' : '点击复制访问地址'}
+                        title={
+                          svc.kind === 'language'
+                            ? tx('Click to copy Model ID', '点击整条复制 Model ID')
+                            : tx('Click to copy endpoint URL', '点击复制访问地址')
+                        }
                       >
                         <code className="truncate text-[12px] text-[#3F434D] group-hover:text-[#111113]">
                           {copyTarget}
@@ -746,7 +781,7 @@ export function ServicesView({
                           {copiedId === svc.id ? (
                             <>
                               <Check className="h-3.5 w-3.5 text-emerald-600" />
-                              <span className="text-emerald-600">已复制</span>
+                              <span className="text-emerald-600">{tx('Copied', '已复制')}</span>
                             </>
                           ) : (
                             <Copy className="h-3.5 w-3.5" />
@@ -760,9 +795,11 @@ export function ServicesView({
                             <button
                               key={alias}
                               type="button"
-                              onClick={() => doCopy(`alias-${svc.id}-${alias}`, alias, `别名 ${alias}`)}
+                              onClick={() =>
+                                doCopy(`alias-${svc.id}-${alias}`, alias, tx(`alias ${alias}`, `别名 ${alias}`))
+                              }
                               className="inline-flex items-center gap-1 rounded-md border border-[#E6E8EC] bg-white px-2 py-0.5 font-mono text-[11px] text-[#3F434D] transition-colors hover:border-[#111113] hover:text-[#111113]"
-                              title={`点击复制路由别名 ${alias}`}
+                              title={tx(`Click to copy routing alias ${alias}`, `点击复制路由别名 ${alias}`)}
                             >
                               <span className="text-[#8A8F98]">@</span>
                               {alias}
@@ -789,7 +826,7 @@ export function ServicesView({
                                   await apiRequest('/api/deployments/retry', {
                                     body: { id: linked.batch.id, index: linked.index },
                                   });
-                                  onNotify(`已提交重连/重建：${svc.title}`);
+                                  onNotify(tx(`Reconnect queued: ${svc.title}`, `已提交重连/重建：${svc.title}`));
                                 });
                               } else {
                                 onOpenDeploy(
@@ -801,7 +838,7 @@ export function ServicesView({
                             className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-2.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800 disabled:opacity-40"
                           >
                             <RefreshCw className="h-3.5 w-3.5" />
-                            重连/重建
+                            {tx('Reconnect', '重连/重建')}
                           </button>
                           <button
                             type="button"
@@ -809,14 +846,14 @@ export function ServicesView({
                             onClick={() =>
                               runAction(`dismiss-${svc.id}`, async () => {
                                 await apiRequest('/api/services/dismiss', { body: { id: svc.id } });
-                                onNotify(`已清理失联记录：${svc.title}`);
+                                onNotify(tx(`Dismissed stale service: ${svc.title}`, `已清理失联记录：${svc.title}`));
                               })
                             }
                             className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[12px] font-medium text-amber-800 transition-colors hover:bg-amber-100 disabled:opacity-40"
-                            title="仅清理本地失联记录并从网关摘除，不操作远端"
+                            title={tx('Remove stale local record from gateway without touching remote instance', '仅清理本地失联记录并从网关摘除，不操作远端')}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
-                            清理失联
+                            {tx('Dismiss', '清理失联')}
                           </button>
                         </>
                       ) : svc.kind === 'language' ? (
@@ -827,7 +864,7 @@ export function ServicesView({
                             className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-2.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800"
                           >
                             <KeyRound className="h-3.5 w-3.5" />
-                            连接
+                            {tx('Connect', '连接')}
                           </button>
                           <button
                             type="button"
@@ -835,7 +872,7 @@ export function ServicesView({
                             className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-1.5 text-[12px] font-medium text-[#111113] transition-colors hover:bg-neutral-50"
                           >
                             <MessageSquare className="h-3.5 w-3.5" />
-                            试聊
+                            {tx('Chat', '试聊')}
                           </button>
                         </>
                       ) : svc.kind === 'webapp' ? (
@@ -851,7 +888,7 @@ export function ServicesView({
                                   : 'inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-1.5 text-[12px] font-medium text-[#3F434D] transition-colors hover:bg-neutral-50'
                               }
                             >
-                              {entryIdx === 0 && entryLinks.length > 1 ? `打开 ${entry.label}` : entry.label}
+                              {entryIdx === 0 && entryLinks.length > 1 ? tx(`Open ${entry.label}`, `打开 ${entry.label}`) : entry.label}
                               <ExternalLink className="h-3 w-3" />
                             </button>
                           ))}
@@ -861,7 +898,7 @@ export function ServicesView({
                             className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-1.5 text-[12px] font-medium text-[#111113] transition-colors hover:bg-neutral-50"
                           >
                             <KeyRound className="h-3.5 w-3.5" />
-                            API 连接
+                            {tx('API Setup', 'API 连接')}
                           </button>
                         </>
                       ) : (
@@ -871,7 +908,7 @@ export function ServicesView({
                             onClick={() => openExternalUrl(svc.ui_url || 'http://127.0.0.1:18189')}
                             className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-2.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800"
                           >
-                            打开 ComfyUI
+                            {tx('Open ComfyUI', '打开 ComfyUI')}
                             <ExternalLink className="h-3 w-3" />
                           </button>
                           <button
@@ -880,7 +917,7 @@ export function ServicesView({
                             className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-1.5 text-[12px] font-medium text-[#111113] transition-colors hover:bg-neutral-50"
                           >
                             <KeyRound className="h-3.5 w-3.5" />
-                            API 连接
+                            {tx('API Setup', 'API 连接')}
                           </button>
                           <a
                             href="/api/workflow/qwen-image"
@@ -888,7 +925,7 @@ export function ServicesView({
                             className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-1.5 text-[12px] font-medium text-[#3F434D] transition-colors hover:bg-neutral-50"
                           >
                             <Download className="h-3.5 w-3.5" />
-                            工作流
+                            {tx('Workflow', '工作流')}
                           </a>
                         </>
                       )}
@@ -904,11 +941,11 @@ export function ServicesView({
                               await apiRequest('/api/deployments/retry', {
                                 body: { id: linked.batch.id, index: linked.index },
                               });
-                              onNotify('已提交重新连接验证');
+                              onNotify(tx('Re-verify submitted', '已提交重新连接验证'));
                             })
                           }
                           className="rounded-lg p-1.5 text-[#646873] transition-colors hover:bg-neutral-100 hover:text-[#111113] disabled:opacity-40"
-                          title="重新连接并验证"
+                          title={tx('Reconnect and re-verify', '重新连接并验证')}
                         >
                           <RefreshCw className="h-3.5 w-3.5" />
                         </button>
@@ -917,16 +954,16 @@ export function ServicesView({
                         type="button"
                         disabled={busyId === `stop-${svc.id}`}
                         onClick={() => {
-                          if (!window.confirm(`确认停止服务「${svc.title}」吗？`)) return;
+                          if (!window.confirm(tx(`Stop service "${svc.title}"?`, `确认停止服务「${svc.title}」吗？`))) return;
                           void runAction(`stop-${svc.id}`, async () => {
                             await apiRequest('/api/services/stop', { body: { id: svc.id } });
-                            onNotify(`正在停止 ${svc.title}`);
+                            onNotify(tx(`Stopping ${svc.title}`, `正在停止 ${svc.title}`));
                           });
                         }}
                         className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] px-2.5 py-1.5 text-[12px] font-medium text-[#646873] transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-40"
                       >
                         <Square className="h-3 w-3 fill-current" />
-                        停止
+                        {tx('Stop', '停止')}
                       </button>
                     </div>
                   </div>
@@ -947,7 +984,7 @@ export function ServicesView({
               className="inline-flex items-center gap-1.5 text-left text-[12.5px] font-medium text-[#4A4E5A] hover:text-[#111113]"
             >
               {showArchive ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-              今日未完成记录
+              {tx("Today's Incomplete Tasks", '今日未完成记录')}
               <span className="rounded-full bg-[#F4F5F7] px-2 py-0.5 font-mono text-[11px] text-[#646873]">
                 {archiveTasks.length}
               </span>
@@ -956,7 +993,15 @@ export function ServicesView({
               type="button"
               disabled={busyId === 'clear-archive'}
               onClick={() => {
-                if (!window.confirm(`确认清空全部 ${archiveTasks.length} 条历史与未完成记录吗？`)) return;
+                if (
+                  !window.confirm(
+                    tx(
+                      `Clear all ${archiveTasks.length} incomplete and archived records?`,
+                      `确认清空全部 ${archiveTasks.length} 条历史与未完成记录吗？`,
+                    ),
+                  )
+                )
+                  return;
                 void runAction('clear-archive', async () => {
                   const ordered = [...archiveTasks].sort((a, b) => {
                     if (a.batch.id === b.batch.id) return b.index - a.index;
@@ -967,14 +1012,14 @@ export function ServicesView({
                       body: { id: item.batch.id, index: item.index },
                     });
                   }
-                  onNotify(`已清空 ${ordered.length} 条历史记录`);
+                  onNotify(tx(`Cleared ${ordered.length} records`, `已清空 ${ordered.length} 条历史记录`));
                 });
               }}
               className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-[#8A8F98] transition-colors hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
-              title="批量清除全部历史与未完成记录"
+              title={tx('Clear all archived records', '批量清除全部历史与未完成记录')}
             >
               <Trash2 className="h-3 w-3" />
-              清空历史
+              {tx('Clear History', '清空历史')}
             </button>
           </div>
 
@@ -991,14 +1036,14 @@ export function ServicesView({
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-[#111113]">{row.title || '未命名项'}</span>
-                        <span className="text-[#646873]">{row.machine_name}</span>
+                        <span className="font-medium text-[#111113]">{row.title || tx('Untitled Item', '未命名项')}</span>
+                        <span className="text-[#646873]">{tProvider(row.machine || '', row.machine_name)}</span>
                         <span
                           className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
                             isErr ? 'bg-rose-50 text-rose-700' : 'bg-neutral-100 text-[#646873]'
                           }`}
                         >
-                          {STATE_LABELS[row.state] || row.state}
+                          {stateLabel(row.state)}
                         </span>
                         {when && (
                           <span className="text-[11px] text-[#9CA0AB]">{when}</span>
@@ -1014,7 +1059,7 @@ export function ServicesView({
                           onClick={() => onOpenJobLog(row.job!)}
                           className="rounded-md border border-[#E2E5EA] px-2 py-1 text-[11.5px] text-[#4A4E5A] hover:bg-neutral-50"
                         >
-                          日志
+                          {tx('Logs', '日志')}
                         </button>
                       )}
                       {row.model && row.state !== 'invalid' && (
@@ -1024,12 +1069,12 @@ export function ServicesView({
                           onClick={() =>
                             runAction(`retry-${taskKey}`, async () => {
                               await apiRequest('/api/deployments/retry', { body: { id: batch.id, index } });
-                              onNotify(`已重新提交 ${row.title}`);
+                              onNotify(tx(`Resubmitted ${row.title}`, `已重新提交 ${row.title}`));
                             })
                           }
                           className="rounded-md border border-[#E2E5EA] px-2 py-1 text-[11.5px] font-medium text-[#111113] hover:bg-neutral-50"
                         >
-                          重试
+                          {tx('Retry', '重试')}
                         </button>
                       )}
                       <button
@@ -1041,7 +1086,7 @@ export function ServicesView({
                           })
                         }
                         className="rounded-md p-1 text-[#8A8F98] hover:bg-neutral-100 hover:text-rose-600"
-                        title="清除此条记录"
+                        title={tx('Remove record', '清除此条记录')}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>

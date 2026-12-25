@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Clock, Copy, Eye, EyeOff, Loader2, RefreshCw, ShieldCheck, Wrench, X } from 'lucide-react';
 import type { AppState, DeployedService, GatewaySettings } from '../types';
 import { apiRequest, copyToClipboard, formatDurationRemaining } from '../lib/api';
+import { useI18n } from '../lib/i18n';
 
 interface ConnectionModalProps {
   open: boolean;
@@ -55,6 +56,7 @@ export function ConnectionModal({
   onClose,
   onNotify,
 }: ConnectionModalProps) {
+  const { tx } = useI18n();
   const [data, setData] = useState<CredData | null>(null);
   const [loading, setLoading] = useState(false);
   const [tab, setTab] = useState<'fields' | 'code'>('fields');
@@ -95,7 +97,7 @@ export function ConnectionModal({
         setUseMasterKey(Boolean(res.gateway_key));
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '读取连接信息失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to load connection details', '读取连接信息失败'), 'error');
       onClose();
     } finally {
       setLoading(false);
@@ -131,15 +133,22 @@ export function ConnectionModal({
   };
 
   const rotateMaster = async () => {
-    if (!window.confirm('确认重置统一网关主密钥吗？重置后 Cherry Studio、Cursor、Claude Code 等外部客户端需同步更新密钥。')) {
+    if (
+      !window.confirm(
+        tx(
+          'Rotate the unified gateway master key? External clients (Cursor, Claude Code, Cherry Studio, etc.) will need the new key.',
+          '确认重置统一网关主密钥吗？重置后 Cherry Studio、Cursor、Claude Code 等外部客户端需同步更新密钥。',
+        ),
+      )
+    ) {
       return;
     }
     try {
       const res = await apiRequest<CredData>('/api/gateway/rotate', { method: 'POST', body: {} });
       setData(res);
-      onNotify('已轮换统一网关密钥');
+      onNotify(tx('Gateway master key rotated', '已轮换统一网关密钥'));
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '轮换失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Key rotation failed', '轮换失败'), 'error');
     }
   };
 
@@ -156,9 +165,9 @@ export function ConnectionModal({
       setData((prev) => (prev ? { ...prev, aliases: res.aliases } : prev));
       setAliasName('');
       await onRefreshState?.();
-      onNotify(`已绑定别名 ${cleanAlias} → ${cleanTarget}`);
+      onNotify(tx(`Bound alias ${cleanAlias} → ${cleanTarget}`, `已绑定别名 ${cleanAlias} → ${cleanTarget}`));
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '绑定别名失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to bind alias', '绑定别名失败'), 'error');
     } finally {
       setAliasBusy(false);
     }
@@ -173,9 +182,9 @@ export function ConnectionModal({
       );
       setData((prev) => (prev ? { ...prev, aliases: res.aliases } : prev));
       await onRefreshState?.();
-      onNotify(`已移除别名 ${alias}`);
+      onNotify(tx(`Removed alias ${alias}`, `已移除别名 ${alias}`));
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '移除别名失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to remove alias', '移除别名失败'), 'error');
     } finally {
       setAliasBusy(false);
     }
@@ -205,7 +214,11 @@ export function ConnectionModal({
           body: { ...existing, alias, enabled: !existing.enabled },
         });
         await onRefreshState?.();
-        onNotify(existing.enabled ? `已暂停「${alias}」热备接力` : `已开启「${alias}」热备接力`);
+        onNotify(
+          existing.enabled
+            ? tx(`Paused warm standby for "${alias}"`, `已暂停「${alias}」热备接力`)
+            : tx(`Enabled warm standby for "${alias}"`, `已开启「${alias}」热备接力`),
+        );
         return;
       }
       const matched = resolveAliasServices(targetCsv);
@@ -229,7 +242,13 @@ export function ConnectionModal({
         }
       }
       if (!standbyRows.length) {
-        onNotify('该别名暂无可自动重建的已部署模型，请先部署并绑定服务后再开启热备接力', 'error');
+        onNotify(
+          tx(
+            'No auto-rebuildable deployed model is bound to this alias yet. Deploy and bind a service first.',
+            '该别名暂无可自动重建的已部署模型，请先部署并绑定服务后再开启热备接力',
+          ),
+          'error',
+        );
         return;
       }
       await apiRequest('/api/gateway/handover', {
@@ -241,9 +260,9 @@ export function ConnectionModal({
         },
       });
       await onRefreshState?.();
-      onNotify(`已为「${alias}」开启到期自动热备接力`);
+      onNotify(tx(`Auto handover enabled for "${alias}"`, `已为「${alias}」开启到期自动热备接力`));
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '热备接力设置失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to configure handover', '热备接力设置失败'), 'error');
     } finally {
       setHandoverBusy('');
     }
@@ -262,7 +281,7 @@ export function ConnectionModal({
       await onRefreshState?.();
       if (toastMsg) onNotify(toastMsg);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '保存网关保护设置失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to save gateway settings', '保存网关保护设置失败'), 'error');
     } finally {
       setSavingSettings(false);
     }
@@ -282,7 +301,7 @@ export function ConnectionModal({
       setToolProbe({
         ok: false,
         supported: false,
-        detail: err instanceof Error ? err.message : '自检失败',
+        detail: err instanceof Error ? err.message : tx('Probe failed', '自检失败'),
       });
     } finally {
       setTestingTools(false);
@@ -291,20 +310,42 @@ export function ConnectionModal({
 
   const anthropicBase = baseUrl.replace(/\/v1\/?$/, '');
   const fastModelHint = gwSettings.fallback_fast || activeModel;
-  const anthropicPsSnippet = `# Windows PowerShell · Claude Code 直连（支持 /v1/messages 与 count_tokens）
+  const anthropicPsSnippet = tx(
+    `# Windows PowerShell · Claude Code direct (/v1/messages & count_tokens)
 $env:ANTHROPIC_BASE_URL="${anthropicBase}"
 $env:ANTHROPIC_AUTH_TOKEN="${activeKey}"
 $env:ANTHROPIC_MODEL="${activeModel}"
 $env:ANTHROPIC_SMALL_FAST_MODEL="${fastModelHint}"
-claude`;
-  const anthropicSnippet = `# Bash / Git Bash / macOS · Claude Code / Anthropic SDK
+claude`,
+    `# Windows PowerShell · Claude Code 直连（支持 /v1/messages 与 count_tokens）
+$env:ANTHROPIC_BASE_URL="${anthropicBase}"
+$env:ANTHROPIC_AUTH_TOKEN="${activeKey}"
+$env:ANTHROPIC_MODEL="${activeModel}"
+$env:ANTHROPIC_SMALL_FAST_MODEL="${fastModelHint}"
+claude`,
+  );
+  const anthropicSnippet = `# Bash / macOS / Linux · Claude Code / Anthropic SDK
 export ANTHROPIC_BASE_URL="${anthropicBase}"
 export ANTHROPIC_AUTH_TOKEN="${activeKey}"
 export ANTHROPIC_MODEL="${activeModel}"
 export ANTHROPIC_SMALL_FAST_MODEL="${fastModelHint}"
 claude`;
 
-  const codexSnippet = `# ~/.codex/config.toml · Codex CLI 直连 AetherHub (/v1/responses)
+  const codexSnippet = tx(
+    `# ~/.codex/config.toml · Codex CLI direct (/v1/responses)
+model_provider = "aetherhub"
+model = "${activeModel}"
+
+[model_providers.aetherhub]
+name = "AetherHub"
+base_url = "${baseUrl}"
+env_key = "AETHERHUB_API_KEY"
+wire_api = "responses"
+
+# Export the key before running:
+# PowerShell: $env:AETHERHUB_API_KEY="${activeKey}"; codex
+# Bash:       export AETHERHUB_API_KEY="${activeKey}" && codex`,
+    `# ~/.codex/config.toml · Codex CLI 直连 AetherHub (/v1/responses)
 model_provider = "aetherhub"
 model = "${activeModel}"
 
@@ -316,36 +357,67 @@ wire_api = "responses"
 
 # 运行前在终端设置密钥：
 # PowerShell: $env:AETHERHUB_API_KEY="${activeKey}"; codex
-# Bash:       export AETHERHUB_API_KEY="${activeKey}" && codex`;
+# Bash:       export AETHERHUB_API_KEY="${activeKey}" && codex`,
+  );
 
-  const agentQuickGuide = `# OpenClaw / Cline / Roo Code / OpenCode / Aider 通用配置
+  const agentQuickGuide = tx(
+    `# OpenClaw / Cline / Roo Code / OpenCode / Aider
+• Provider / API Type: OpenAI Compatible (or Anthropic Compatible)
+• Base URL: ${baseUrl} (Anthropic: ${anthropicBase})
+• API Key: ${activeKey}
+• Model ID: ${activeModel}
+
+# Aider one-liner:
+aider --openai-api-base ${baseUrl} --openai-api-key ${activeKey} --model openai/${activeModel}`,
+    `# OpenClaw / Cline / Roo Code / OpenCode / Aider 通用配置
 • Provider / API Type：OpenAI Compatible（或 Anthropic Compatible）
 • Base URL：${baseUrl}（Anthropic 协议填 ${anthropicBase}）
 • API Key：${activeKey}
 • Model ID：${activeModel}
 
 # Aider 一行启动示例：
-aider --openai-api-base ${baseUrl} --openai-api-key ${activeKey} --model openai/${activeModel}`;
+aider --openai-api-base ${baseUrl} --openai-api-key ${activeKey} --model openai/${activeModel}`,
+  );
 
-  const mcpSnippet = `# 1) Claude Code 一行注册本地算力调度 MCP（仅本机 stdio，默认拦截付费卡）：
-claude mcp add aetherhub -- python -X utf8 "<AetherHub目录>/mcp_server.py"
+  const mcpSnippet = tx(
+    `# 1) Claude Code one-line local stdio MCP (blocks paid GPUs by default):
+claude mcp add aetherhub -- aetherhub-mcp --url "${anthropicBase}"
 
-# 2) Cursor / Codex / Antigravity 通用 mcpServers 配置：
+# 2) Cursor / Codex / Meta Muse / Antigravity mcpServers config:
 {
   "mcpServers": {
     "aetherhub": {
-      "command": "python",
-      "args": ["-X", "utf8", "<AetherHub目录>/mcp_server.py"],
-      "env": { "AETHERHUB_URL": "${anthropicBase}" }
+      "command": "aetherhub-mcp",
+      "args": ["--url", "${anthropicBase}"]
     }
   }
-}`;
+}`,
+    `# 1) Claude Code 一行注册本地算力调度 MCP（仅本机 stdio，默认拦截付费卡）：
+claude mcp add aetherhub -- aetherhub-mcp --url "${anthropicBase}"
 
-  const clientQuickGuide = `Cherry Studio / Cursor / Claude Code / Open WebUI：
+# 2) Cursor / Codex / Meta Muse / Antigravity 通用 mcpServers 配置：
+{
+  "mcpServers": {
+    "aetherhub": {
+      "command": "aetherhub-mcp",
+      "args": ["--url", "${anthropicBase}"]
+    }
+  }
+}`,
+  );
+
+  const clientQuickGuide = tx(
+    `Cherry Studio / Cursor / Claude Code / Open WebUI:
+• API Type: OpenAI Compatible
+• Base URL: ${baseUrl}
+• API Key: ${activeKey}
+• Model ID: ${activeModel}`,
+    `Cherry Studio / Cursor / Claude Code / Open WebUI：
 • 接口类型：OpenAI Compatible
 • API 地址（Base URL）：${baseUrl}
 • API 密钥：${activeKey}
-• 模型 ID：${activeModel}`;
+• 模型 ID：${activeModel}`,
+  );
 
   const curlSnippet = `curl ${baseUrl}/chat/completions \\
   -H "Authorization: Bearer ${activeKey}" \\
@@ -367,7 +439,7 @@ resp = client.chat.completions.create(
 )
 print(resp.choices[0].message.content)`;
 
-  const imageSnippet = `# 文生图 / 参考图生图（支持 Ideogram 4.6 & ComfyUI）
+  const imageSnippet = `# Text-to-Image / Image Edit (Ideogram 4.6 & ComfyUI)
 img = client.images.generate(
     model="${activeVisualModel}",
     prompt="Minimalist isometric AI server rack, clean studio lighting",
@@ -388,7 +460,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
               OpenAI / Anthropic Unified Gateway
             </p>
             <h2 className="mt-0.5 text-[15px] font-semibold text-[#111113]">
-              {mode === 'gateway' ? 'AetherHub 统一网关' : title || '模型连接信息'}
+              {mode === 'gateway' ? tx('AetherHub Unified Gateway', 'AetherHub 统一网关') : title || tx('Model Connection', '模型连接信息')}
             </h2>
           </div>
           <button
@@ -402,7 +474,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
 
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
           {loading || !data ? (
-            <div className="py-8 text-center text-[13px] text-[#646873]">正在读取密钥…</div>
+            <div className="py-8 text-center text-[13px] text-[#646873]">{tx('Loading credentials…', '正在读取密钥…')}</div>
           ) : (
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
@@ -414,7 +486,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                       tab === 'fields' ? 'bg-white text-[#111113] shadow-xs' : 'text-[#646873]'
                     }`}
                   >
-                    客户端配置
+                    {tx('Client Setup', '客户端配置')}
                   </button>
                   <button
                     type="button"
@@ -423,7 +495,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                       tab === 'code' ? 'bg-white text-[#111113] shadow-xs' : 'text-[#646873]'
                     }`}
                   >
-                    代码调用
+                    {tx('Code Snippets', '代码调用')}
                   </button>
                 </div>
 
@@ -436,7 +508,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                         !useMasterKey ? 'bg-[#111113] text-white' : 'text-[#646873]'
                       }`}
                     >
-                      单模型密钥
+                      {tx('Model Key', '单模型密钥')}
                     </button>
                     <button
                       type="button"
@@ -445,7 +517,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                         useMasterKey ? 'bg-[#111113] text-white' : 'text-[#646873]'
                       }`}
                     >
-                      统一网关密钥
+                      {tx('Gateway Master Key', '统一网关密钥')}
                     </button>
                   </div>
                 )}
@@ -462,7 +534,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                         className="inline-flex items-center gap-1 text-[12px] font-medium text-[#111113] hover:opacity-70"
                       >
                         {copiedField === 'url' ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                        {copiedField === 'url' ? '已复制' : '复制'}
+                        {copiedField === 'url' ? tx('Copied', '已复制') : tx('Copy', '复制')}
                       </button>
                     </div>
                     <code className="mt-1 block break-all text-[13px] text-[#111113]">{baseUrl}</code>
@@ -478,7 +550,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                           className="inline-flex items-center gap-1 text-[12px] font-medium text-[#111113] hover:opacity-70"
                         >
                           {copiedField === 'model' ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                          {copiedField === 'model' ? '已复制' : '复制'}
+                          {copiedField === 'model' ? tx('Copied', '已复制') : tx('Copy', '复制')}
                         </button>
                       </div>
                       <code className="mt-1 block break-all text-[13px] text-[#111113]">{data.model}</code>
@@ -488,14 +560,16 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                   <div className="rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] p-3">
                     <div className="flex items-center justify-between">
                       <span className="text-[11.5px] font-medium text-[#646873]">
-                        {useMasterKey ? 'API Key（统一网关 · 可调全部已部署模型）' : 'API Key（仅限当前模型）'}
+                        {useMasterKey
+                          ? tx('API Key (Unified Gateway · accesses all deployed models)', 'API Key（统一网关 · 可调全部已部署模型）')
+                          : tx('API Key (Scoped to this model only)', 'API Key（仅限当前模型）')}
                       </span>
                       <div className="flex items-center gap-2.5">
                         <button
                           type="button"
                           onClick={() => setShowKey((v) => !v)}
                           className="text-[#646873] hover:text-[#111113]"
-                          title={showKey ? '隐藏' : '显示'}
+                          title={showKey ? tx('Hide', '隐藏') : tx('Show', '显示')}
                         >
                           {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                         </button>
@@ -505,7 +579,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                           className="inline-flex items-center gap-1 text-[12px] font-medium text-[#111113] hover:opacity-70"
                         >
                           {copiedField === 'key' ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                          {copiedField === 'key' ? '已复制' : '复制'}
+                          {copiedField === 'key' ? tx('Copied', '已复制') : tx('Copy', '复制')}
                         </button>
                       </div>
                     </div>
@@ -516,7 +590,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
 
                   {mode === 'service' && (
                     <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] px-3 py-2.5 text-[12px]">
-                      <span className="text-[#4A4E5A]">验证该模型是否支持 Agent 工具调用</span>
+                      <span className="text-[#4A4E5A]">{tx('Verify Agent Tool Calling compatibility', '验证该模型是否支持 Agent 工具调用')}</span>
                       <button
                         type="button"
                         disabled={testingTools}
@@ -524,7 +598,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                         className="inline-flex items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#111113] transition hover:border-[#111113] disabled:opacity-45"
                       >
                         {testingTools ? <Loader2 className="h-3 w-3 animate-spin" /> : <Wrench className="h-3 w-3" />}
-                        {testingTools ? '测试中…' : '测试 Tool Calling'}
+                        {testingTools ? tx('Testing…', '测试中…') : tx('Test Tool Calling', '测试 Tool Calling')}
                       </button>
                       {toolProbe && (
                         <div
@@ -536,7 +610,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                         >
                           {toolProbe.supported ? '✓ ' : '⚠ '}
                           {toolProbe.detail}
-                          {toolProbe.latency_ms ? `（${toolProbe.latency_ms}ms）` : ''}
+                          {toolProbe.latency_ms ? ` (${toolProbe.latency_ms}ms)` : ''}
                         </div>
                       )}
                     </div>
@@ -545,14 +619,14 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                   {mode === 'gateway' && (
                     <div className="space-y-3 pt-1">
                       <div className="flex items-center justify-between text-[12px] text-[#646873]">
-                        <span>兼容 OpenAI (/v1/chat & /v1/responses) 与 Anthropic (/v1/messages)</span>
+                        <span>{tx('Compatible with OpenAI (/v1/chat & /v1/responses) and Anthropic (/v1/messages)', '兼容 OpenAI (/v1/chat & /v1/responses) 与 Anthropic (/v1/messages)')}</span>
                         <button
                           type="button"
                           onClick={rotateMaster}
                           className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-medium text-[#3F434D] hover:bg-neutral-100"
                         >
                           <RefreshCw className="h-3 w-3" />
-                          重置密钥
+                          {tx('Rotate Key', '重置密钥')}
                         </button>
                       </div>
 
@@ -572,17 +646,17 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                 ) : (
                                   <ChevronRight className="h-3.5 w-3.5 text-[#8A8F98]" />
                                 )}
-                                智能路由别名与热备接力
+                                {tx('Smart Routing Aliases & Warm Handover', '智能路由别名与热备接力')}
                                 {aliasEntries.length > 0 ? (
                                   <span className="rounded-full bg-white px-1.5 py-0.2 font-mono text-[10.5px] text-[#3F434D] ring-1 ring-[#E6E8EC]">
                                     {aliasEntries.length}
                                   </span>
                                 ) : (
-                                  <span className="font-normal text-[#8A8F98]">（可选）</span>
+                                  <span className="font-normal text-[#8A8F98]">{tx('(optional)', '（可选）')}</span>
                                 )}
                               </span>
                               {!showAliasBody && (
-                                <span className="text-[11px] text-[#8A8F98]">多节点自动回退</span>
+                                <span className="text-[11px] text-[#8A8F98]">{tx('Multi-node failover', '多节点自动回退')}</span>
                               )}
                             </button>
                             {showAliasBody && (
@@ -592,7 +666,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                     type="text"
                                     value={aliasName}
                                     onChange={(e) => setAliasName(e.target.value)}
-                                    placeholder="如 llm-main / img-studio"
+                                    placeholder={tx('e.g. llm-main / img-studio', '如 llm-main / img-studio')}
                                     className="w-36 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1 text-[12px] text-[#111113] outline-none focus:border-[#111113]"
                                   />
                                   <input
@@ -600,7 +674,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                     list="ah-alias-targets"
                                     value={aliasTarget}
                                     onChange={(e) => setAliasTarget(e.target.value)}
-                                    placeholder={allModels[0]?.model || '模型 ID（多个用逗号分隔）'}
+                                    placeholder={allModels[0]?.model || tx('Model IDs (comma-separated)', '模型 ID（多个用逗号分隔）')}
                                     className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1 text-[12px] text-[#111113] outline-none focus:border-[#111113]"
                                   />
                                   <datalist id="ah-alias-targets">
@@ -616,7 +690,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                     onClick={() => void saveAlias()}
                                     className="rounded-lg bg-[#111113] px-2.5 py-1 text-[12px] font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
                                   >
-                                    绑定
+                                    {tx('Bind', '绑定')}
                                   </button>
                                 </div>
                                 {aliasEntries.length > 0 && (
@@ -670,7 +744,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                     type="button"
                                     onClick={() => void copy(`alias-${k}`, k)}
                                     className={`inline-flex min-w-0 items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors ${chipClass}`}
-                                    title={`点击复制别名 ${k}（目标：${v}）`}
+                                    title={tx(`Click to copy alias ${k} (target: ${v})`, `点击复制别名 ${k}（目标：${v}）`)}
                                   >
                                     <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
                                     <span className="font-semibold">{k}</span>
@@ -696,17 +770,17 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                             ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
                                             : 'border-[#E2E5EA] bg-[#FAFAFA] text-[#4A4E5A] hover:border-[#111113] hover:text-[#111113]'
                                       }`}
-                                      title="临近云端租期或节点降级时自动拉起备用节点并平滑切换"
+                                      title={tx('Spin up a warm standby and seamlessly switch before cloud expiry or degradation', '临近云端租期或节点降级时自动拉起备用节点并平滑切换')}
                                     >
                                       <ShieldCheck className="h-3 w-3" />
-                                      {activeHo ? '接力中' : policy?.enabled ? '热备开' : '热备接力'}
+                                      {activeHo ? tx('Switching', '接力中') : policy?.enabled ? tx('Standby On', '热备开') : tx('Standby', '热备接力')}
                                     </button>
                                     <button
                                       type="button"
                                       disabled={aliasBusy}
                                       onClick={() => void removeAlias(k)}
                                       className="rounded p-0.5 text-[#8A8F98] hover:bg-rose-50 hover:text-rose-600"
-                                      title="删除别名"
+                                      title={tx('Delete alias', '删除别名')}
                                     >
                                       <X className="h-3 w-3" />
                                     </button>
@@ -735,20 +809,20 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                             ) : (
                               <ChevronRight className="h-3.5 w-3.5 text-[#8A8F98]" />
                             )}
-                            Agent 兼容与防爆上下文
+                            {tx('Agent Compatibility & Context-Overflow Guard', 'Agent 兼容与防爆上下文')}
                           </span>
                           <span className="inline-flex items-center gap-1.5 text-[11px] text-[#646873]">
                             {gwSettings.fallback_enabled && (
                               <span className="rounded bg-emerald-50 px-1.5 py-0.2 font-medium text-emerald-700">
-                                兜底开
+                                {tx('Fallback On', '兜底开')}
                               </span>
                             )}
                             <span className="rounded bg-white px-1.5 py-0.2 text-[#4A4E5A] ring-1 ring-[#E6E8EC]">
                               {gwSettings.context_guard_mode === 'safe'
-                                ? '防爆开'
+                                ? tx('Guard On', '防爆开')
                                 : gwSettings.context_guard_mode === 'clamp_only'
-                                  ? '仅限流'
-                                  : '已关闭'}
+                                  ? tx('Clamp Only', '仅限流')
+                                  : tx('Off', '已关闭')}
                             </span>
                           </span>
                         </button>
@@ -757,9 +831,9 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                           <div className="mt-3 space-y-3 border-t border-[#ECEEF2] pt-3 text-[12px]">
                             <div className="flex items-start justify-between gap-3">
                               <div>
-                                <div className="font-medium text-[#111113]">未知模型自动兜底</div>
+                                <div className="font-medium text-[#111113]">{tx('Unknown Model Fallback', '未知模型自动兜底')}</div>
                                 <div className="mt-0.5 text-[11px] text-[#646873]">
-                                  拦截 Claude Code 后台 haiku/sonnet 或 Codex 默认模型名，避免 404
+                                  {tx('Intercepts Claude Code haiku/sonnet or default Codex model names to prevent 404s', '拦截 Claude Code 后台 haiku/sonnet 或 Codex 默认模型名，避免 404')}
                                 </div>
                               </div>
                               <button
@@ -768,7 +842,9 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                 onClick={() =>
                                   void saveGatewaySettings(
                                     { fallback_enabled: !gwSettings.fallback_enabled },
-                                    !gwSettings.fallback_enabled ? '已开启未知模型自动兜底' : '已关闭未知模型自动兜底',
+                                    !gwSettings.fallback_enabled
+                                      ? tx('Enabled unknown model fallback', '已开启未知模型自动兜底')
+                                      : tx('Disabled unknown model fallback', '已关闭未知模型自动兜底'),
                                   )
                                 }
                                 className={`shrink-0 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition ${
@@ -777,33 +853,33 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                     : 'border-[#DCDFE5] bg-white text-[#4A4E5A] hover:border-[#111113]'
                                 }`}
                               >
-                                {gwSettings.fallback_enabled ? '已开启' : '未开启'}
+                                {gwSettings.fallback_enabled ? tx('Enabled', '已开启') : tx('Off', '未开启')}
                               </button>
                             </div>
 
                             {gwSettings.fallback_enabled && (
                               <div className="grid grid-cols-2 gap-2">
                                 <label className="space-y-1">
-                                  <span className="text-[11px] text-[#646873]">主力默认模型/别名（可选）</span>
+                                  <span className="text-[11px] text-[#646873]">{tx('Primary Fallback Model / Alias (optional)', '主力默认模型/别名（可选）')}</span>
                                   <input
                                     type="text"
                                     list="ah-alias-targets"
                                     value={gwSettings.fallback_main}
                                     onChange={(e) => setGwSettings((s) => ({ ...s, fallback_main: e.target.value }))}
                                     onBlur={() => void saveGatewaySettings({ fallback_main: gwSettings.fallback_main })}
-                                    placeholder="留空自动选在线模型"
+                                    placeholder={tx('Auto-pick live model if blank', '留空自动选在线模型')}
                                     className="w-full rounded-lg border border-[#DCDFE5] bg-white px-2 py-1 text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
                                   />
                                 </label>
                                 <label className="space-y-1">
-                                  <span className="text-[11px] text-[#646873]">轻量快模型（匹配 haiku/mini）</span>
+                                  <span className="text-[11px] text-[#646873]">{tx('Fast Model (matches haiku/mini)', '轻量快模型（匹配 haiku/mini）')}</span>
                                   <input
                                     type="text"
                                     list="ah-alias-targets"
                                     value={gwSettings.fallback_fast}
                                     onChange={(e) => setGwSettings((s) => ({ ...s, fallback_fast: e.target.value }))}
                                     onBlur={() => void saveGatewaySettings({ fallback_fast: gwSettings.fallback_fast })}
-                                    placeholder="留空复用主力模型"
+                                    placeholder={tx('Reuse primary model if blank', '留空复用主力模型')}
                                     className="w-full rounded-lg border border-[#DCDFE5] bg-white px-2 py-1 text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
                                   />
                                 </label>
@@ -812,13 +888,13 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
 
                             <div className="space-y-1.5">
                               <div className="flex items-center justify-between gap-2">
-                                <span className="font-medium text-[#111113]">上下文防爆保护</span>
+                                <span className="font-medium text-[#111113]">{tx('Context-Overflow Guard', '上下文防爆保护')}</span>
                                 <div className="inline-flex rounded-lg border border-[#E2E5EA] bg-white p-0.5 text-[11px]">
                                   {(
                                     [
-                                      ['safe', '标准防爆'],
-                                      ['clamp_only', '仅钳位'],
-                                      ['off', '关闭'],
+                                      ['safe', tx('Standard', '标准防爆')],
+                                      ['clamp_only', tx('Clamp Only', '仅钳位')],
+                                      ['off', tx('Off', '关闭')],
                                     ] as Array<[GatewaySettings['context_guard_mode'], string]>
                                   ).map(([modeKey, label]) => (
                                     <button
@@ -828,7 +904,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                       onClick={() =>
                                         void saveGatewaySettings(
                                           { context_guard_mode: modeKey },
-                                          `上下文防爆已切换为「${label}」`,
+                                          tx(`Context guard set to "${label}"`, `上下文防爆已切换为「${label}」`),
                                         )
                                       }
                                       className={`rounded-md px-2 py-0.5 font-medium transition ${
@@ -843,7 +919,10 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                 </div>
                               </div>
                               <p className="text-[11px] leading-relaxed text-[#646873]">
-                                自动钳位过高 max_tokens；超 85% 窗口时批量清理旧思考与历史大工具输出（成对保工具链、保 KV 缓存）。
+                                {tx(
+                                  'Clamps excessive max_tokens and batch-prunes old reasoning & large tool outputs past 85% context (preserving active tool pairs and KV cache).',
+                                  '自动钳位过高 max_tokens；超 85% 窗口时批量清理旧思考与历史大工具输出（成对保工具链、保 KV 缓存）。',
+                                )}
                               </p>
                             </div>
 
@@ -859,7 +938,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                     }
                                     className="rounded border-[#C8CCD4] accent-[#111113]"
                                   />
-                                  复读死循环熔断
+                                  {tx('Repetition Loop Breaker', '复读死循环熔断')}
                                 </label>
                                 <label className="inline-flex cursor-pointer items-center gap-1.5">
                                   <input
@@ -871,7 +950,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                     }
                                     className="rounded border-[#C8CCD4] accent-[#111113]"
                                   />
-                                  超压精简工具描述
+                                  {tx('Compact Tool Schemas Under Pressure', '超压精简工具描述')}
                                 </label>
                               </div>
 
@@ -887,7 +966,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                   ) : (
                                     <Wrench className="h-3 w-3" />
                                   )}
-                                  {testingTools ? '自检中…' : '测试 Tool Calling'}
+                                  {testingTools ? tx('Testing…', '自检中…') : tx('Test Tool Calling', '测试 Tool Calling')}
                                 </button>
                               )}
                             </div>
@@ -903,7 +982,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                 {toolProbe.supported ? '✓ ' : '⚠ '}
                                 {toolProbe.model ? `[${toolProbe.model}] ` : ''}
                                 {toolProbe.detail}
-                                {toolProbe.latency_ms ? `（${toolProbe.latency_ms}ms）` : ''}
+                                {toolProbe.latency_ms ? ` (${toolProbe.latency_ms}ms)` : ''}
                               </div>
                             )}
                           </div>
@@ -916,8 +995,8 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                 (() => {
                   const codeSpec: Record<CodeTab, { label: string; title: string; snippet: string }> = {
                     client: {
-                      label: '客户端',
-                      title: 'Cherry Studio / Cursor / Open WebUI 一键配置',
+                      label: tx('Clients', '客户端'),
+                      title: tx('Cherry Studio / Cursor / Open WebUI Quick Setup', 'Cherry Studio / Cursor / Open WebUI 一键配置'),
                       snippet: clientQuickGuide,
                     },
                     claude: {
@@ -930,17 +1009,17 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                     },
                     codex: {
                       label: 'Codex CLI',
-                      title: 'OpenAI Codex CLI · /v1/responses 直连配置',
+                      title: tx('OpenAI Codex CLI · /v1/responses Direct Config', 'OpenAI Codex CLI · /v1/responses 直连配置'),
                       snippet: codexSnippet,
                     },
                     agent: {
                       label: 'OpenClaw',
-                      title: 'OpenClaw / Cline / Roo Code / Aider 接入指南',
+                      title: tx('OpenClaw / Cline / Roo Code / Aider Setup', 'OpenClaw / Cline / Roo Code / Aider 接入指南'),
                       snippet: agentQuickGuide,
                     },
                     mcp: {
                       label: 'MCP',
-                      title: '本地 stdio MCP · 让 Agent 按需启停算力（零密钥回显）',
+                      title: tx('Local Stdio MCP · Agent Compute Orchestration (Zero Secret Echo)', '本地 stdio MCP · 让 Agent 按需启停算力（零密钥回显）'),
                       snippet: mcpSnippet,
                     },
                     python: {
@@ -1015,7 +1094,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                               ) : (
                                 <Copy className="h-3.5 w-3.5" />
                               )}
-                              {copiedField === `code-${codeTab}-${claudeShell}` ? '已复制' : '复制'}
+                              {copiedField === `code-${codeTab}-${claudeShell}` ? tx('Copied', '已复制') : tx('Copy', '复制')}
                             </button>
                           </div>
                         </div>

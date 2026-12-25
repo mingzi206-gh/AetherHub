@@ -28,11 +28,12 @@ import {
   deleteServerThread,
   exportThreadMarkdown,
   fetchServerThreads,
+  getSystemPresets,
   loadThreads,
   saveThreads,
   syncThreadToServer,
-  SYSTEM_PRESETS,
 } from '../lib/chatStore';
+import { useI18n } from '../lib/i18n';
 import { MarkdownContent } from './MarkdownContent';
 
 interface ChatWorkspaceProps {
@@ -64,6 +65,8 @@ export function ChatWorkspace({
   onOpenDeploy,
   onNotify,
 }: ChatWorkspaceProps) {
+  const { locale, tx } = useI18n();
+  const systemPresets = useMemo(() => getSystemPresets(locale), [locale]);
   const languageServices = useMemo(
     () => services.filter((s) => s.kind === 'language' && s.status === 'ready'),
     [services],
@@ -218,7 +221,7 @@ export function ChatWorkspace({
   };
 
   const handleDeleteThread = (id: string) => {
-    if (!window.confirm('确认删除这条历史对话吗？')) return;
+    if (!window.confirm(tx('Delete this conversation thread?', '确认删除这条历史对话吗？'))) return;
     if (id === activeThreadId && streaming) {
       abortRef.current?.abort();
       setStreaming(false);
@@ -253,15 +256,16 @@ export function ChatWorkspace({
     const controller = new AbortController();
     abortRef.current = controller;
 
-    const firstUser = history.find((m) => m.role === 'user')?.content || '新对话';
-    const derivedTitle = firstUser.replace(/\s+/g, ' ').trim().slice(0, 22) || '新对话';
+    const defaultTitle = tx('New Chat', '新对话');
+    const firstUser = history.find((m) => m.role === 'user')?.content || defaultTitle;
+    const derivedTitle = firstUser.replace(/\s+/g, ' ').trim().slice(0, 28) || defaultTitle;
 
     setThreads((prev) =>
       prev.map((t) =>
         t.id === threadId
           ? {
               ...t,
-              title: t.messages.length === 0 || t.title === '新对话' ? derivedTitle : t.title,
+              title: t.messages.length === 0 || t.title === '新对话' || t.title === 'New Chat' ? derivedTitle : t.title,
               serviceId: activeService.id,
               updatedAt: Date.now(),
               messages: [...history, { role: 'assistant', content: '', reasoning: '' }],
@@ -364,7 +368,7 @@ export function ChatWorkspace({
               if (currentEvent === 'metrics') {
                 metrics = parsed;
               } else if (currentEvent === 'error') {
-                setError(parsed.error || '生成中断');
+                setError(parsed.error || tx('Generation interrupted', '生成中断'));
               } else {
                 const deltaObj = parsed?.choices?.[0]?.delta || {};
                 const deltaReason = deltaObj.reasoning_content || deltaObj.reasoning;
@@ -390,7 +394,7 @@ export function ChatWorkspace({
           setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, messages: history } : t)));
         }
       } else {
-        setError(err instanceof Error ? err.message : '对话请求失败');
+        setError(err instanceof Error ? err.message : tx('Chat request failed', '对话请求失败'));
         setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, messages: history } : t)));
       }
     } finally {
@@ -404,7 +408,7 @@ export function ChatWorkspace({
     if (!arr.length) return;
     for (const file of arr.slice(0, 4)) {
       if (file.size > 4 * 1024 * 1024) {
-        onNotify?.('单张图片需小于 4 MB', 'error');
+        onNotify?.(tx('Each image must be smaller than 4 MB', '单张图片需小于 4 MB'), 'error');
         continue;
       }
       const reader = new FileReader();
@@ -429,7 +433,7 @@ export function ChatWorkspace({
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-    onNotify?.('已导出 Markdown 对话记录');
+    onNotify?.(tx('Exported conversation as Markdown', '已导出 Markdown 对话记录'));
   };
 
   const handleSend = async () => {
@@ -443,7 +447,7 @@ export function ChatWorkspace({
     }
     const userMsg: ChatMessage = {
       role: 'user',
-      content: text || '请描述这张图片',
+      content: text || tx('Please describe this image', '请描述这张图片'),
       ...(pendingImages.length > 0 ? { images: [...pendingImages] } : {}),
     };
     const nextHistory: ChatMessage[] = [...thread.messages, userMsg];
@@ -465,7 +469,7 @@ export function ChatWorkspace({
   const handleCopyMsg = async (idx: number, text: string) => {
     if (await copyToClipboard(text)) {
       setCopiedIdx(idx);
-      onNotify?.('已复制消息内容');
+      onNotify?.(tx('Copied message', '已复制消息内容'));
       setTimeout(() => setCopiedIdx(null), 1500);
     }
   };
@@ -480,9 +484,12 @@ export function ChatWorkspace({
         <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#111113] text-white">
           <Zap className="h-5 w-5" />
         </div>
-        <h2 className="text-[16px] font-semibold text-[#111113]">暂无运行中的文字模型</h2>
+        <h2 className="text-[16px] font-semibold text-[#111113]">{tx('No active text model yet', '暂无运行中的文字模型')}</h2>
         <p className="mt-1.5 text-[13px] text-[#646873]">
-          部署任意文字模型后，即可通过统一网关接入外部客户端，或直接在这里试聊验证
+          {tx(
+            'Deploy any language model to connect external clients via the unified gateway or test it right here.',
+            '部署任意文字模型后，即可通过统一网关接入外部客户端，或直接在这里试聊验证',
+          )}
         </p>
         {onOpenDeploy && (
           <button
@@ -490,7 +497,7 @@ export function ChatWorkspace({
             onClick={onOpenDeploy}
             className="mt-5 rounded-lg bg-[#111113] px-4 py-2 text-[13px] font-medium text-white hover:bg-neutral-800"
           >
-            去部署模型
+            {tx('Deploy a Model', '去部署模型')}
           </button>
         )}
       </div>
@@ -507,15 +514,15 @@ export function ChatWorkspace({
       {sidebarOpen && (
         <aside className="flex w-[228px] shrink-0 flex-col border-r border-[#ECEEF2] bg-[#F8F9FB]">
           <div className="flex items-center justify-between border-b border-[#ECEEF2] px-3 py-2.5">
-            <span className="text-[12px] font-semibold text-[#3F434D]">历史会话 ({threads.length})</span>
+            <span className="text-[12px] font-semibold text-[#3F434D]">{tx(`History (${threads.length})`, `历史会话 (${threads.length})`)}</span>
             <button
               type="button"
               onClick={handleNewThread}
               className="inline-flex items-center gap-1 rounded-md bg-[#111113] px-2 py-1 text-[11px] font-medium text-white transition hover:bg-neutral-800"
-              title="新建对话"
+              title={tx('New Chat', '新建对话')}
             >
               <MessageSquarePlus className="h-3 w-3" />
-              新对话
+              {tx('New', '新对话')}
             </button>
           </div>
           <div className="flex-1 space-y-0.5 overflow-y-auto p-2">
@@ -540,8 +547,8 @@ export function ChatWorkspace({
                   }`}
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="truncate">{t.title}</div>
-                    <div className="mt-0.5 font-mono text-[10px] text-[#8A8F98]">{t.messages.length} 条消息</div>
+                    <div className="truncate">{t.title === '新对话' ? tx('New Chat', '新对话') : t.title}</div>
+                    <div className="mt-0.5 font-mono text-[10px] text-[#8A8F98]">{tx(`${t.messages.length} msgs`, `${t.messages.length} 条消息`)}</div>
                   </div>
                   <button
                     type="button"
@@ -550,7 +557,7 @@ export function ChatWorkspace({
                       handleDeleteThread(t.id);
                     }}
                     className="rounded p-1 text-[#9CA0AB] opacity-0 transition hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100"
-                    title="删除会话"
+                    title={tx('Delete conversation', '删除会话')}
                   >
                     <Trash2 className="h-3 w-3" />
                   </button>
@@ -572,7 +579,7 @@ export function ChatWorkspace({
               className={`rounded-lg p-1.5 transition ${
                 sidebarOpen ? 'bg-[#F2F3F5] text-[#111113]' : 'text-[#646873] hover:bg-neutral-100 hover:text-[#111113]'
               }`}
-              title={sidebarOpen ? '收起历史会话栏' : '展开历史会话栏'}
+              title={sidebarOpen ? tx('Hide history sidebar', '收起历史会话栏') : tx('Show history sidebar', '展开历史会话栏')}
             >
               <PanelLeft className="h-4 w-4" />
             </button>
@@ -587,7 +594,7 @@ export function ChatWorkspace({
                       return (
                         <span
                           className={`h-2 w-2 shrink-0 rounded-full ${offline ? 'bg-rose-500' : 'bg-emerald-500'}`}
-                          title={probe?.label || '在线'}
+                          title={probe?.label || tx('Online', '在线')}
                         />
                       );
                     })()}
@@ -600,7 +607,7 @@ export function ChatWorkspace({
                       >
                         {languageServices.map((svc) => {
                           const probe = healthServices?.[svc.id];
-                          const tag = probe && probe.ready === false ? ' [失联]' : '';
+                          const tag = probe && probe.ready === false ? tx(' [Offline]', ' [失联]') : '';
                           return (
                             <option key={svc.id} value={svc.id}>
                               {svc.title}{tag}
@@ -625,12 +632,12 @@ export function ChatWorkspace({
                 ) : (
                   <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[#646873]">
                     <span className="h-2 w-2 rounded-full bg-neutral-300" />
-                    只读历史模式（当前无在线模型）
+                    {tx('Read-only history (no online model)', '只读历史模式（当前无在线模型）')}
                   </span>
                 )}
               </div>
               <p className="truncate font-mono text-[10.5px] text-[#8A8F98]">
-                {activeService ? activeService.client_model_id || activeService.id : '部署任意文字模型后即可继续对话'}
+                {activeService ? activeService.client_model_id || activeService.id : tx('Deploy a text model to resume chatting', '部署任意文字模型后即可继续对话')}
               </p>
             </div>
           </div>
@@ -646,10 +653,10 @@ export function ChatWorkspace({
                   ? 'border-amber-300 bg-amber-50 text-amber-800'
                   : 'border-[#E2E5EA] bg-white text-[#555966] hover:bg-neutral-50'
               }`}
-              title={activeService ? '切换深度思考模式（支持 Qwen / DeepSeek 等推理模型）' : '部署在线文字模型后可用'}
+              title={activeService ? tx('Toggle reasoning / thinking mode (Qwen, DeepSeek, etc.)', '切换深度思考模式（支持 Qwen / DeepSeek 等推理模型）') : tx('Deploy an online model first', '部署在线文字模型后可用')}
             >
               <Brain className="h-3.5 w-3.5" />
-              深度思考 {settings.enableThinking ? '开' : '关'}
+              {tx(`Thinking ${settings.enableThinking ? 'On' : 'Off'}`, `深度思考 ${settings.enableThinking ? '开' : '关'}`)}
             </button>
 
             <button
@@ -660,10 +667,10 @@ export function ChatWorkspace({
                   ? 'border-[#111113] bg-[#111113] text-white'
                   : 'border-[#E2E5EA] bg-white text-[#555966] hover:border-[#111113] hover:text-[#111113]'
               }`}
-              title="系统提示词与采样参数"
+              title={tx('System prompt and sampling parameters', '系统提示词与采样参数')}
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span>参数</span>
+              <span>{tx('Params', '参数')}</span>
             </button>
 
             <button
@@ -671,20 +678,20 @@ export function ChatWorkspace({
               onClick={handleExportMarkdown}
               disabled={!activeThread || activeThread.messages.length === 0}
               className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2 py-1 text-[11.5px] font-medium text-[#555966] transition hover:border-[#111113] hover:text-[#111113] disabled:cursor-not-allowed disabled:opacity-35"
-              title="导出对话为 Markdown"
+              title={tx('Export conversation as Markdown', '导出对话为 Markdown')}
             >
               <Download className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">导出</span>
+              <span className="hidden sm:inline">{tx('Export', '导出')}</span>
             </button>
 
             <button
               type="button"
               onClick={handleNewThread}
               className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2 py-1 text-[11.5px] font-medium text-[#555966] transition hover:border-[#111113] hover:text-[#111113]"
-              title="新建对话"
+              title={tx('New Chat', '新建对话')}
             >
               <MessageSquarePlus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">新对话</span>
+              <span className="hidden sm:inline">{tx('New Chat', '新对话')}</span>
             </button>
 
             {mode === 'drawer' && onToggleWideDrawer && (
@@ -692,7 +699,7 @@ export function ChatWorkspace({
                 type="button"
                 onClick={onToggleWideDrawer}
                 className="rounded-lg p-1.5 text-[#646873] transition hover:bg-neutral-100 hover:text-[#111113]"
-                title={wideDrawer ? '恢复标准抽屉宽度' : '加宽对话抽屉'}
+                title={wideDrawer ? tx('Standard drawer width', '恢复标准抽屉宽度') : tx('Widen drawer', '加宽对话抽屉')}
               >
                 {wideDrawer ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
               </button>
@@ -703,9 +710,9 @@ export function ChatWorkspace({
                 type="button"
                 onClick={() => onExpandToWorkspace(activeService.id, activeThreadId)}
                 className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:bg-neutral-800"
-                title="进入全屏快速试聊继续当前会话"
+                title={tx('Open full-screen chat workspace', '进入全屏快速试聊继续当前会话')}
               >
-                全屏试聊
+                {tx('Full Screen', '全屏试聊')}
               </button>
             )}
 
@@ -714,7 +721,7 @@ export function ChatWorkspace({
                 type="button"
                 onClick={onCloseDrawer}
                 className="rounded-lg p-1.5 text-[#646873] hover:bg-neutral-100 hover:text-[#111113]"
-                title="关闭抽屉"
+                title={tx('Close drawer', '关闭抽屉')}
               >
                 <X className="h-4 w-4" />
               </button>
@@ -727,9 +734,9 @@ export function ChatWorkspace({
           <div className="space-y-3 border-b border-[#ECEEF2] bg-[#F9FAFB] px-5 py-3.5 text-[12px]">
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-[#3F434D]">系统提示词（System Prompt）</span>
+                <span className="font-medium text-[#3F434D]">{tx('System Prompt', '系统提示词（System Prompt）')}</span>
                 <div className="flex flex-wrap items-center gap-1">
-                  {SYSTEM_PRESETS.map((p) => (
+                  {systemPresets.map((p) => (
                     <button
                       key={p.label}
                       type="button"
@@ -749,14 +756,14 @@ export function ChatWorkspace({
                 rows={2}
                 value={settings.systemPrompt}
                 onChange={(e) => updateSettings({ systemPrompt: e.target.value })}
-                placeholder="可选：设定角色、文风或约束（例如：始终用简体中文回答，先给代码再解释）"
+                placeholder={tx('Optional: set role, style, or formatting constraints', '可选：设定角色、文风或约束（例如：始终用简体中文回答，先给代码再解释）')}
                 className="w-full resize-none rounded-lg border border-[#DCDFE5] bg-white px-3 py-2 text-[12px] text-[#111113] outline-none focus:border-[#111113]"
               />
             </div>
 
             <div className="flex flex-wrap items-center gap-5">
               <label className="flex items-center gap-2">
-                <span className="text-[#555966]">温度</span>
+                <span className="text-[#555966]">{tx('Temperature', '温度')}</span>
                 <input
                   type="range"
                   min={0}
@@ -770,7 +777,7 @@ export function ChatWorkspace({
               </label>
 
               <div className="flex items-center gap-1.5">
-                <span className="text-[#555966]">单次输出上限</span>
+                <span className="text-[#555966]">{tx('Max Output Tokens', '单次输出上限')}</span>
                 {MAX_TOKEN_OPTIONS.map((tk) => (
                   <button
                     key={tk}
@@ -805,15 +812,27 @@ export function ChatWorkspace({
                 <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-2xl bg-[#111113] text-white">
                   <Zap className="h-4.5 w-4.5" />
                 </div>
-                <p className="text-[14.5px] font-semibold text-[#111113]">{activeService?.title || '快速试聊'}</p>
+                <p className="text-[14.5px] font-semibold text-[#111113]">{activeService?.title || tx('Quick Chat', '快速试聊')}</p>
                 <p className="mt-1 text-[12.5px] text-[#646873]">
-                  支持 Markdown 排版、代码块一键复制、深度思考折叠与多会话自动保存
+                  {tx(
+                    'Markdown rendering, one-click code copy, collapsible reasoning, and multi-thread history.',
+                    '支持 Markdown 排版、代码块一键复制、深度思考折叠与多会话自动保存',
+                  )}
                 </p>
                 <div className="mt-5 flex flex-wrap justify-center gap-2">
                   {[
-                    '写一个 Python 异步批量请求脚本，带超时与并发限制',
-                    '对比一下 Qwen4 MoE 架构和传统稠密模型的显存与推理特点',
-                    '帮我把一段杂乱的会议纪要整理成行动项表格',
+                    tx(
+                      'Write an async Python batch HTTP script with concurrency limits and timeouts',
+                      '写一个 Python 异步批量请求脚本，带超时与并发限制',
+                    ),
+                    tx(
+                      'Compare MoE vs dense architectures in VRAM usage and inference throughput',
+                      '对比一下 Qwen4 MoE 架构和传统稠密模型的显存与推理特点',
+                    ),
+                    tx(
+                      'Turn rough meeting notes into a clean action-item table',
+                      '帮我把一段杂乱的会议纪要整理成行动项表格',
+                    ),
                   ].map((prompt) => (
                     <button
                       key={prompt}
@@ -872,14 +891,14 @@ export function ChatWorkspace({
                         type="button"
                         onClick={() => void handleCopyMsg(idx, m.content)}
                         className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 opacity-70 transition hover:bg-black/[0.05] hover:text-[#111113] hover:opacity-100"
-                        title="复制消息"
+                        title={tx('Copy message', '复制消息')}
                       >
                         {copiedIdx === idx ? (
                           <Check className="h-3 w-3 text-emerald-600" />
                         ) : (
                           <Copy className="h-3 w-3" />
                         )}
-                        复制
+                        {tx('Copy', '复制')}
                       </button>
                     )}
                     {m.role === 'assistant' && isLast && !streaming && (
@@ -888,10 +907,10 @@ export function ChatWorkspace({
                         disabled={!activeService}
                         onClick={() => void handleRegenerate()}
                         className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 opacity-70 transition hover:bg-black/[0.05] hover:text-[#111113] hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-[#8A8F98]"
-                        title={activeService ? '重新生成' : '当前无在线模型，部署后可重新生成'}
+                        title={activeService ? tx('Regenerate response', '重新生成') : tx('Deploy an online model to regenerate', '当前无在线模型，部署后可重新生成')}
                       >
                         <RotateCcw className="h-3 w-3" />
-                        重试
+                        {tx('Retry', '重试')}
                       </button>
                     )}
                   </div>
@@ -923,7 +942,7 @@ export function ChatWorkspace({
                       type="button"
                       onClick={() => setPendingImages((prev) => prev.filter((_, i) => i !== idx))}
                       className="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-[#111113] text-white"
-                      title="移除图片"
+                      title={tx('Remove image', '移除图片')}
                     >
                       <X className="h-2.5 w-2.5" />
                     </button>
@@ -948,7 +967,7 @@ export function ChatWorkspace({
                 disabled={!activeService || streaming || pendingImages.length >= 4}
                 onClick={() => fileInputRef.current?.click()}
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-[#646873] transition-colors hover:bg-neutral-200/70 hover:text-[#111113] disabled:cursor-not-allowed disabled:opacity-35"
-                title={activeService ? '附加图片（支持视觉 / mmproj 模型，也可直接 Ctrl+V 粘贴）' : '无运行中的文字模型'}
+                title={activeService ? tx('Attach images (for vision / mmproj models, or paste via Ctrl+V)', '附加图片（支持视觉 / mmproj 模型，也可直接 Ctrl+V 粘贴）') : tx('No active text model', '无运行中的文字模型')}
               >
                 <ImagePlus className="h-4 w-4" />
               </button>
@@ -975,8 +994,8 @@ export function ChatWorkspace({
                 }}
                 placeholder={
                   activeService
-                    ? '输入消息或粘贴图片…（Enter 发送，Shift + Enter 换行）'
-                    : '当前无运行中的文字模型（仅可浏览与导出历史记录）'
+                    ? tx('Type a message or paste an image… (Enter to send, Shift+Enter for newline)', '输入消息或粘贴图片…（Enter 发送，Shift + Enter 换行）')
+                    : tx('No active text model (browse and export history only)', '当前无运行中的文字模型（仅可浏览与导出历史记录）')
                 }
                 disabled={!activeService}
                 className="max-h-[200px] flex-1 resize-none bg-transparent text-[13.5px] leading-relaxed text-[#111113] outline-none placeholder:text-[#9CA0AB]"
@@ -986,10 +1005,10 @@ export function ChatWorkspace({
                   type="button"
                   onClick={handleStop}
                   className="flex h-8 shrink-0 items-center gap-1 rounded-xl bg-rose-600 px-3 text-[12px] font-medium text-white transition hover:bg-rose-700"
-                  title="停止生成"
+                  title={tx('Stop generation', '停止生成')}
                 >
                   <Square className="h-3 w-3 fill-current" />
-                  停止
+                  {tx('Stop', '停止')}
                 </button>
               ) : !activeService && onOpenDeploy ? (
                 <button
@@ -997,7 +1016,7 @@ export function ChatWorkspace({
                   onClick={onOpenDeploy}
                   className="flex h-8 shrink-0 items-center gap-1 rounded-xl bg-[#111113] px-3 text-[12px] font-medium text-white transition hover:bg-neutral-800"
                 >
-                  去部署
+                  {tx('Deploy', '去部署')}
                 </button>
               ) : (
                 <button
@@ -1005,7 +1024,7 @@ export function ChatWorkspace({
                   onClick={() => void handleSend()}
                   disabled={!activeService || (!input.trim() && pendingImages.length === 0)}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#111113] text-white transition hover:bg-neutral-800 disabled:opacity-35"
-                  title="发送（Enter）"
+                  title={tx('Send (Enter)', '发送（Enter）')}
                 >
                   <Send className="h-3.5 w-3.5" />
                 </button>

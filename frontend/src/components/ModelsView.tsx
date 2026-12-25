@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { AppState, HfInspectFile, HfInspectResponse, ModelInfo, WebAppPreset } from '../types';
 import { apiRequest, formatContext } from '../lib/api';
+import { localizeModelDesc, localizeTag, txFor, useI18n, type Locale } from '../lib/i18n';
 
 interface ModelsViewProps {
   state: AppState;
@@ -66,72 +67,72 @@ const HF_PRESETS = [
 const CURATED_FAMILY_SPECS: Array<{
   key: string;
   title: string;
-  tag: string;
+  tag: { en: string; zh: string };
   defaultVariantId: string;
-  variants: Array<{ id: string; pill: string }>;
+  variants: Array<{ id: string; pill: { en: string; zh: string } }>;
 }> = [
   {
     key: 'muse-glimmer-15',
     title: 'Muse Glimmer 1.5 30B',
-    tag: '编程 · 看图',
+    tag: { en: 'Coding · Vision', zh: '编程 · 看图' },
     defaultVariantId: 'muse-glimmer-15-q4',
     variants: [
-      { id: 'muse-glimmer-15-q4', pill: '22G 省显存' },
-      { id: 'muse-glimmer-15-heretic-q4', pill: '24G 均衡' },
-      { id: 'muse-glimmer-15-heretic-q6', pill: '36G 高精' },
-      { id: 'muse-glimmer-15-heretic-q8', pill: '48G 满血' },
+      { id: 'muse-glimmer-15-q4', pill: { en: '22G Light', zh: '22G 省显存' } },
+      { id: 'muse-glimmer-15-heretic-q4', pill: { en: '24G Balanced', zh: '24G 均衡' } },
+      { id: 'muse-glimmer-15-heretic-q6', pill: { en: '36G High', zh: '36G 高精' } },
+      { id: 'muse-glimmer-15-heretic-q8', pill: { en: '48G Full', zh: '48G 满血' } },
     ],
   },
   {
     key: 'qwen4-35b-a3b',
     title: 'Qwen4-35B-A3B',
-    tag: '高速 MoE',
+    tag: { en: 'Fast MoE', zh: '高速 MoE' },
     defaultVariantId: 'qwen4-35b-strata-compact',
     variants: [
-      { id: 'qwen4-35b-strata-compact', pill: '12G 轻量' },
-      { id: 'qwen4-35b-strata-balanced', pill: '24G 均衡' },
+      { id: 'qwen4-35b-strata-compact', pill: { en: '12G Compact', zh: '12G 轻量' } },
+      { id: 'qwen4-35b-strata-balanced', pill: { en: '24G Balanced', zh: '24G 均衡' } },
     ],
   },
   {
     key: 'qwen38-27b',
     title: 'Qwen3.8 27B',
-    tag: '通用 · 创作',
+    tag: { en: 'General · Writing', zh: '通用 · 创作' },
     defaultVariantId: 'qwen27-q4',
     variants: [
-      { id: 'qwen27-q4', pill: '24G 均衡' },
-      { id: 'qwen27-q6', pill: '40G 高精' },
+      { id: 'qwen27-q4', pill: { en: '24G Balanced', zh: '24G 均衡' } },
+      { id: 'qwen27-q6', pill: { en: '40G High', zh: '40G 高精' } },
     ],
   },
   {
     key: 'deepseek-qwen35-9b',
     title: 'DeepSeek / Qwen3.5 9B',
-    tag: '均衡主力',
+    tag: { en: 'Balanced', zh: '均衡主力' },
     defaultVariantId: 'deepseek9-q4',
-    variants: [{ id: 'deepseek9-q4', pill: '12G 均衡' }],
+    variants: [{ id: 'deepseek9-q4', pill: { en: '12G Balanced', zh: '12G 均衡' } }],
   },
   {
     key: 'qwen35-4b',
     title: 'Qwen3.5 4B',
-    tag: '轻量入门',
+    tag: { en: 'Lightweight', zh: '轻量入门' },
     defaultVariantId: 'qwen4-heresy-q4',
-    variants: [{ id: 'qwen4-heresy-q4', pill: '7G 轻量' }],
+    variants: [{ id: 'qwen4-heresy-q4', pill: { en: '7G Light', zh: '7G 轻量' } }],
   },
 ];
 
-function getFitBadge(minVramGib: number, localVram: number): { text: string; cls: string } {
+function getFitBadge(minVramGib: number, localVram: number, locale: Locale): { text: string; cls: string } {
   if (localVram > 0 && minVramGib <= localVram) {
-    return { text: '本机可跑', cls: 'bg-emerald-50 text-emerald-700' };
+    return { text: txFor(locale, 'Fits Local GPU', '本机可跑'), cls: 'bg-emerald-50 text-emerald-700' };
   }
   if (minVramGib <= 24) {
-    return { text: '免费 24G 可跑', cls: 'bg-sky-50 text-sky-700' };
+    return { text: txFor(locale, 'Free 24G Ready', '免费 24G 可跑'), cls: 'bg-sky-50 text-sky-700' };
   }
   if (minVramGib <= 48) {
-    return { text: '免费 48G 可跑', cls: 'bg-indigo-50 text-indigo-700' };
+    return { text: txFor(locale, 'Free 48G Ready', '免费 48G 可跑'), cls: 'bg-indigo-50 text-indigo-700' };
   }
-  return { text: '需高显存', cls: 'bg-amber-50 text-amber-800' };
+  return { text: txFor(locale, 'High VRAM', '需高显存'), cls: 'bg-amber-50 text-amber-800' };
 }
 
-function buildLanguageFamilies(models: ModelInfo[]): ModelFamilyCard[] {
+function buildLanguageFamilies(models: ModelInfo[], locale: Locale): ModelFamilyCard[] {
   const byId = new Map<string, ModelInfo>();
   for (const m of models) {
     byId.set(m.id, m);
@@ -144,7 +145,7 @@ function buildLanguageFamilies(models: ModelInfo[]): ModelFamilyCard[] {
     for (const v of spec.variants) {
       const found = byId.get(v.id);
       if (found) {
-        present.push({ id: found.id, pill: v.pill, model: found });
+        present.push({ id: found.id, pill: txFor(locale, v.pill.en, v.pill.zh), model: found });
         consumed.add(found.id);
       }
     }
@@ -153,7 +154,7 @@ function buildLanguageFamilies(models: ModelInfo[]): ModelFamilyCard[] {
       cards.push({
         key: spec.key,
         title: spec.title,
-        tag: spec.tag,
+        tag: txFor(locale, spec.tag.en, spec.tag.zh),
         variants: present,
         defaultVariantId: def,
         isCustom: false,
@@ -177,20 +178,23 @@ function buildLanguageFamilies(models: ModelInfo[]): ModelFamilyCard[] {
   for (const key of customOrder) {
     const group = customByRepo.get(key)!;
     const first = group[0];
-    const primaryTag =
-      first.local_file
-        ? '本机 GGUF'
-        : first.vision || first.mmproj_filename
-          ? '多模态看图'
-          : first.task === 'embedding'
-            ? '向量 Embedding'
-            : first.task === 'rerank'
-              ? '重排 Rerank'
-              : first.task === 'asr'
-                ? '语音识别'
-                : first.task === 'tts'
-                  ? '语音合成'
-                  : first.uses?.[0] || (first.custom ? '已收藏' : '通用');
+    const primaryTag = first.local_file
+      ? txFor(locale, 'Local GGUF', '本机 GGUF')
+      : first.vision || first.mmproj_filename
+        ? txFor(locale, 'Vision', '多模态看图')
+        : first.task === 'embedding'
+          ? txFor(locale, 'Embedding', '向量 Embedding')
+          : first.task === 'rerank'
+            ? txFor(locale, 'Rerank', '重排 Rerank')
+            : first.task === 'asr'
+              ? txFor(locale, 'ASR', '语音识别')
+              : first.task === 'tts'
+                ? txFor(locale, 'TTS', '语音合成')
+                : first.uses?.[0]
+                  ? localizeTag(locale, first.uses[0])
+                  : first.custom
+                    ? txFor(locale, 'Saved', '已收藏')
+                    : txFor(locale, 'General', '通用');
     const cleanTitle =
       group.length > 1 && first.source.includes('/')
         ? first.source.split('/')[1].replace(/-GGUF$/i, '')
@@ -213,7 +217,7 @@ function buildLanguageFamilies(models: ModelInfo[]): ModelFamilyCard[] {
   return cards;
 }
 
-function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
+function buildVisualFamilies(webapps: WebAppPreset[], locale: Locale): VisualFamilyCard[] {
   const byId = new Map<string, WebAppPreset>();
   for (const w of webapps) byId.set(w.id, w);
   const consumed = new Set<string>();
@@ -222,7 +226,7 @@ function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
   cards.push({
     key: 'qwen-image-21-turbo',
     title: 'Qwen-Image 2.1 Turbo',
-    tag: '文生图 · ComfyUI',
+    tag: txFor(locale, 'Text-to-Image · ComfyUI', '文生图 · ComfyUI'),
     kind: 'image',
     defaultVariantId: 'qwen-image-21-turbo',
     variants: [
@@ -230,7 +234,11 @@ function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
         id: 'qwen-image-21-turbo',
         pill: '24G ComfyUI',
         minVramGib: 24,
-        description: '一键部署 ComfyUI 节点界面与预置中文生图工作流，适配魔搭 24G 或自有显卡。',
+        description: txFor(
+          locale,
+          'One-click ComfyUI workflow deployment for ModelScope 24G or your own NVIDIA GPU.',
+          '一键部署 ComfyUI 节点界面与预置中文生图工作流，适配魔搭 24G 或自有显卡。',
+        ),
       },
     ],
   });
@@ -241,7 +249,7 @@ function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
     cards.push({
       key: 'ideogram-46',
       title: 'Ideogram 4.6 dev',
-      tag: '文生图 · Studio',
+      tag: txFor(locale, 'Text-to-Image · Studio', '文生图 · Studio'),
       kind: 'image',
       defaultVariantId: ideogram.id,
       variants: [
@@ -249,7 +257,11 @@ function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
           id: ideogram.id,
           pill: '36G Radeon',
           minVramGib: ideogram.min_vram_gib || 36,
-          description: '支持精准文字排版与多图参考一致性的生图工作台，同时接入统一 /v1/images 接口。',
+          description: txFor(
+            locale,
+            'High-precision typography and multi-reference image studio, also exposed via unified /v1/images.',
+            '支持精准文字排版与多图参考一致性的生图工作台，同时接入统一 /v1/images 接口。',
+          ),
         },
       ],
     });
@@ -261,9 +273,13 @@ function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
     consumed.add(h3Ncnn.id);
     h3Variants.push({
       id: h3Ncnn.id,
-      pill: '16G 轻量直出',
+      pill: txFor(locale, '16G Fast Direct', '16G 轻量直出'),
       minVramGib: h3Ncnn.min_vram_gib || 16,
-      description: '轻量引擎快速生成视频与同步立体声音频，支持首尾帧控制，16G 起步即可运行。',
+      description: txFor(
+        locale,
+        'Lightweight engine for fast video + synchronized stereo audio with first/last frame control starting at 16G VRAM.',
+        '轻量引擎快速生成视频与同步立体声音频，支持首尾帧控制，16G 起步即可运行。',
+      ),
     });
   }
   const h3Radeon = byId.get('radeon-h3-comfy');
@@ -273,7 +289,11 @@ function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
       id: h3Radeon.id,
       pill: '32G Radeon ComfyUI',
       minVramGib: h3Radeon.min_vram_gib || 32,
-      description: 'Radeon 48G 免费云卡完整 ComfyUI 视频工作流，支持自由编排节点与加速 LoRA。',
+      description: txFor(
+        locale,
+        'Full ComfyUI video workflow on free Radeon 48G with customizable nodes and acceleration LoRAs.',
+        'Radeon 48G 免费云卡完整 ComfyUI 视频工作流，支持自由编排节点与加速 LoRA。',
+      ),
     });
   }
   const h3Colab = byId.get('colab-h3-comfy');
@@ -283,14 +303,18 @@ function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
       id: h3Colab.id,
       pill: '40G Colab A100',
       minVramGib: h3Colab.min_vram_gib || 40,
-      description: 'Colab A100 高显存 ComfyUI 视频工作流，停止服务时自动释放云卡停扣费。',
+      description: txFor(
+        locale,
+        'High-VRAM Colab A100 ComfyUI video workflow with automatic unassign on stop to prevent CU burn.',
+        'Colab A100 高显存 ComfyUI 视频工作流，停止服务时自动释放云卡停扣费。',
+      ),
     });
   }
   if (h3Variants.length > 0) {
     cards.push({
       key: 'minimax-h3-video',
-      title: 'MiniMax-H3 视频生成',
-      tag: '文生视频',
+      title: txFor(locale, 'MiniMax-H3 Video Generation', 'MiniMax-H3 视频生成'),
+      tag: txFor(locale, 'Text-to-Video', '文生视频'),
       kind: 'video',
       defaultVariantId: h3Variants[0].id,
       variants: h3Variants,
@@ -302,8 +326,8 @@ function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
     consumed.add(pih3.id);
     cards.push({
       key: 'radeon-pih3',
-      title: 'pi-H3 极速生图',
-      tag: '极速文生图',
+      title: txFor(locale, 'pi-H3 Turbo Image', 'pi-H3 极速生图'),
+      tag: txFor(locale, 'Fast Image Gen', '极速文生图'),
       kind: 'image',
       defaultVariantId: pih3.id,
       variants: [
@@ -311,7 +335,11 @@ function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
           id: pih3.id,
           pill: '24G Radeon',
           minVramGib: pih3.min_vram_gib || 24,
-          description: '2-4 步极速出图，内置 Classic、Studio 与 Workflow 三种交互视图。',
+          description: txFor(
+            locale,
+            '2–4 step ultra-fast image generation with Classic, Studio, and Workflow views.',
+            '2-4 步极速出图，内置 Classic、Studio 与 Workflow 三种交互视图。',
+          ),
         },
       ],
     });
@@ -322,7 +350,7 @@ function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
     cards.push({
       key: w.id,
       title: w.title,
-      tag: '云端应用',
+      tag: txFor(locale, 'Cloud App', '云端应用'),
       kind: 'image',
       defaultVariantId: w.id,
       variants: [
@@ -330,7 +358,7 @@ function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
           id: w.id,
           pill: `${w.min_vram_gib || 16}G`,
           minVramGib: w.min_vram_gib || 16,
-          description: w.description || `基于 ${w.space_id} 一键部署交互界面。`,
+          description: w.description || txFor(locale, `One-click interactive app from ${w.space_id}.`, `基于 ${w.space_id} 一键部署交互界面。`),
         },
       ],
     });
@@ -340,6 +368,7 @@ function buildVisualFamilies(webapps: WebAppPreset[]): VisualFamilyCard[] {
 }
 
 export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, onNotify }: ModelsViewProps) {
+  const { locale, tx } = useI18n();
   const [queryInput, setQueryInput] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [mirror, setMirror] = useState<'auto' | 'mirror' | 'official'>('auto');
@@ -387,7 +416,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
       setSelectedMmproj(res.recommended_mmproj?.filename || res.aux_files?.mmproj?.[0]?.filename || '');
       setSelectedEngine(res.recommended_engine?.engine || res.engine || '');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '解析仓库失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to inspect repository', '解析仓库失败'), 'error');
     } finally {
       setInspecting(false);
     }
@@ -414,12 +443,12 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         },
       });
       await onRefresh();
-      onNotify(`已加入模型库（${inspected.engine || 'vllm'}）：${res.model.name}`);
+      onNotify(tx(`Saved to library (${inspected.engine || 'vllm'}): ${res.model.name}`, `已加入模型库（${inspected.engine || 'vllm'}）：${res.model.name}`));
       if (deployAfter) {
         onDeployModel(res.model.id);
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '添加模型失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to add model', '添加模型失败'), 'error');
     } finally {
       setAddingFile('');
     }
@@ -454,12 +483,12 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         },
       });
       await onRefresh();
-      onNotify(`已加入模型库：${res.model.name}`);
+      onNotify(tx(`Saved to library: ${res.model.name}`, `已加入模型库：${res.model.name}`));
       if (deployAfter) {
         onDeployModel(res.model.id);
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '添加模型失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to add model', '添加模型失败'), 'error');
     } finally {
       setAddingFile('');
     }
@@ -481,9 +510,9 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         setLlamaTagInput('');
       }
       await onRefresh();
-      onNotify('已保存仓库访问令牌与引擎版本配置');
+      onNotify(tx('Saved Hub tokens and runtime settings', '已保存仓库访问令牌与引擎版本配置'));
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '保存配置失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to save settings', '保存配置失败'), 'error');
     } finally {
       setSavingHubSettings(false);
     }
@@ -492,7 +521,10 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
   const pickLocalGgufFile = async (target: 'main' | 'mmproj') => {
     if (pickingLocal) return;
     setPickingLocal(target);
-    const title = target === 'main' ? '选择本地 .gguf 主权重文件' : '选择视觉编码器 mmproj-.gguf 文件';
+    const title =
+      target === 'main'
+        ? tx('Select local .gguf model file', '选择本地 .gguf 主权重文件')
+        : tx('Select vision projector mmproj .gguf file', '选择视觉编码器 mmproj-.gguf 文件');
     try {
       let chosen = '';
       if (window.pywebview?.api?.pick_gguf_file) {
@@ -508,7 +540,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         else setLocalMmprojPath(chosen);
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '打开文件选择器失败，请手动粘贴路径', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Could not open file picker; paste path manually', '打开文件选择器失败，请手动粘贴路径'), 'error');
     } finally {
       setPickingLocal(null);
     }
@@ -519,9 +551,13 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
     try {
       await apiRequest('/api/compute/hub-tokens', { body: { [field]: '' } });
       await onRefresh();
-      onNotify(field === 'hf_token' ? '已清除 Hugging Face Token' : '已清除魔搭 Token');
+      onNotify(
+        field === 'hf_token'
+          ? tx('Cleared Hugging Face token', '已清除 Hugging Face Token')
+          : tx('Cleared ModelScope token', '已清除魔搭 Token'),
+      );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '清除令牌失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to clear token', '清除令牌失败'), 'error');
     } finally {
       setSavingHubSettings(false);
     }
@@ -538,26 +574,26 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         },
       });
       await onRefresh();
-      onNotify(`已导入本机模型：${res.model.name}`);
+      onNotify(tx(`Imported local model: ${res.model.name}`, `已导入本机模型：${res.model.name}`));
       setLocalGgufPath('');
       setLocalMmprojPath('');
       setShowLocalImport(false);
       if (deployAfter) onDeployModel(res.model.id);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '导入本机 GGUF 失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to import local GGUF', '导入本机 GGUF 失败'), 'error');
     } finally {
       setImportingLocal(false);
     }
   };
 
   const deleteCustom = async (id: string, name: string) => {
-    if (!window.confirm(`确认移除收藏模型「${name}」吗？`)) return;
+    if (!window.confirm(tx(`Remove saved model "${name}"?`, `确认移除收藏模型「${name}」吗？`))) return;
     try {
       await apiRequest('/api/models/custom/delete', { body: { id } });
       await onRefresh();
-      onNotify(`已移除 ${name}`);
+      onNotify(tx(`Removed ${name}`, `已移除 ${name}`));
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '移除失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to remove model', '移除失败'), 'error');
     }
   };
 
@@ -575,10 +611,10 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
   const allOllamaModels = state.local?.ollama?.models ?? [];
   const myImportedTotal = customModelsCount + allOllamaModels.length;
 
-  const allLanguageFamilies = useMemo(() => buildLanguageFamilies(validModels), [validModels]);
+  const allLanguageFamilies = useMemo(() => buildLanguageFamilies(validModels, locale), [validModels, locale]);
   const allVisualFamilies = useMemo(
-    () => buildVisualFamilies(state.catalog.webapps ?? []),
-    [state.catalog.webapps],
+    () => buildVisualFamilies(state.catalog.webapps ?? [], locale),
+    [state.catalog.webapps, locale],
   );
 
   const visibleLanguageFamilies = useMemo(() => {
@@ -623,13 +659,14 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
     const chosenId = selectedVariants[fam.key] || fam.defaultVariantId;
     const activeVar = fam.variants.find((v) => v.id === chosenId) || fam.variants[0];
     const m = activeVar.model;
-    const fitBadge = getFitBadge(m.min_vram_gib, localVram);
+    const fitBadge = getFitBadge(m.min_vram_gib, localVram, locale);
     const hasVision = Boolean(m.vision || m.mmproj_filename);
+    const localizedDesc = localizeModelDesc(locale, m.id, m.description);
     const tooltipDetail = [
       m.source,
-      m.quant ? `量化 ${m.quant}` : '',
-      m.download_gib ? `约 ${m.download_gib} GB` : '',
-      `上下文上限 ${formatContext(m.max_context || m.default_context)}`,
+      m.quant ? tx(`Quant ${m.quant}`, `量化 ${m.quant}`) : '',
+      m.download_gib ? tx(`~${m.download_gib} GB`, `约 ${m.download_gib} GB`) : '',
+      tx(`Max ctx ${formatContext(m.max_context || m.default_context)}`, `上下文上限 ${formatContext(m.max_context || m.default_context)}`),
     ]
       .filter(Boolean)
       .join(' · ');
@@ -659,8 +696,15 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
 
           <p className="mt-2 line-clamp-2 text-[12px] leading-relaxed text-[#646873]">
             {fam.isCustom && m.description?.startsWith('来自 ')
-              ? `来源 ${m.source}${m.download_gib ? ` · 权重 ${m.download_gib} GB` : ''} · 最高 ${formatContext(m.max_context || m.default_context)} 上下文`
-              : m.description || `约需 ${m.min_vram_gib}G 显存，支持最高 ${formatContext(m.max_context || m.default_context)} 上下文。`}
+              ? tx(
+                  `Source ${m.source}${m.download_gib ? ` · ${m.download_gib} GB` : ''} · Up to ${formatContext(m.max_context || m.default_context)} ctx`,
+                  `来源 ${m.source}${m.download_gib ? ` · 权重 ${m.download_gib} GB` : ''} · 最高 ${formatContext(m.max_context || m.default_context)} 上下文`,
+                )
+              : localizedDesc ||
+                tx(
+                  `Requires ~${m.min_vram_gib}G VRAM; supports up to ${formatContext(m.max_context || m.default_context)} context.`,
+                  `约需 ${m.min_vram_gib}G 显存，支持最高 ${formatContext(m.max_context || m.default_context)} 上下文。`,
+                )}
           </p>
         </div>
 
@@ -679,7 +723,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                         ? 'bg-[#F0F2F5] font-medium text-[#111113] ring-1 ring-[#C9CDD6]'
                         : 'text-[#757A86] hover:bg-[#F5F6F8] hover:text-[#111113]'
                     }`}
-                    title={`${v.model.quant || ''} · 约 ${v.model.download_gib ?? '?'} GB · 上下文 ${formatContext(v.model.max_context || v.model.default_context)}`}
+                    title={`${v.model.quant || ''} · ~${v.model.download_gib ?? '?'} GB · ${tx('Ctx', '上下文')} ${formatContext(v.model.max_context || v.model.default_context)}`}
                   >
                     {v.pill}
                   </button>
@@ -688,7 +732,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
             </div>
           ) : (
             <div className="flex items-center gap-2 font-mono text-[11px] text-[#757A86]">
-              <span>{m.min_vram_gib}G 显存</span>
+              <span>{tx(`${m.min_vram_gib}G VRAM`, `${m.min_vram_gib}G 显存`)}</span>
               <span>·</span>
               <span>{formatContext(m.max_context || m.default_context)}</span>
               {m.quant && (
@@ -697,9 +741,9 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   <span>{m.quant}</span>
                 </>
               )}
-              {hasVision && !fam.tag.includes('看图') && (
+              {hasVision && !fam.tag.includes('看图') && !fam.tag.includes('Vision') && (
                 <span className="rounded bg-emerald-50 px-1 py-0.2 font-sans text-[10px] font-medium text-emerald-700">
-                  看图
+                  {tx('Vision', '看图')}
                 </span>
               )}
             </div>
@@ -711,7 +755,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 type="button"
                 onClick={() => void deleteCustom(m.id, m.name)}
                 className="rounded-lg p-1.5 text-[#8A8F98] transition-colors hover:bg-rose-50 hover:text-rose-600"
-                title="移除收藏"
+                title={tx('Remove saved model', '移除收藏')}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
@@ -722,7 +766,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
               className="inline-flex items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] transition-colors hover:border-[#111113] hover:bg-[#111113] hover:text-white"
             >
               <Rocket className="h-3.5 w-3.5" />
-              部署
+              {tx('Deploy', '部署')}
             </button>
           </div>
         </div>
@@ -733,7 +777,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
   const renderVisualCard = (fam: VisualFamilyCard) => {
     const chosenId = selectedVariants[fam.key] || fam.defaultVariantId;
     const activeVar = fam.variants.find((v) => v.id === chosenId) || fam.variants[0];
-    const fitBadge = getFitBadge(activeVar.minVramGib, localVram);
+    const fitBadge = getFitBadge(activeVar.minVramGib, localVram, locale);
     const Icon = fam.kind === 'video' ? Video : ImageIcon;
 
     return (
@@ -784,7 +828,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
               })}
             </div>
           ) : (
-            <span className="font-mono text-[11px] text-[#757A86]">约需 {activeVar.minVramGib}G 显存</span>
+            <span className="font-mono text-[11px] text-[#757A86]">{tx(`~${activeVar.minVramGib}G VRAM`, `约需 ${activeVar.minVramGib}G 显存`)}</span>
           )}
 
           <button
@@ -793,7 +837,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
             className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] transition-colors hover:border-[#111113] hover:bg-[#111113] hover:text-white"
           >
             <Rocket className="h-3.5 w-3.5" />
-            部署
+            {tx('Deploy', '部署')}
           </button>
         </div>
       </article>
@@ -830,7 +874,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
               onFocus={() => setSearchFocused(true)}
               onBlur={() => setSearchFocused(false)}
               onChange={(e) => setQueryInput(e.target.value)}
-              placeholder="搜索模型，或粘贴 Hugging Face / 魔搭仓库链接直接解析部署"
+              placeholder={tx('Search models, or paste any Hugging Face / ModelScope repo URL to inspect & deploy', '搜索模型，或粘贴 Hugging Face / 魔搭仓库链接直接解析部署')}
               className="flex-1 bg-transparent text-[12.5px] text-[#111113] outline-none placeholder:text-[#9CA0AB]"
             />
             {queryInput && (
@@ -841,7 +885,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   setInspected(null);
                 }}
                 className="text-[#8A8F98] hover:text-[#111113]"
-                aria-label="清空"
+                aria-label={tx('Clear', '清空')}
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -854,9 +898,9 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 onChange={(e) => setMirror(e.target.value as 'auto' | 'mirror' | 'official')}
                 className="rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 text-[12px] text-[#3F434D] outline-none focus:border-[#111113]"
               >
-                <option value="auto">自动源</option>
-                <option value="mirror">国内镜像</option>
-                <option value="official">官方源</option>
+                <option value="auto">{tx('Auto Source', '自动源')}</option>
+                <option value="mirror">{tx('CN Mirror', '国内镜像')}</option>
+                <option value="official">{tx('Official', '官方源')}</option>
               </select>
               <button
                 type="submit"
@@ -864,7 +908,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800 disabled:opacity-40"
               >
                 {inspecting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                解析版本
+                {tx('Inspect', '解析版本')}
               </button>
             </>
           )}
@@ -879,10 +923,10 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 ? 'border-[#111113] bg-[#111113] text-white'
                 : 'border-[#E2E5EA] bg-white text-[#3F434D] hover:border-[#111113]'
             }`}
-            title="直接导入本机磁盘上的 .gguf 模型文件"
+            title={tx('Import a local .gguf model file directly from disk', '直接导入本机磁盘上的 .gguf 模型文件')}
           >
             <FolderOpen className="h-3.5 w-3.5" />
-            本地 GGUF
+            {tx('Local GGUF', '本地 GGUF')}
           </button>
           <button
             type="button"
@@ -897,10 +941,10 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
             }`}
             title={
               state.hub_tokens?.hf_configured
-                ? `仓库令牌与引擎设置（已配 HF ${state.hub_tokens.hf_preview}）`
-                : '仓库访问令牌与 llama.cpp 版本设置'
+                ? tx(`Hub tokens & engine settings (HF ${state.hub_tokens.hf_preview})`, `仓库令牌与引擎设置（已配 HF ${state.hub_tokens.hf_preview}）`)
+                : tx('Hub access tokens & llama.cpp version settings', '仓库访问令牌与 llama.cpp 版本设置')
             }
-            aria-label="仓库访问令牌与引擎版本设置"
+            aria-label={tx('Hub access tokens and engine version settings', '仓库访问令牌与引擎版本设置')}
           >
             <KeyRound className="h-3.5 w-3.5" />
             {(state.hub_tokens?.hf_configured || state.hub_tokens?.modelscope_configured) && (
@@ -912,7 +956,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         {/* Contextual quick-try repo suggestions only while search input is focused and empty */}
         {searchFocused && !trimmedQuery && (
           <div className="flex flex-wrap items-center gap-1.5 px-1 text-[11px] text-[#8A8F98]">
-            <span>示例仓库解析：</span>
+            <span>{tx('Try inspecting:', '示例仓库解析：')}</span>
             {HF_PRESETS.map((repo) => (
               <button
                 key={repo}
@@ -932,12 +976,14 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         {showLocalImport && (
           <div className="rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-3 text-[12px] space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="font-medium text-[#111113]">直接导入本机 .gguf 权重文件（本机 llama-server 免下载托管）</span>
+              <span className="font-medium text-[#111113]">
+                {tx('Import local .gguf weights directly (served by local llama-server without re-downloading)', '直接导入本机 .gguf 权重文件（本机 llama-server 免下载托管）')}
+              </span>
               <button
                 type="button"
                 onClick={() => setShowLocalImport(false)}
                 className="rounded p-0.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
-                aria-label="关闭本地导入面板"
+                aria-label={tx('Close local import panel', '关闭本地导入面板')}
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -948,7 +994,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   type="text"
                   value={localGgufPath}
                   onChange={(e) => setLocalGgufPath(e.target.value)}
-                  placeholder="主权重路径，例如 D:/Models/model-Q4_K_M.gguf"
+                  placeholder={tx('Main weight path, e.g. /models/model-Q4_K_M.gguf', '主权重路径，例如 D:/Models/model-Q4_K_M.gguf')}
                   className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
                 />
                 <button
@@ -956,10 +1002,10 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   disabled={pickingLocal !== null}
                   onClick={() => void pickLocalGgufFile('main')}
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-[#3F434D] transition-colors hover:border-[#111113] hover:text-[#111113] disabled:opacity-45"
-                  title="打开系统文件选择器挑选 .gguf 主权重"
+                  title={tx('Open file picker for main .gguf weight', '打开系统文件选择器挑选 .gguf 主权重')}
                 >
                   {pickingLocal === 'main' ? <Loader2 className="h-3 w-3 animate-spin" /> : <FolderOpen className="h-3 w-3" />}
-                  浏览…
+                  {tx('Browse…', '浏览…')}
                 </button>
               </div>
               <div className="flex items-center gap-1.5">
@@ -967,7 +1013,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   type="text"
                   value={localMmprojPath}
                   onChange={(e) => setLocalMmprojPath(e.target.value)}
-                  placeholder="可选：视觉编码器 mmproj-.gguf 路径"
+                  placeholder={tx('Optional: vision projector mmproj .gguf path', '可选：视觉编码器 mmproj-.gguf 路径')}
                   className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
                 />
                 <button
@@ -975,15 +1021,15 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   disabled={pickingLocal !== null}
                   onClick={() => void pickLocalGgufFile('mmproj')}
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-[#3F434D] transition-colors hover:border-[#111113] hover:text-[#111113] disabled:opacity-45"
-                  title="可选：选择同目录的视觉编码器 mmproj 文件"
+                  title={tx('Optional: select matching mmproj vision file', '可选：选择同目录的视觉编码器 mmproj 文件')}
                 >
                   {pickingLocal === 'mmproj' ? <Loader2 className="h-3 w-3 animate-spin" /> : <FolderOpen className="h-3 w-3" />}
-                  浏览…
+                  {tx('Browse…', '浏览…')}
                 </button>
               </div>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-[#8A8F98]">支持单文件或多片首片 .gguf，也可直接拖拽/粘贴绝对路径</span>
+              <span className="text-[11px] text-[#8A8F98]">{tx('Supports single-file or multi-shard .gguf (first shard) paths', '支持单文件或多片首片 .gguf，也可直接拖拽/粘贴绝对路径')}</span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -991,7 +1037,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   onClick={() => void importLocalGguf(false)}
                   className="rounded-lg border border-[#E2E5EA] bg-white px-3 py-1 font-medium text-[#3F434D] hover:bg-neutral-50 disabled:opacity-40"
                 >
-                  仅导入模型库
+                  {tx('Save Only', '仅导入模型库')}
                 </button>
                 <button
                   type="button"
@@ -1000,7 +1046,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1 font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
                 >
                   {importingLocal && <Loader2 className="h-3 w-3 animate-spin" />}
-                  导入并部署
+                  {tx('Import & Deploy', '导入并部署')}
                 </button>
               </div>
             </div>
@@ -1011,13 +1057,13 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
           <div className="rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-3 text-[12px] space-y-2.5">
             <div className="flex items-center justify-between">
               <span className="font-medium text-[#111113]">
-                受限仓库访问令牌（保存在本机 private/，绝不回显明文）与统一 llama.cpp 版本
+                {tx('Gated Hub Tokens (stored locally in private/, never echoed) & Unified llama.cpp Tag', '受限仓库访问令牌（保存在本机 private/，绝不回显明文）与统一 llama.cpp 版本')}
               </span>
               <button
                 type="button"
                 onClick={() => setShowHubSettings(false)}
                 className="rounded p-0.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
-                aria-label="关闭令牌与引擎配置面板"
+                aria-label={tx('Close token and engine settings', '关闭令牌与引擎配置面板')}
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -1034,12 +1080,12 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                           : 'bg-[#ECEEF2] text-[#646873]'
                       }`}
                     >
-                      {state.hub_tokens?.hf_configured ? '已配置' : '未配置'}
+                      {state.hub_tokens?.hf_configured ? tx('Set', '已配置') : tx('Not set', '未配置')}
                     </span>
                   </span>
                   {state.hub_tokens?.hf_configured && (
                     <button type="button" onClick={() => void clearHubToken('hf_token')} className="text-rose-600 hover:underline">
-                      清除 ({state.hub_tokens.hf_preview})
+                      {tx('Clear', '清除')} ({state.hub_tokens.hf_preview})
                     </button>
                   )}
                 </div>
@@ -1047,14 +1093,14 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   type="password"
                   value={hfTokenInput}
                   onChange={(e) => setHfTokenInput(e.target.value)}
-                  placeholder={state.hub_tokens?.hf_configured ? '已配置（输入新值覆盖）' : 'hf_...（解锁 Llama/Gemma 受限仓）'}
+                  placeholder={state.hub_tokens?.hf_configured ? tx('Configured (enter new value to replace)', '已配置（输入新值覆盖）') : tx('hf_... (for gated Llama/Gemma repos)', 'hf_...（解锁 Llama/Gemma 受限仓）')}
                   className="w-full rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
                 />
               </div>
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-1 text-[11px] text-[#646873]">
                   <span className="inline-flex items-center gap-1.5">
-                    <span>魔搭 ModelScope Token</span>
+                    <span>{tx('ModelScope Token', '魔搭 ModelScope Token')}</span>
                     <span
                       className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
                         state.hub_tokens?.modelscope_configured
@@ -1062,12 +1108,12 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                           : 'bg-[#ECEEF2] text-[#646873]'
                       }`}
                     >
-                      {state.hub_tokens?.modelscope_configured ? '已配置' : '未配置'}
+                      {state.hub_tokens?.modelscope_configured ? tx('Set', '已配置') : tx('Not set', '未配置')}
                     </span>
                   </span>
                   {state.hub_tokens?.modelscope_configured && (
                     <button type="button" onClick={() => void clearHubToken('modelscope_token')} className="text-rose-600 hover:underline">
-                      清除 ({state.hub_tokens.modelscope_preview})
+                      {tx('Clear', '清除')} ({state.hub_tokens.modelscope_preview})
                     </button>
                   )}
                 </div>
@@ -1075,19 +1121,21 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   type="password"
                   value={msTokenInput}
                   onChange={(e) => setMsTokenInput(e.target.value)}
-                  placeholder={state.hub_tokens?.modelscope_configured ? '已配置（输入新值覆盖）' : '可选：访问受限魔搭仓库'}
+                  placeholder={state.hub_tokens?.modelscope_configured ? tx('Configured (enter new value to replace)', '已配置（输入新值覆盖）') : tx('Optional: gated ModelScope repos', '可选：访问受限魔搭仓库')}
                   className="w-full rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
                 />
               </div>
               <div className="space-y-1">
                 <div className="text-[11px] text-[#646873]">
-                  云端统一 llama.cpp 标签（当前 <span className="font-mono text-[#111113]">{state.runtime_versions?.llama_cpp_tag || 'b13509'}</span>）
+                  {tx('Cloud llama.cpp Tag (current ', '云端统一 llama.cpp 标签（当前 ')}
+                  <span className="font-mono text-[#111113]">{state.runtime_versions?.llama_cpp_tag || 'b13509'}</span>
+                  {tx(')', '）')}
                 </div>
                 <input
                   type="text"
                   value={llamaTagInput}
                   onChange={(e) => setLlamaTagInput(e.target.value)}
-                  placeholder={`输入新标签覆盖（默认 ${state.runtime_versions?.llama_cpp_tag || 'b13509'}）`}
+                  placeholder={tx(`Override tag (default ${state.runtime_versions?.llama_cpp_tag || 'b13509'})`, `输入新标签覆盖（默认 ${state.runtime_versions?.llama_cpp_tag || 'b13509'}）`)}
                   className="w-full rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
                 />
               </div>
@@ -1095,8 +1143,8 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] text-[#8A8F98]">
                 {!hfTokenInput.trim() && !msTokenInput.trim() && !llamaTagInput.trim()
-                  ? '输入任意新令牌或修改 llama.cpp 标签后即可点击保存'
-                  : '点击保存将立即更新本机配置'}
+                  ? tx('Enter a new token or llama.cpp tag to enable Save', '输入任意新令牌或修改 llama.cpp 标签后即可点击保存')
+                  : tx('Click Save to apply immediately', '点击保存将立即更新本机配置')}
               </span>
               <button
                 type="button"
@@ -1105,7 +1153,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1 font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
               >
                 {savingHubSettings && <Loader2 className="h-3 w-3 animate-spin" />}
-                保存配置
+                {tx('Save', '保存配置')}
               </button>
             </div>
           </div>
@@ -1115,10 +1163,10 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
           <div className="inline-flex rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-0.5 text-[11.5px]">
             {(
               [
-                ['all', '全部推荐'],
-                ['chat', '对话与编程'],
-                ['visual', '图像与视频'],
-                ['mine', myImportedTotal > 0 ? `我的导入 (${myImportedTotal})` : '我的导入'],
+                ['all', tx('All Curated', '全部推荐')],
+                ['chat', tx('Chat & Coding', '对话与编程')],
+                ['visual', tx('Image & Video', '图像与视频')],
+                ['mine', myImportedTotal > 0 ? tx(`My Imports (${myImportedTotal})`, `我的导入 (${myImportedTotal})`) : tx('My Imports', '我的导入')],
               ] as Array<[CatalogTab, string]>
             ).map(([id, label]) => (
               <button
@@ -1135,7 +1183,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
           </div>
 
           <span className="text-[11.5px] text-[#8A8F98]">
-            支持任意 Hugging Face / 魔搭链接直连部署
+            {tx('Paste any Hugging Face / ModelScope URL to deploy directly', '支持任意 Hugging Face / 魔搭链接直连部署')}
           </span>
         </div>
 
@@ -1143,10 +1191,13 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] px-4 py-3 text-[12.5px]">
             <div className="min-w-0">
               <div className="font-semibold text-[#111113]">
-                已识别为{inspected.kind === 'space' ? ' Hugging Face Space 应用' : '视觉 / 文生图模型'}：{inspected.title || inspected.repository}
+                {tx(
+                  `Detected ${inspected.kind === 'space' ? 'Hugging Face Space' : 'Image / Vision Model'}: ${inspected.title || inspected.repository}`,
+                  `已识别为${inspected.kind === 'space' ? ' Hugging Face Space 应用' : '视觉 / 文生图模型'}：${inspected.title || inspected.repository}`,
+                )}
               </div>
               <p className="mt-0.5 text-[12px] text-[#646873]">
-                {inspected.description || '点击「去部署」直接选择算力与部署方式。'}
+                {inspected.description || tx('Click "Deploy" to choose a GPU target.', '点击「去部署」直接选择算力与部署方式。')}
               </p>
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
@@ -1164,13 +1215,13 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
               >
                 <Rocket className="h-3.5 w-3.5" />
-                去部署
+                {tx('Deploy', '去部署')}
               </button>
               <button
                 type="button"
                 onClick={() => setInspected(null)}
                 className="rounded-lg p-1.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
-                aria-label="关闭解析结果"
+                aria-label={tx('Close inspect result', '关闭解析结果')}
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -1195,7 +1246,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 </div>
                 <p className="mt-1 text-[12px] text-[#646873]">
                   {inspected.description}
-                  {inspected.min_vram_gib ? ` · 约需 ${inspected.min_vram_gib}G 显存` : ''}
+                  {inspected.min_vram_gib ? tx(` · ~${inspected.min_vram_gib}G VRAM`, ` · 约需 ${inspected.min_vram_gib}G 显存`) : ''}
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
@@ -1206,7 +1257,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-1.5 text-[12px] font-medium text-[#3F434D] hover:bg-neutral-50"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  收藏
+                  {tx('Save', '收藏')}
                 </button>
                 <button
                   type="button"
@@ -1215,13 +1266,13 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
                 >
                   <Rocket className="h-3.5 w-3.5" />
-                  直接部署
+                  {tx('Deploy Now', '直接部署')}
                 </button>
                 <button
                   type="button"
                   onClick={() => setInspected(null)}
                   className="rounded-lg p-1.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
-                  aria-label="关闭解析结果"
+                  aria-label={tx('Close inspect result', '关闭解析结果')}
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1240,7 +1291,9 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
               {inspected.resolved_from && (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-200 bg-emerald-50/70 px-3.5 py-2 text-[11.5px] text-emerald-800">
                   <span>
-                    原仓库 <strong className="font-mono">{inspected.resolved_from}</strong> 不含 GGUF，已自动匹配{' '}
+                    {tx('Original repo ', '原仓库 ')}
+                    <strong className="font-mono">{inspected.resolved_from}</strong>
+                    {tx(' has no GGUF; auto-matched ', ' 不含 GGUF，已自动匹配 ')}
                     <strong className="font-mono">{inspected.repository}</strong>
                   </span>
                   {(inspected.companion_repos?.length || 0) > 1 && (
@@ -1269,7 +1322,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   <span className="font-mono text-[11px] text-[#646873]">@{inspected.revision.slice(0, 8)}</span>
                   {inspected.task && inspected.task !== 'chat' && (
                     <span className="rounded bg-violet-50 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-700">
-                      {inspected.task === 'embedding' ? '向量 Embedding' : '重排 Rerank'}
+                      {inspected.task === 'embedding' ? tx('Embedding', '向量 Embedding') : tx('Rerank', '重排 Rerank')}
                     </span>
                   )}
                   {inspected.recommended_engine && inspected.recommended_engine.alternatives.length > 1 && (
@@ -1277,11 +1330,11 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                       value={selectedEngine || inspected.recommended_engine.engine}
                       onChange={(e) => setSelectedEngine(e.target.value)}
                       className="rounded border border-[#DCDFE5] bg-white px-1.5 py-0.5 font-mono text-[10.5px] text-[#111113] outline-none"
-                      title="选择推理引擎"
+                      title={tx('Select inference engine', '选择推理引擎')}
                     >
                       {inspected.recommended_engine.alternatives.map((eng) => (
                         <option key={eng} value={eng}>
-                          引擎: {eng}
+                          {tx(`Engine: ${eng}`, `引擎: ${eng}`)}
                         </option>
                       ))}
                     </select>
@@ -1289,13 +1342,13 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 </div>
                 <div className="flex items-center gap-2">
                   <span className="text-[11.5px] text-[#646873]">
-                    {inspected.files.length} 个 GGUF 版本 · 来源 {inspected.metadata_source}
+                    {tx(`${inspected.files.length} GGUF variants · ${inspected.metadata_source}`, `${inspected.files.length} 个 GGUF 版本 · 来源 ${inspected.metadata_source}`)}
                   </span>
                   <button
                     type="button"
                     onClick={() => setInspected(null)}
                     className="rounded p-0.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
-                    aria-label="关闭解析结果"
+                    aria-label={tx('Close inspect result', '关闭解析结果')}
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -1303,7 +1356,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
               </div>
               {inspected.aux_files?.mmproj && inspected.aux_files.mmproj.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#ECEDF0] bg-emerald-50/50 px-3.5 py-2 text-[11.5px] text-emerald-900">
-                  <span className="font-medium">检测到多模态视觉编码器（mmproj），导入时将自动挂载：</span>
+                  <span className="font-medium">{tx('Multimodal vision projector (mmproj) detected — will mount automatically:', '检测到多模态视觉编码器（mmproj），导入时将自动挂载：')}</span>
                   <select
                     value={selectedMmproj}
                     onChange={(e) => setSelectedMmproj(e.target.value)}
@@ -1314,7 +1367,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                         {m.filename} ({m.download_gib} GB)
                       </option>
                     ))}
-                    <option value="">不挂载视觉编码器（仅纯文本）</option>
+                    <option value="">{tx('No vision projector (text only)', '不挂载视觉编码器（仅纯文本）')}</option>
                   </select>
                 </div>
               )}
@@ -1328,7 +1381,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                         </span>
                         {f.shard_count && f.shard_count > 1 && (
                           <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10.5px] font-medium text-blue-700">
-                            {f.shard_count} 分片
+                            {tx(`${f.shard_count} shards`, `${f.shard_count} 分片`)}
                           </span>
                         )}
                         <span className="truncate font-mono text-[12px] text-[#111113]">{f.filename}</span>
@@ -1337,8 +1390,8 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                         <span>{f.download_gib} GB</span>
                         <span>
                           {f.hybrid_providers?.includes('modelscope-nvidia')
-                            ? `约需 ${f.min_vram_gib}G（支持 24G+内存混合卸载）`
-                            : `约需 ${f.min_vram_gib}G 显存`}
+                            ? tx(`~${f.min_vram_gib}G (supports 24G + RAM hybrid offload)`, `约需 ${f.min_vram_gib}G（支持 24G+内存混合卸载）`)
+                            : tx(`~${f.min_vram_gib}G VRAM`, `约需 ${f.min_vram_gib}G 显存`)}
                         </span>
                         <span>SHA {f.sha256.slice(0, 10)}</span>
                       </div>
@@ -1351,7 +1404,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                         className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] px-2.5 py-1 text-[12px] font-medium text-[#3F434D] hover:bg-neutral-50"
                       >
                         <Plus className="h-3 w-3" />
-                        收藏
+                        {tx('Save', '收藏')}
                       </button>
                       <button
                         type="button"
@@ -1360,7 +1413,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                         className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-2.5 py-1 text-[12px] font-medium text-white hover:bg-neutral-800"
                       >
                         <Rocket className="h-3 w-3" />
-                        直接部署
+                        {tx('Deploy', '直接部署')}
                       </button>
                     </div>
                   </div>
@@ -1375,7 +1428,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         <section className="space-y-2.5">
           {tab === 'all' && (
             <h2 className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-[#8A8F98]">
-              对话与多模态
+              {tx('Chat & Multimodal', '对话与多模态')}
             </h2>
           )}
           <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
@@ -1388,7 +1441,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         <section className="space-y-2.5">
           {tab === 'all' && (
             <h2 className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-[#8A8F98]">
-              图像与视频创作
+              {tx('Image & Video', '图像与视频创作')}
             </h2>
           )}
           <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
@@ -1400,7 +1453,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
       {visibleOllamaModels.length > 0 && (
         <section className="space-y-2.5">
           <h2 className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-[#8A8F98]">
-            本机 Ollama ({visibleOllamaModels.length})
+            {tx(`Local Ollama (${visibleOllamaModels.length})`, `本机 Ollama (${visibleOllamaModels.length})`)}
           </h2>
           <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
             {visibleOllamaModels.map((m) => (
@@ -1412,7 +1465,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   <div className="flex flex-wrap items-center gap-1.5">
                     <h3 className="truncate font-mono text-[13.5px] font-semibold text-[#111113]">{m.name}</h3>
                     <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700">
-                      本机 Ollama
+                      {tx('Local Ollama', '本机 Ollama')}
                     </span>
                   </div>
                   <div className="mt-1.5 flex items-center gap-2 font-mono text-[11px] text-[#757A86]">
@@ -1427,7 +1480,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] transition-colors hover:border-[#111113] hover:bg-[#111113] hover:text-white"
                 >
                   <Rocket className="h-3.5 w-3.5" />
-                  部署
+                  {tx('Deploy', '部署')}
                 </button>
               </article>
             ))}
@@ -1439,11 +1492,17 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         <div className="rounded-xl border border-[#E6E8EC] bg-white px-6 py-12 text-center shadow-[0_1px_2px_rgba(0,0,0,0.025)]">
           {tab === 'mine' && !q ? (
             <div className="mx-auto max-w-md space-y-2.5">
-              <div className="text-[14px] font-semibold text-[#111113]">还没有导入或收藏模型</div>
+              <div className="text-[14px] font-semibold text-[#111113]">{tx('No imported or saved models yet', '还没有导入或收藏模型')}</div>
               <p className="text-[12.5px] leading-relaxed text-[#646873]">
                 {state.local?.ollama?.running
-                  ? '本机 Ollama 已连接但暂未拉取模型；你可以直接导入本地磁盘的 .gguf 文件，或在上方粘贴 Hugging Face / 魔搭链接收藏模型。'
-                  : '支持直接导入本地磁盘的 .gguf 文件、粘贴任意 Hugging Face / 魔搭仓库链接，或启动本机 Ollama 自动同步本地模型。'}
+                  ? tx(
+                      'Local Ollama is running with no models pulled yet. Import a local .gguf file or paste any Hugging Face / ModelScope link above.',
+                      '本机 Ollama 已连接但暂未拉取模型；你可以直接导入本地磁盘的 .gguf 文件，或在上方粘贴 Hugging Face / 魔搭链接收藏模型。',
+                    )
+                  : tx(
+                      'Import local .gguf files from disk, paste any Hugging Face / ModelScope repository link, or start local Ollama to auto-sync models.',
+                      '支持直接导入本地磁盘的 .gguf 文件、粘贴任意 Hugging Face / 魔搭仓库链接，或启动本机 Ollama 自动同步本地模型。',
+                    )}
               </p>
               <div className="flex items-center justify-center gap-2 pt-2">
                 <button
@@ -1455,13 +1514,16 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
-                  导入本地 GGUF
+                  {tx('Import Local GGUF', '导入本地 GGUF')}
                 </button>
               </div>
             </div>
           ) : (
             <p className="text-[13px] text-[#646873]">
-              没有匹配的模型，可以在上方粘贴 Hugging Face / 魔搭仓库链接直接解析，或点击「本地 GGUF」导入磁盘权重。
+              {tx(
+                'No matching models. Paste a Hugging Face / ModelScope repo link above to inspect directly, or click "Local GGUF" to import weights from disk.',
+                '没有匹配的模型，可以在上方粘贴 Hugging Face / 魔搭仓库链接直接解析，或点击「本地 GGUF」导入磁盘权重。',
+              )}
             </p>
           )}
         </div>

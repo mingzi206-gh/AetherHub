@@ -1,3 +1,5 @@
+import { txGlobal } from './i18n';
+
 let csrfToken = '';
 
 export function setCsrfToken(token: string) {
@@ -36,7 +38,7 @@ export async function apiRequest<T = unknown>(
       await refreshCsrfToken();
     }
     if (!csrfToken) {
-      throw new Error('会话尚未就绪，请稍候重试。');
+      throw new Error(txGlobal('Session is not ready yet. Please try again.', '会话尚未就绪，请稍候重试。'));
     }
     headers['X-Workbench-Token'] = csrfToken;
     if (options?.body !== undefined) {
@@ -62,18 +64,18 @@ export async function apiRequest<T = unknown>(
     } catch {
       if (!resp.ok) {
         if (resp.status === 403) {
-          throw new Error('本机安全会话已刷新，请重试操作。');
+          throw new Error(txGlobal('Local security session refreshed. Please retry.', '本机安全会话已刷新，请重试操作。'));
         }
-        throw new Error(`本机服务返回错误（HTTP ${resp.status}）。`);
+        throw new Error(txGlobal(`Local server error (HTTP ${resp.status}).`, `本机服务返回错误（HTTP ${resp.status}）。`));
       }
-      throw new Error(`接口返回了无效格式（HTTP ${resp.status}）。`);
+      throw new Error(txGlobal(`Invalid response format (HTTP ${resp.status}).`, `接口返回了无效格式（HTTP ${resp.status}）。`));
     }
   }
   if (!resp.ok) {
     const errMsg =
       data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
-        : `请求失败（HTTP ${resp.status}）。`;
+        : txGlobal(`Request failed (HTTP ${resp.status}).`, `请求失败（HTTP ${resp.status}）。`);
     throw new Error(errMsg);
   }
   return data as T;
@@ -119,9 +121,9 @@ export function formatRelativeTime(iso?: string | null): string {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return '—';
   const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diff < 60) return '刚刚';
-  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  if (diff < 60) return txGlobal('just now', '刚刚');
+  if (diff < 3600) return txGlobal(`${Math.floor(diff / 60)}m ago`, `${Math.floor(diff / 60)} 分钟前`);
+  if (diff < 86400) return txGlobal(`${Math.floor(diff / 3600)}h ago`, `${Math.floor(diff / 3600)} 小时前`);
   const d = new Date(ts);
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
@@ -135,9 +137,9 @@ export function formatContext(ctx?: number | null): string {
 export function formatDurationRemaining(sec?: number | null): string {
   if (sec == null || !Number.isFinite(sec) || sec < 0) return '';
   const totalMin = Math.floor(sec / 60);
-  if (totalMin < 1) return '即将到期';
+  if (totalMin < 1) return txGlobal('Expiring soon', '即将到期');
   const h = Math.floor(totalMin / 60);
   const m = totalMin % 60;
-  if (h > 0) return `剩 ${h}h ${m}m`;
-  return `剩 ${m}m`;
+  if (h > 0) return txGlobal(`${h}h ${m}m left`, `剩 ${h}h ${m}m`);
+  return txGlobal(`${m}m left`, `剩 ${m}m`);
 }

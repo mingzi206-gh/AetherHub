@@ -6,6 +6,7 @@ import {
   Check,
   Copy,
   Cpu,
+  Globe,
   Layers,
   MessageSquare,
   Plus,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { AppState, DeployedService, PlatformStatus, ViewId } from './types';
 import { apiRequest, copyToClipboard, setCsrfToken } from './lib/api';
+import { useI18n } from './lib/i18n';
 import { ServicesView } from './components/ServicesView';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { ComputeView } from './components/ComputeView';
@@ -24,16 +26,34 @@ import { ConnectionModal } from './components/ConnectionModal';
 import { ChatDrawer } from './components/ChatDrawer';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
-const VIEW_META: Record<ViewId, { title: string; subtitle: string }> = {
-  services: { title: '服务台', subtitle: '一键启停云/本机算力与统一 OpenAI / Anthropic 网关' },
-  deploy: { title: '部署模型', subtitle: '双栏配置模型、上下文与算力节点，显存实时联动' },
-  compute: { title: '算力节点', subtitle: '本机 GPU、SSH 与多云平台登录及配额' },
-  models: { title: '模型库', subtitle: '精选预设、本机 Ollama 与链接导入' },
-  chat: { title: '快速试聊', subtitle: '内置轻量调试对话（切页不断流）' },
-  activity: { title: '运行记录', subtitle: '实时部署日志与阶段回溯' },
-};
-
 export default function App() {
+  const { locale, setLocale, tx } = useI18n();
+  const viewMeta: Record<ViewId, { title: string; subtitle: string }> = {
+    services: {
+      title: tx('Services', '服务台'),
+      subtitle: tx('One-click cloud & local compute with a unified OpenAI / Anthropic gateway', '一键启停云/本机算力与统一 OpenAI / Anthropic 网关'),
+    },
+    deploy: {
+      title: tx('Deploy Model', '部署模型'),
+      subtitle: tx('Configure model, context window, and compute target with live VRAM budgeting', '双栏配置模型、上下文与算力节点，显存实时联动'),
+    },
+    compute: {
+      title: tx('Compute Nodes', '算力节点'),
+      subtitle: tx('Local GPU, Apple Silicon, SSH hosts, and cloud GPU quotas', '本机 GPU、SSH 与多云平台登录及配额'),
+    },
+    models: {
+      title: tx('Models', '模型库'),
+      subtitle: tx('Curated presets, local Ollama, and URL import', '精选预设、本机 Ollama 与链接导入'),
+    },
+    chat: {
+      title: tx('Quick Chat', '快速试聊'),
+      subtitle: tx('Built-in streaming test chat (persists across view switches)', '内置轻量调试对话（切页不断流）'),
+    },
+    activity: {
+      title: tx('Activity', '运行记录'),
+      subtitle: tx('Live deployment logs and stage history', '实时部署日志与阶段回溯'),
+    },
+  };
   const [state, setState] = useState<AppState | null>(null);
   const [offline, setOffline] = useState(false);
   const [view, setView] = useState<ViewId>('services');
@@ -180,17 +200,24 @@ export default function App() {
   };
 
   const handleShutdownAll = async () => {
-    if (!window.confirm('确认停止全部受管模型服务并释放可保数据的云 GPU？AetherHub 控制面将继续保持运行。')) {
+    if (
+      !window.confirm(
+        tx(
+          'Stop all managed model services and release cloud GPUs? The AetherHub control plane will keep running.',
+          '确认停止全部受管模型服务并释放可保数据的云 GPU？AetherHub 控制面将继续保持运行。',
+        ),
+      )
+    ) {
       return;
     }
     try {
       const job = await apiRequest<{ id: string }>('/api/shutdown-all', { body: {} });
-      notify('已发起全部安全停机任务');
+      notify(tx('Safe shutdown started for all services', '已发起全部安全停机任务'));
       setFocusJobId(job.id);
       setView('activity');
       await fetchState();
     } catch (err) {
-      notify(err instanceof Error ? err.message : '停机请求失败', 'error');
+      notify(err instanceof Error ? err.message : tx('Shutdown request failed', '停机请求失败'), 'error');
     }
   };
 
@@ -198,7 +225,7 @@ export default function App() {
     if (!state?.gateway?.base_url) return;
     if (await copyToClipboard(state.gateway.base_url)) {
       setCopiedGw(true);
-      notify('已复制统一网关地址');
+      notify(tx('Copied unified gateway URL', '已复制统一网关地址'));
       setTimeout(() => setCopiedGw(false), 1500);
     }
   };
@@ -215,11 +242,11 @@ export default function App() {
   const canShutdownAll = readyCount > 0 || runningCount > 0 || hasRunningCloudPlatform;
 
   const navItems: Array<{ id: ViewId; label: string; icon: typeof Layers; badge?: number }> = [
-    { id: 'services', label: '服务台', icon: Layers, badge: readyCount || undefined },
-    { id: 'compute', label: '算力节点', icon: Cpu },
-    { id: 'models', label: '模型库', icon: Box },
-    { id: 'chat', label: '快速试聊', icon: MessageSquare, badge: readyTextCount || undefined },
-    { id: 'activity', label: '运行记录', icon: Activity, badge: runningCount || undefined },
+    { id: 'services', label: tx('Services', '服务台'), icon: Layers, badge: readyCount || undefined },
+    { id: 'compute', label: tx('Compute Nodes', '算力节点'), icon: Cpu },
+    { id: 'models', label: tx('Models', '模型库'), icon: Box },
+    { id: 'chat', label: tx('Quick Chat', '快速试聊'), icon: MessageSquare, badge: readyTextCount || undefined },
+    { id: 'activity', label: tx('Activity', '运行记录'), icon: Activity, badge: runningCount || undefined },
   ];
 
   return (
@@ -241,7 +268,7 @@ export default function App() {
         </div>
 
         <div className="mb-1.5 px-2.5 text-[10.5px] font-semibold uppercase tracking-wider text-[#959AA5]">
-          工作区
+          {tx('Workspace', '工作区')}
         </div>
 
         {/* Navigation */}
@@ -284,11 +311,38 @@ export default function App() {
 
         {/* Compact Gateway Telemetry Card */}
         <div className="space-y-2 border-t border-[#E6E8EC] pt-3">
+          <div className="flex items-center justify-between rounded-lg border border-[#E6E8EC] bg-white/80 px-2.5 py-1.5 text-[11px]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[#555966]">
+              <Globe className="h-3.5 w-3.5 text-[#777C87]" />
+              {tx('Language', '界面语言')}
+            </span>
+            <div className="inline-flex rounded-md bg-[#F2F3F6] p-0.5 text-[10.5px] font-medium">
+              <button
+                type="button"
+                onClick={() => setLocale('en')}
+                className={`rounded px-1.5 py-0.5 transition ${
+                  locale === 'en' ? 'bg-[#111113] text-white' : 'text-[#646873] hover:text-[#111113]'
+                }`}
+              >
+                EN
+              </button>
+              <button
+                type="button"
+                onClick={() => setLocale('zh')}
+                className={`rounded px-1.5 py-0.5 transition ${
+                  locale === 'zh' ? 'bg-[#111113] text-white' : 'text-[#646873] hover:text-[#111113]'
+                }`}
+              >
+                中文
+              </button>
+            </div>
+          </div>
+
           {state?.gateway?.base_url && (
             <div
               onClick={() => setConnModal({ open: true, mode: 'gateway' })}
               className="cursor-pointer rounded-xl border border-[#E6E8EC] bg-white px-2.5 py-2 shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:border-[#C5C9D2]"
-              title="点击查看统一网关密钥与客户端接入配置"
+              title={tx('View gateway API key and client setup', '点击查看统一网关密钥与客户端接入配置')}
             >
               <div className="flex items-center justify-between text-[11px]">
                 <span className="flex items-center gap-1.5 font-medium text-[#3F434D]">
@@ -297,7 +351,7 @@ export default function App() {
                       offline ? 'bg-rose-500' : readyCount > 0 ? 'bg-emerald-500' : 'bg-neutral-300'
                     }`}
                   />
-                  {offline ? '已断开' : '统一网关'}
+                  {offline ? tx('Offline', '已断开') : tx('Gateway', '统一网关')}
                   {!offline && (
                     <span
                       className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] ${
@@ -306,7 +360,7 @@ export default function App() {
                           : 'bg-[#F4F5F7] text-[#8A8F98]'
                       }`}
                     >
-                      {readyCount > 0 ? `${readyCount} 在线` : '待部署'}
+                      {readyCount > 0 ? tx(`${readyCount} Live`, `${readyCount} 在线`) : tx('Idle', '待部署')}
                     </span>
                   )}
                 </span>
@@ -317,7 +371,7 @@ export default function App() {
                     void copySidebarGateway();
                   }}
                   className="text-[#8A8F98] hover:text-[#111113]"
-                  title="复制统一网关地址"
+                  title={tx('Copy unified gateway URL', '复制统一网关地址')}
                 >
                   {copiedGw ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
                 </button>
@@ -334,16 +388,16 @@ export default function App() {
               onClick={() => void handleShutdownAll()}
               title={
                 readyCount > 0 || runningCount > 0
-                  ? '停止全部受管模型服务并释放云端 GPU'
-                  : '检测到云端算力实例处于待命状态，点击可释放云卡停扣费'
+                  ? tx('Stop all managed services and release cloud GPUs', '停止全部受管模型服务并释放云端 GPU')
+                  : tx('Idle cloud instances detected; click to release and stop billing', '检测到云端算力实例处于待命状态，点击可释放云卡停扣费')
               }
               className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-[#646873] transition hover:bg-rose-50 hover:text-rose-700"
             >
               <span className="flex items-center gap-2">
                 <Power className="h-3.5 w-3.5" />
                 {readyCount === 0 && runningCount === 0 && hasRunningCloudPlatform
-                  ? '释放待命云卡'
-                  : '停止全部云服务'}
+                  ? tx('Release Idle GPUs', '释放待命云卡')
+                  : tx('Stop All Cloud Services', '停止全部云服务')}
               </span>
               {readyCount === 0 && runningCount === 0 && hasRunningCloudPlatform && (
                 <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
@@ -364,10 +418,13 @@ export default function App() {
                 className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-1 text-[12px] font-medium text-[#3F434D] transition hover:border-[#111113] hover:text-[#111113]"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
-                返回{VIEW_META[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}
+                {tx(
+                  `Back to ${viewMeta[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}`,
+                  `返回${viewMeta[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}`,
+                )}
               </button>
             )}
-            <span className="font-semibold text-[#111113]">{VIEW_META[view].title}</span>
+            <span className="font-semibold text-[#111113]">{viewMeta[view].title}</span>
           </div>
 
           {view !== 'deploy' && (
@@ -377,7 +434,7 @@ export default function App() {
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white shadow-xs transition hover:bg-neutral-800"
             >
               <Plus className="h-3.5 w-3.5" />
-              部署模型
+              {tx('Deploy Model', '部署模型')}
             </button>
           )}
         </header>
@@ -390,14 +447,14 @@ export default function App() {
           {offline && (
             <div className="mx-auto mb-4 flex max-w-[1100px] items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-[12.5px] text-rose-700">
               <WifiOff className="h-4 w-4 shrink-0" />
-              <span>本机后台服务暂未响应，正在自动重连…</span>
+              <span>{tx('Local backend is unreachable. Reconnecting automatically…', '本机后台服务暂未响应，正在自动重连…')}</span>
             </div>
           )}
 
           <ErrorBoundary onReset={() => setView('services')}>
             {!state ? (
               <div className="flex h-full items-center justify-center text-[13px] text-[#8A8F98]">
-                正在连接 AetherHub 本机控制面…
+                {tx('Connecting to AetherHub local control plane…', '正在连接 AetherHub 本机控制面…')}
               </div>
             ) : (
               <>
@@ -405,7 +462,7 @@ export default function App() {
                   <DeployWorkspace
                     initialModel={deployInitialModel}
                     initialSourceMode={deployInitialMode}
-                    returnLabel={VIEW_META[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}
+                    returnLabel={viewMeta[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}
                     state={state}
                     platforms={platforms}
                     onBack={() => setView(deployReturnView === 'deploy' ? 'services' : deployReturnView)}

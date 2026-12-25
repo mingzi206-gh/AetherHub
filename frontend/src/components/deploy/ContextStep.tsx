@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronRight, SlidersHorizontal } from 'lucide-react';
 import { formatContext } from '../../lib/api';
+import { useI18n } from '../../lib/i18n';
 import {
   CONTEXT_PRESETS,
   type DraftItem,
@@ -31,6 +32,7 @@ export function ContextStep({
   isCustomCtx,
   updateRow,
 }: ContextStepProps) {
+  const { tx } = useI18n();
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const contextButtons =
@@ -62,22 +64,22 @@ export function ContextStep({
   const showAdvanced = advancedOpen || isCustomTier || isCustomCtx;
 
   const fitLabel = overVram
-    ? { text: '超出显存', cls: 'text-rose-700' }
+    ? { text: tx('Over VRAM', '超出显存'), cls: 'text-rose-700' }
     : usagePct !== null && usagePct >= 85
-      ? { text: '显存较紧', cls: 'text-amber-700' }
-      : { text: '充裕', cls: 'text-emerald-700' };
+      ? { text: tx('Tight VRAM', '显存较紧'), cls: 'text-amber-700' }
+      : { text: tx('Comfortable', '充裕'), cls: 'text-emerald-700' };
 
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[12.5px] font-semibold text-[#111113]">2. 上下文长度</span>
+        <span className="text-[12.5px] font-semibold text-[#111113]">{tx('2. Context Length', '2. 上下文长度')}</span>
         <button
           type="button"
           onClick={() => setAdvancedOpen((v) => !v)}
           className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[#646873] transition hover:text-[#111113]"
         >
           <SlidersHorizontal className="h-3 w-3" />
-          {showAdvanced ? '收起高级明细' : '高级与显存明细'}
+          {showAdvanced ? tx('Hide VRAM Details', '收起高级明细') : tx('Advanced & VRAM Breakdown', '高级与显存明细')}
           {showAdvanced ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
         </button>
       </div>
@@ -95,13 +97,13 @@ export function ContextStep({
               : 'border-[#E2E5EA] bg-white text-[#111113] hover:border-[#111113]'
           }`}
         >
-          <span className="text-[12.5px] font-medium">标准对话</span>
+          <span className="text-[12.5px] font-medium">{tx('Standard Chat', '标准对话')}</span>
           <span
             className={`font-mono text-[11px] ${
               row.context === standardCtx ? 'text-white/75' : 'text-[#8A8F98]'
             }`}
           >
-            {formatContext(standardCtx)} · 速度快
+            {formatContext(standardCtx)} · {tx('Fast', '速度快')}
           </span>
         </button>
 
@@ -117,19 +119,19 @@ export function ContextStep({
                 : 'border-[#E2E5EA] bg-white text-[#111113] hover:border-[#111113]'
             }`}
           >
-            <span className="text-[12.5px] font-medium">长文本 / Agent</span>
+            <span className="text-[12.5px] font-medium">{tx('Long / Agent', '长文本 / Agent')}</span>
             <span
               className={`font-mono text-[11px] ${
                 row.context === longCtxCandidate ? 'text-white/75' : 'text-[#8A8F98]'
               }`}
             >
-              {formatContext(longCtxCandidate)} · 适合 Agent
+              {formatContext(longCtxCandidate)} · {tx('Agent', '适合 Agent')}
             </span>
           </button>
         ) : (
           <div className="flex flex-col items-start justify-center rounded-xl border border-dashed border-[#E6E8EC] bg-[#FAFAFA] px-3 py-2 text-[#9CA0AB]">
-            <span className="text-[12px]">长文本</span>
-            <span className="text-[10.5px]">当前卡已达上限</span>
+            <span className="text-[12px]">{tx('Long Context', '长文本')}</span>
+            <span className="text-[10.5px]">{tx('At GPU limit', '当前卡已达上限')}</span>
           </div>
         )}
 
@@ -144,13 +146,13 @@ export function ContextStep({
                 : 'border-[#E2E5EA] bg-white text-[#3F434D] hover:border-[#111113]'
           }`}
         >
-          <span className="text-[12.5px] font-medium">自定义</span>
+          <span className="text-[12.5px] font-medium">{tx('Custom', '自定义')}</span>
           <span
             className={`font-mono text-[11px] ${
               isCustomTier ? 'text-white/75' : 'text-[#8A8F98]'
             }`}
           >
-            {isCustomTier ? formatContext(row.context) : '任意长度 / 1M'}
+            {isCustomTier ? formatContext(row.context) : tx('Any length / 1M', '任意长度 / 1M')}
           </span>
         </button>
       </div>
@@ -168,7 +170,8 @@ export function ContextStep({
               />
             </div>
             <span className="truncate font-mono text-[#4A4E5A] tabular-nums">
-              显存约 {displayTotal.toFixed(1)}
+              {tx('Est. VRAM ', '显存约 ')}
+              {displayTotal.toFixed(1)}
               {targetVram > 0 ? ` / ${targetVram}G (${usagePct}%)` : 'G'}
             </span>
             <span className={`shrink-0 font-medium ${fitLabel.cls}`}>{fitLabel.text}</span>
@@ -187,7 +190,7 @@ export function ContextStep({
               className="inline-flex items-center gap-1 font-medium text-amber-700 hover:underline"
             >
               <AlertTriangle className="h-3 w-3" />
-              适配 {formatContext(smartCtx)}
+              {tx(`Fit ${formatContext(smartCtx)}`, `适配 ${formatContext(smartCtx)}`)}
             </button>
           )}
         </div>
@@ -238,9 +241,9 @@ export function ContextStep({
                     ...(parsed ? { context: parsed } : {}),
                   }));
                 }}
-                placeholder={isCustomCtx ? String(row.context) : '如 24K / 1M'}
+                placeholder={isCustomCtx ? String(row.context) : tx('e.g. 24K / 1M', '如 24K / 1M')}
                 className="w-24 bg-transparent font-mono text-[11.5px] text-[#111113] outline-none placeholder:font-sans placeholder:text-[#9CA0AB]"
-                aria-label="自定义上下文长度"
+                aria-label={tx('Custom context length', '自定义上下文长度')}
               />
             </div>
           </div>
@@ -249,7 +252,7 @@ export function ContextStep({
             <div className="space-y-2 border-t border-[#EAECEF] pt-2.5 text-[11.5px]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-mono text-[#3F434D] tabular-nums">
-                  {row.context.toLocaleString()} tokens · 预估{' '}
+                  {row.context.toLocaleString()} tokens · {tx('Est.', '预估')}{' '}
                   <strong className={overVram ? 'text-rose-700' : 'text-[#111113]'}>
                     ~{displayTotal.toFixed(2)} GB
                   </strong>
@@ -273,7 +276,7 @@ export function ContextStep({
                     className="inline-flex items-center gap-1 font-medium text-amber-700 hover:underline"
                   >
                     <AlertTriangle className="h-3 w-3" />
-                    适配 {formatContext(smartCtx)}
+                    {tx(`Fit ${formatContext(smartCtx)}`, `适配 ${formatContext(smartCtx)}`)}
                   </button>
                 )}
               </div>
@@ -282,35 +285,37 @@ export function ContextStep({
                 <div
                   className="h-full bg-[#111113] transition-all duration-200"
                   style={{ width: `${wPct}%` }}
-                  title={`权重 ${displayWeights}G`}
+                  title={tx(`Weights ${displayWeights}G`, `权重 ${displayWeights}G`)}
                 />
                 <div
                   className={`h-full transition-all duration-200 ${overVram ? 'bg-rose-500' : 'bg-emerald-500'}`}
                   style={{ width: `${kvPct}%` }}
-                  title={`KV 缓存 ${displayKv}G`}
+                  title={tx(`KV Cache ${displayKv}G`, `KV 缓存 ${displayKv}G`)}
                 />
                 <div
                   className="h-full bg-[#B4BAC6] transition-all duration-200"
                   style={{ width: `${ovPct}%` }}
-                  title={`运行开销 ${displayOverhead}G`}
+                  title={tx(`Overhead ${displayOverhead}G`, `运行开销 ${displayOverhead}G`)}
                 />
               </div>
 
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-[#646873] tabular-nums">
                 <span className="inline-flex items-center gap-1.5">
                   <span className="h-2 w-2 rounded-full bg-[#111113]" />
-                  权重 {displayWeights}G
+                  {tx('Weights', '权重')} {displayWeights}G
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className={`h-2 w-2 rounded-full ${overVram ? 'bg-rose-500' : 'bg-emerald-500'}`} />
-                  KV 缓存 {displayKv}G{planMatch?.exact_kv ? ' (精确)' : ''}
+                  {tx('KV Cache', 'KV 缓存')} {displayKv}G{planMatch?.exact_kv ? tx(' (exact)', ' (精确)') : ''}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="h-2 w-2 rounded-full bg-[#B4BAC6]" />
-                  运行开销 {displayOverhead}G
+                  {tx('Overhead', '运行开销')} {displayOverhead}G
                 </span>
                 {planMatch && planMatch.ram_offload_gib > 0 && (
-                  <span className="text-indigo-700">+ 内存卸载 {planMatch.ram_offload_gib}G</span>
+                  <span className="text-indigo-700">
+                    {tx(`+ RAM Offload ${planMatch.ram_offload_gib}G`, `+ 内存卸载 ${planMatch.ram_offload_gib}G`)}
+                  </span>
                 )}
               </div>
             </div>

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { DeployPlanItem, DeployPlanResponse, HfInspectResponse } from '../types';
 import { apiRequest } from '../lib/api';
+import { useI18n } from '../lib/i18n';
 import { ComputeTargetStep } from './deploy/ComputeTargetStep';
 import { ContextStep } from './deploy/ContextStep';
 import { LinkInspectPanel } from './deploy/LinkInspectPanel';
@@ -52,6 +53,7 @@ export function DeployWorkspace({
   onSubmitted,
   onNotify,
 }: DeployWorkspaceProps) {
+  const { tx, isZh, tProvider, tModelName, tModelDesc, tWebAppTitle, tTag, tPlanReason, tPlanSummary } = useI18n();
   const [rows, setRows] = useState<DraftItem[]>([]);
   const [activeIdx, setActiveIdx] = useState(0);
   const [submitting, setSubmitting] = useState(false);
@@ -217,55 +219,75 @@ export function DeployWorkspace({
     if (providerId === 'colab-t4') {
       const readyAccs = (snap?.accounts || []).filter((a) => a.login === 'ready');
       const freeAccs = readyAccs.filter((a) => a.tier === 'free' || (a.balance !== null && a.balance < 0.5));
-      if (freeAccs.length > 0) return { text: `${freeAccs.length} 个免费号可用`, tone: 'ok' };
-      if (readyAccs.length > 0) return { text: 'T4 不扣 CU · 复用当前池', tone: 'muted' };
-      return { text: '免费 T4', tone: 'muted' };
+      if (freeAccs.length > 0) {
+        return {
+          text: tx(`${freeAccs.length} free acct${freeAccs.length > 1 ? 's' : ''}`, `${freeAccs.length} 个免费号可用`),
+          tone: 'ok',
+        };
+      }
+      if (readyAccs.length > 0) return { text: tx('0 CU/h · reuses pool', 'T4 不扣 CU · 复用当前池'), tone: 'muted' };
+      return { text: tx('Free T4', '免费 T4'), tone: 'muted' };
     }
     const q = snap?.quota;
     if (providerId === 'radeon') {
       const creditPart =
         q && typeof q.remaining === 'number' && Number.isFinite(q.remaining)
-          ? `剩 ${q.remaining.toFixed(1)} 积分`
+          ? tx(`${q.remaining.toFixed(1)} cr left`, `剩 ${q.remaining.toFixed(1)} 积分`)
           : snap?.unlimited_credits
-            ? '无限积分'
-            : '48G 长上下文';
+            ? tx('Unlimited credits', '无限积分')
+            : tx('48G long context', '48G 长上下文');
       const pstate = String(snap?.pool_status?.state || '').toLowerCase();
       const fit = typeof snap?.pool_status?.fit_count === 'number' ? snap.pool_status.fit_count : null;
       if (snap?.runtime === 'running') {
-        return { text: `${creditPart} · 实例运行中`, tone: 'ok' };
+        return { text: tx(`${creditPart} · running`, `${creditPart} · 实例运行中`), tone: 'ok' };
       }
       if (pstate === 'full') {
-        return { text: `${creditPart} · 池已满（部署后自动持续排队）`, tone: 'warn' };
+        return {
+          text: tx(`${creditPart} · pool full (auto-queues)`, `${creditPart} · 池已满（部署后自动持续排队）`),
+          tone: 'warn',
+        };
       }
       if (pstate === 'tight') {
-        return { text: `${creditPart} · 余量紧${fit !== null ? `(${fit})` : ''} · 自动开机`, tone: 'warn' };
+        return {
+          text: tx(
+            `${creditPart} · tight${fit !== null ? ` (${fit})` : ''} · auto-launch`,
+            `${creditPart} · 余量紧${fit !== null ? `(${fit})` : ''} · 自动开机`,
+          ),
+          tone: 'warn',
+        };
       }
       if (pstate === 'available') {
-        return { text: `${creditPart} · 空位${fit !== null ? ` ${fit}` : ''} · 免手点开机`, tone: 'ok' };
+        return {
+          text: tx(
+            `${creditPart} · ${fit !== null ? `${fit} open` : 'open'} · auto-launch`,
+            `${creditPart} · 空位${fit !== null ? ` ${fit}` : ''} · 免手点开机`,
+          ),
+          tone: 'ok',
+        };
       }
-      return { text: `${creditPart} · 自动开机`, tone: 'muted' };
+      return { text: tx(`${creditPart} · auto-launch`, `${creditPart} · 自动开机`), tone: 'muted' };
     }
     if (q && typeof q.remaining === 'number' && Number.isFinite(q.remaining)) {
       if (q.unit === 'hours') {
         const hrs = q.remaining.toFixed(1);
         if (providerId === 'kaggle') {
-          return { text: `剩 ${hrs}h · 易排队`, tone: 'warn' };
+          return { text: tx(`${hrs}h left · may queue`, `剩 ${hrs}h · 易排队`), tone: 'warn' };
         }
-        return { text: `剩 ${hrs}h`, tone: q.remaining <= 2 ? 'warn' : 'muted' };
+        return { text: tx(`${hrs}h left`, `剩 ${hrs}h`), tone: q.remaining <= 2 ? 'warn' : 'muted' };
       }
       if (q.unit === 'CU') {
-        return { text: `剩 ${q.remaining.toFixed(1)} CU`, tone: q.remaining < 5 ? 'warn' : 'muted' };
+        return { text: tx(`${q.remaining.toFixed(1)} CU left`, `剩 ${q.remaining.toFixed(1)} CU`), tone: q.remaining < 5 ? 'warn' : 'muted' };
       }
       if (q.unit === 'credits') {
-        return { text: `剩 ${q.remaining.toFixed(1)} 积分`, tone: q.remaining < 2 ? 'warn' : 'muted' };
+        return { text: tx(`${q.remaining.toFixed(1)} cr left`, `剩 ${q.remaining.toFixed(1)} 积分`), tone: q.remaining < 2 ? 'warn' : 'muted' };
       }
-      return { text: `剩 ${q.remaining.toFixed(1)} ${q.unit}`, tone: 'muted' };
+      return { text: tx(`${q.remaining.toFixed(1)} ${q.unit} left`, `剩 ${q.remaining.toFixed(1)} ${q.unit}`), tone: 'muted' };
     }
-    if (providerId === 'kaggle') return { text: '易排队', tone: 'warn' };
-    if (providerId === 'radeon') return { text: '48G 长上下文', tone: 'muted' };
-    if (providerId === 'modelscope-nvidia') return { text: 'A10 稳定', tone: 'muted' };
-    if (providerId === 'modelscope-amd') return { text: '192G 大显存', tone: 'muted' };
-    if (providerId === 'colab-a100') return { text: '高显存池', tone: 'muted' };
+    if (providerId === 'kaggle') return { text: tx('May queue', '易排队'), tone: 'warn' };
+    if (providerId === 'radeon') return { text: tx('48G long context', '48G 长上下文'), tone: 'muted' };
+    if (providerId === 'modelscope-nvidia') return { text: tx('A10 stable', 'A10 稳定'), tone: 'muted' };
+    if (providerId === 'modelscope-amd') return { text: tx('192G huge VRAM', '192G 大显存'), tone: 'muted' };
+    if (providerId === 'colab-a100') return { text: tx('High-VRAM pool', '高显存池'), tone: 'muted' };
     return {};
   };
 
@@ -290,7 +312,7 @@ export function DeployWorkspace({
       const usable = localEngineReady;
       list.push({
         id: 'local-gpu',
-        name: '本机 GPU · Ollama / llama.cpp',
+        name: tProvider('local-gpu', '本机 GPU · Ollama / llama.cpp'),
         vram,
         kind: 'local',
         ready: usable,
@@ -298,14 +320,16 @@ export function DeployWorkspace({
         fitsVram: true,
         tightVram: false,
         statusText: !localEngineReady
-          ? '未检测到引擎'
+          ? tx('No Engine', '未检测到引擎')
           : state.local?.llama?.binary || state.local?.llama?.running
-            ? 'llama.cpp 就绪'
-            : 'Ollama 就绪',
+            ? tx('llama.cpp Ready', 'llama.cpp 就绪')
+            : tx('Ollama Ready', 'Ollama 就绪'),
         statusTone: usable ? 'ok' : 'muted',
-        costBadge: '本机',
+        costBadge: tx('Local', '本机'),
         costTone: 'local',
-        reason: usable ? '本机磁盘权重直接加载，零下载与零云端延迟' : '请先配置本机 llama-server 路径',
+        reason: usable
+          ? tx('Loads directly from local disk with zero download or cloud latency.', '本机磁盘权重直接加载，零下载与零云端延迟')
+          : tx('Configure your local llama-server path in Compute Nodes first.', '请先配置本机 llama-server 路径'),
         score: 120,
       });
       return list;
@@ -327,7 +351,7 @@ export function DeployWorkspace({
         const meta = getCloudMetaHint(prov.id);
         list.push({
           id: prov.id,
-          name: prov.name,
+          name: tProvider(prov.id, prov.name),
           vram: prov.vram_gib,
           kind: 'cloud',
           ready: running,
@@ -335,16 +359,16 @@ export function DeployWorkspace({
           fitsVram: true,
           tightVram: false,
           statusText: running
-            ? '云卡待命'
+            ? tx('GPU Warm', '云卡待命')
             : loggedIn
-              ? '已登录'
+              ? tx('Signed In', '已登录')
               : snap?.login === 'expired'
-                ? '登录过期'
+                ? tx('Expired', '登录过期')
                 : snap?.login === 'unconfigured'
-                  ? '未登录'
-                  : '待查询',
+                  ? tx('Not Signed In', '未登录')
+                  : tx('Checking', '待查询'),
           statusTone: running || loggedIn ? 'ok' : snap?.login === 'expired' ? 'warn' : 'muted',
-          ...(prov.id === 'colab-a100' ? { costBadge: '按 CU', costTone: 'paid' as const } : {}),
+          ...(prov.id === 'colab-a100' ? { costBadge: tx('Billed CU', '按 CU'), costTone: 'paid' as const } : {}),
           metaHint: meta.text,
           metaTone: meta.tone,
           score: (running ? 110 : loggedIn ? 90 : 40) + (pid === preset?.provider ? 15 : 0),
@@ -362,14 +386,20 @@ export function DeployWorkspace({
         const meta = getCloudMetaHint(ms.id);
         list.push({
           id: ms.id,
-          name: ms.name,
+          name: tProvider(ms.id, ms.name),
           vram: ms.vram_gib,
           kind: 'cloud',
           ready: running,
           loggedIn,
           fitsVram: true,
           tightVram: false,
-          statusText: running ? '云卡待命' : loggedIn ? '已登录' : snap?.login === 'expired' ? '登录过期' : '未登录',
+          statusText: running
+            ? tx('GPU Warm', '云卡待命')
+            : loggedIn
+              ? tx('Signed In', '已登录')
+              : snap?.login === 'expired'
+                ? tx('Expired', '登录过期')
+                : tx('Not Signed In', '未登录'),
           statusTone: running || loggedIn ? 'ok' : snap?.login === 'expired' ? 'warn' : 'muted',
           metaHint: meta.text,
           metaTone: meta.tone,
@@ -388,11 +418,11 @@ export function DeployWorkspace({
           loggedIn: true,
           fitsVram: fits,
           tightVram: false,
-          statusText: fits ? 'SSH 就绪' : '单卡显存不足',
+          statusText: fits ? tx('SSH Ready', 'SSH 就绪') : tx('VRAM Too Low', '单卡显存不足'),
           statusTone: fits ? 'ok' : 'err',
-          costBadge: '自有 SSH',
+          costBadge: tx('Own SSH', '自有 SSH'),
           costTone: 'local',
-          reason: fits ? undefined : `需 22G / 最大单卡 ${maxSingle}G`,
+          reason: fits ? undefined : tx(`Needs 22G / max single GPU ${maxSingle}G`, `需 22G / 最大单卡 ${maxSingle}G`),
           score: fits ? 95 : 5,
         });
       }
@@ -431,15 +461,21 @@ export function DeployWorkspace({
         const { fits, tight } = evalVram(vram);
         const usable = localEngineReady && (fits || spec.isOllama);
         let reason: string | undefined;
-        if (!localEngineReady) reason = '未检测到 Ollama / llama.cpp';
+        if (!localEngineReady) reason = tx('Ollama / llama.cpp not detected', '未检测到 Ollama / llama.cpp');
         else if (!fits && !spec.isOllama) {
           reason = state.local?.unified_memory
-            ? `Metal 显存预算不足（需 ~${est.totalGib}G / Metal ${vram}G${state.local.system_ram_gib ? ` · 统一内存 ${state.local.system_ram_gib}G` : ''}）`
-            : `显存不足（需 ~${est.totalGib}G / 本机 ${vram}G）`;
+            ? tx(
+                `Insufficient Metal budget (~${est.totalGib}G needed / Metal ${vram}G${state.local.system_ram_gib ? ` · Unified ${state.local.system_ram_gib}G` : ''})`,
+                `Metal 显存预算不足（需 ~${est.totalGib}G / Metal ${vram}G${state.local.system_ram_gib ? ` · 统一内存 ${state.local.system_ram_gib}G` : ''}）`,
+              )
+            : tx(
+                `Insufficient VRAM (~${est.totalGib}G needed / local ${vram}G)`,
+                `显存不足（需 ~${est.totalGib}G / 本机 ${vram}G）`,
+              );
         }
         list.push({
           id: p.id,
-          name: p.name,
+          name: tProvider(p.id, p.name),
           vram,
           kind: 'local',
           ready: usable,
@@ -447,12 +483,12 @@ export function DeployWorkspace({
           fitsVram: fits || spec.isOllama,
           tightVram: tight,
           statusText: !localEngineReady
-            ? '未检测到引擎'
+            ? tx('No Engine', '未检测到引擎')
             : state.local?.ollama?.running
-              ? 'Ollama 就绪'
-              : 'llama.cpp 就绪',
+              ? tx('Ollama Ready', 'Ollama 就绪')
+              : tx('llama.cpp Ready', 'llama.cpp 就绪'),
           statusTone: usable ? (tight ? 'warn' : 'ok') : 'muted',
-          costBadge: '本机',
+          costBadge: tx('Local', '本机'),
           costTone: 'local',
           vramUsedGib: est.totalGib,
           reason,
@@ -488,26 +524,26 @@ export function DeployWorkspace({
       const fits = rawEval.fits || hybridAllowed;
       const tight = rawEval.tight || hybridAllowed;
       const statusText = running
-        ? '云卡待命'
+        ? tx('GPU Warm', '云卡待命')
         : isStarting
-          ? '开机中'
+          ? tx('Starting', '开机中')
           : radeonPoolFull
-            ? '池已满·可排队'
+            ? tx('Full · Queues', '池已满·可排队')
             : radeonPoolTight
-              ? '余量紧·自动开'
+              ? tx('Tight · Auto', '余量紧·自动开')
               : p.id === 'radeon' && loggedIn
-                ? '可自动开机'
+                ? tx('Auto-Launch', '可自动开机')
                 : needsManualStart
                   ? snap?.runtime === 'stopped'
-                    ? '已关机'
-                    : '需先开机'
+                    ? tx('Stopped', '已关机')
+                    : tx('Start Needed', '需先开机')
                   : loggedIn
-                    ? '已登录'
+                    ? tx('Signed In', '已登录')
                     : snap?.login === 'expired'
-                      ? '登录过期'
+                      ? tx('Expired', '登录过期')
                       : snap?.login === 'unconfigured'
-                        ? '未登录'
-                        : '待查询';
+                        ? tx('Not Signed In', '未登录')
+                        : tx('Checking', '待查询');
       const statusTone = !fits
         ? 'err'
         : isStarting || needsManualStart || radeonPoolFull || radeonPoolTight
@@ -520,15 +556,27 @@ export function DeployWorkspace({
               ? 'warn'
               : 'muted';
       const reason = !fits
-        ? `显存不足（需 ~${est.totalGib}G / 仅 ${effectiveVram}G）`
+        ? tx(
+            `Insufficient VRAM (~${est.totalGib}G needed / ${effectiveVram}G avail)`,
+            `显存不足（需 ~${est.totalGib}G / 仅 ${effectiveVram}G）`,
+          )
         : hybridAllowed
-          ? '混合卸载模式（24G 显存 + 32G 内存，llama.cpp 自动分载）'
+          ? tx(
+              'Hybrid offload (24G VRAM + 32G RAM via llama.cpp auto-split)',
+              '混合卸载模式（24G 显存 + 32G 内存，llama.cpp 自动分载）',
+            )
           : tight
-            ? '显存较紧，建议适当调低上下文'
+            ? tx('Tight VRAM; consider lowering context length', '显存较紧，建议适当调低上下文')
             : isPaidColab
               ? colabMeta?.mode === 'single' && colabMeta.order[0]
-                ? `已指定单卡 ${colabMeta.order[0]} · 按 CU 计费`
-                : `轮询 ${colabMeta?.order.join('›')} · 按 CU 计费`
+                ? tx(
+                    `Pinned ${colabMeta.order[0]} · billed by CU`,
+                    `已指定单卡 ${colabMeta.order[0]} · 按 CU 计费`,
+                  )
+                : tx(
+                    `Pool ${colabMeta?.order.join('›')} · billed by CU`,
+                    `轮询 ${colabMeta?.order.join('›')} · 按 CU 计费`,
+                  )
               : undefined;
       const efficiencyBonus = fits ? Math.max(0, 12 - Math.floor(effectiveVram / 24)) : 0;
       const kagglePenalty = p.id === 'kaggle' ? -4 : 0;
@@ -542,11 +590,11 @@ export function DeployWorkspace({
       const meta = getCloudMetaHint(effectiveTargetId);
       const displayName = isColabCard
         ? colabMeta?.isFreeT4
-          ? 'Google Colab · 免费 T4 (15GB)'
+          ? tx('Google Colab · Free T4 (15GB)', 'Google Colab · 免费 T4 (15GB)')
           : colabMeta?.mode === 'single' && colabMeta.order[0]
             ? `Google Colab · ${colabMeta.order[0]} (${effectiveVram}GB)`
-            : `Google Colab · 付费 GPU 池 (${effectiveVram}GB)`
-        : p.name;
+            : tx(`Google Colab · Paid GPU Pool (${effectiveVram}GB)`, `Google Colab · 付费 GPU 池 (${effectiveVram}GB)`)
+        : tProvider(p.id, p.name);
 
       list.push({
         id: effectiveTargetId,
@@ -559,7 +607,7 @@ export function DeployWorkspace({
         tightVram: tight,
         statusText,
         statusTone,
-        ...(isPaidColab ? { costBadge: '按 CU', costTone: 'paid' as const } : {}),
+        ...(isPaidColab ? { costBadge: tx('Billed CU', '按 CU'), costTone: 'paid' as const } : {}),
         metaHint: meta.text,
         metaTone: meta.tone,
         vramUsedGib: est.totalGib,
@@ -583,12 +631,12 @@ export function DeployWorkspace({
           loggedIn: true,
           fitsVram: fits,
           tightVram: tight,
-          statusText: fits ? 'SSH 就绪' : '显存不足',
+          statusText: fits ? tx('SSH Ready', 'SSH 就绪') : tx('VRAM Too Low', '显存不足'),
           statusTone: fits ? (tight ? 'warn' : 'ok') : 'err',
-          costBadge: '自有 SSH',
+          costBadge: tx('Own SSH', '自有 SSH'),
           costTone: 'local',
           vramUsedGib: est.totalGib,
-          reason: !fits ? `需 ~${est.totalGib}G / 总计 ${totalVram}G` : undefined,
+          reason: !fits ? tx(`Needs ~${est.totalGib}G / total ${totalVram}G`, `需 ~${est.totalGib}G / 总计 ${totalVram}G`) : undefined,
           score: fits ? (tight ? 75 : 102) : 8,
         });
       }
@@ -712,15 +760,15 @@ export function DeployWorkspace({
   const safeIdx = rows.length ? Math.min(activeIdx, rows.length - 1) : 0;
 
   const submitBlocker = useMemo(() => {
-    if (!rows.length) return '请添加部署项';
+    if (!rows.length) return tx('Add at least one deployment item', '请添加部署项');
     for (const r of rows) {
       if (r.sourceMode === 'local') {
-        if (!r.localPath.trim()) return '请选择或粘贴本机 .gguf 权重路径';
-        if (!localEngineReady) return '请先在算力节点配置本机 llama-server';
+        if (!r.localPath.trim()) return tx('Select or paste a local .gguf weight file path', '请选择或粘贴本机 .gguf 权重路径');
+        if (!localEngineReady) return tx('Configure local llama-server in Compute Nodes first', '请先在算力节点配置本机 llama-server');
         continue;
       }
       if (r.sourceMode === 'link') {
-        if (!r.inspected) return '请先解析粘贴的模型或 Space 链接';
+        if (!r.inspected) return tx('Inspect the pasted model or Space link first', '请先解析粘贴的模型或 Space 链接');
         if (
           r.inspected.kind !== 'space' &&
           r.inspected.kind !== 'safetensors' &&
@@ -729,29 +777,35 @@ export function DeployWorkspace({
           !(r.inspected.kind === 'image_model' && Boolean(r.selectedImageDeploy || r.inspected.recommended_model)) &&
           !r.selectedHfFile
         ) {
-          return '请选择量化版本';
+          return tx('Select a quantization file', '请选择量化版本');
         }
       }
-      if (!r.machine) return '请选择算力节点';
+      if (!r.machine) return tx('Select a compute node', '请选择算力节点');
       if (r.machine === 'colab-a100') {
         const cm = getColabEligibility(r);
         if (cm.eligibleSet && cm.mode === 'single' && cm.order[0] && !cm.eligibleSet.has(cm.order[0])) {
-          return `当前 Colab 账号权限不支持 ${cm.order[0]}，请改选支持的卡型或切回轮询抢卡`;
+          return tx(
+            `Current Colab account tier does not allow ${cm.order[0]}. Pick a supported GPU or switch to Pool mode.`,
+            `当前 Colab 账号权限不支持 ${cm.order[0]}，请改选支持的卡型或切回轮询抢卡`,
+          );
         }
         if (cm.eligibleSet && cm.mode === 'pool' && cm.activeEligible.length === 0) {
-          return '所选轮询卡型均超出当前 Colab 账号权限，请添加账号支持的卡型（如 A100 / L4）';
+          return tx(
+            'None of the selected pool GPUs are allowed by your Colab tier. Add a supported GPU (e.g. A100 / L4).',
+            '所选轮询卡型均超出当前 Colab 账号权限，请添加账号支持的卡型（如 A100 / L4）',
+          );
         }
       }
       const target = buildRankedTargets(r).find((t) => t.id === r.machine);
       if (target) {
-        if (target.kind === 'local' && !localEngineReady) return '请先配置或启动本机 Ollama / llama.cpp';
+        if (target.kind === 'local' && !localEngineReady) return tx('Configure or start local Ollama / llama.cpp first', '请先配置或启动本机 Ollama / llama.cpp');
         if (target.kind === 'cloud' && platforms[target.id] && !target.loggedIn) {
-          return `请先在算力节点登录「${target.name}」`;
+          return tx(`Sign in to "${target.name}" in Compute Nodes first`, `请先在算力节点登录「${target.name}」`);
         }
       }
     }
     return '';
-  }, [rows, platforms, localEngineReady, state]);
+  }, [rows, platforms, localEngineReady, state, isZh]);
 
   const hasPaidColab = useMemo(
     () => rows.some((r) => r.machine === 'colab-a100'),
@@ -767,7 +821,10 @@ export function DeployWorkspace({
   const pickLocalFile = async (idx: number, target: 'main' | 'mmproj') => {
     if (pickingLocal) return;
     setPickingLocal(target);
-    const title = target === 'main' ? '选择本地 .gguf 主权重文件' : '选择视觉编码器 mmproj-.gguf 文件';
+    const title =
+      target === 'main'
+        ? tx('Select local .gguf main model file', '选择本地 .gguf 主权重文件')
+        : tx('Select vision encoder mmproj-.gguf file', '选择视觉编码器 mmproj-.gguf 文件');
     try {
       let chosen = '';
       if (window.pywebview?.api?.pick_gguf_file) {
@@ -784,7 +841,7 @@ export function DeployWorkspace({
         );
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '打开文件选择器失败，请直接粘贴路径', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to open file picker. Paste the path directly.', '打开文件选择器失败，请直接粘贴路径'), 'error');
     } finally {
       setPickingLocal(null);
     }
@@ -814,10 +871,10 @@ export function DeployWorkspace({
         localPath: '',
         localMmprojPath: '',
       }));
-      onNotify(`已读取本机权重：${res.model.name}`);
+      onNotify(tx(`Loaded local weights: ${res.model.name}`, `已读取本机权重：${res.model.name}`));
       void requestPlanForModel(row.key, res.model.id, false);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '读取本机 GGUF 失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to inspect local GGUF', '读取本机 GGUF 失败'), 'error');
     } finally {
       setImportingLocalRow(false);
     }
@@ -840,7 +897,7 @@ export function DeployWorkspace({
         inspectError: '',
         inspected: null,
       }));
-      onNotify(`已识别为本机 Ollama 模型：${tag}`);
+      onNotify(tx(`Detected local Ollama model: ${tag}`, `已识别为本机 Ollama 模型：${tag}`));
       return;
     }
 
@@ -957,7 +1014,7 @@ export function DeployWorkspace({
       updateRow(idx, (r) => ({
         ...r,
         inspecting: false,
-        inspectError: err instanceof Error ? err.message : '解析链接失败',
+        inspectError: err instanceof Error ? err.message : tx('Failed to inspect link', '解析链接失败'),
       }));
     }
   };
@@ -981,7 +1038,7 @@ export function DeployWorkspace({
 
         if (row.sourceMode === 'local') {
           if (!row.localPath.trim()) {
-            throw new Error('请选择或输入本机 .gguf 主权重文件路径。');
+            throw new Error(tx('Select or enter a local .gguf main model path.', '请选择或输入本机 .gguf 主权重文件路径。'));
           }
           const added = await apiRequest<{ model: { id: string } }>('/api/models/local-gguf', {
             body: {
@@ -993,7 +1050,7 @@ export function DeployWorkspace({
           finalMachine = 'local-gpu';
         } else if (row.sourceMode === 'link') {
           if (!row.inspected) {
-            throw new Error('请先解析粘贴的模型或 Space 链接。');
+            throw new Error(tx('Inspect the pasted model or Space link first.', '请先解析粘贴的模型或 Space 链接。'));
           }
           if (row.inspected.kind === 'space') {
             finalModelId = row.inspected.preset_id || `space:${row.inspected.space_id || row.inspected.repository}`;
@@ -1028,7 +1085,7 @@ export function DeployWorkspace({
             const file =
               row.inspected.files.find((f) => f.filename === row.selectedHfFile) || row.inspected.files[0];
             if (!file) {
-              throw new Error('未选择可部署的 GGUF 量化版本。');
+              throw new Error(tx('No deployable GGUF quantization selected.', '未选择可部署的 GGUF 量化版本。'));
             }
             const chosenMmproj = row.selectedMmproj
               ? row.inspected.aux_files?.mmproj?.find((m) => m.filename === row.selectedMmproj)
@@ -1082,10 +1139,15 @@ export function DeployWorkspace({
       }
 
       await apiRequest('/api/deployments', { body: { rows: resolvedRows } });
-      onNotify(`已提交 ${resolvedRows.length} 项部署任务`);
+      onNotify(
+        tx(
+          `Submitted ${resolvedRows.length} deployment job${resolvedRows.length > 1 ? 's' : ''}`,
+          `已提交 ${resolvedRows.length} 项部署任务`,
+        ),
+      );
       onSubmitted();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '提交部署失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to submit deployment', '提交部署失败'), 'error');
     } finally {
       setSubmitting(false);
     }
@@ -1148,9 +1210,9 @@ export function DeployWorkspace({
         },
       });
       await onRefreshState();
-      onNotify('已保存 Colab 默认调度策略');
+      onNotify(tx('Saved default Colab scheduling policy', '已保存 Colab 默认调度策略'));
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '保存 Colab 策略失败', 'error');
+      onNotify(err instanceof Error ? err.message : tx('Failed to save Colab policy', '保存 Colab 策略失败'), 'error');
     } finally {
       setSavingColabInline(false);
     }
@@ -1179,20 +1241,23 @@ export function DeployWorkspace({
 
   const selectedModelInfo = row.sourceMode === 'library' ? validModels.find((m) => m.id === row.model) : undefined;
   const planSummaryNote = row.plan?.best
-    ? `已套用推荐 · ${row.plan.best.quant}${row.plan.best.vram_estimate.exact_kv ? ' · 精确KV' : ''}`
+    ? tx(
+        `Recommended · ${row.plan.best.quant}${row.plan.best.vram_estimate.exact_kv ? ' · Exact KV' : ''}`,
+        `已套用推荐 · ${row.plan.best.quant}${row.plan.best.vram_estimate.exact_kv ? ' · 精确KV' : ''}`,
+      )
     : '';
 
   const rowTabTitle = (r: DraftItem, i: number) => {
     if (r.sourceMode === 'local') {
       const base = r.localPath.split(/[\\/]/).pop();
-      return base || `本地模型 #${i + 1}`;
+      return base || tx(`Local #${i + 1}`, `本地模型 #${i + 1}`);
     }
     if (r.sourceMode === 'link') {
-      return r.inspected?.repository?.split('/').pop() || r.linkInput.split('/').pop() || `链接 #${i + 1}`;
+      return r.inspected?.repository?.split('/').pop() || r.linkInput.split('/').pop() || tx(`Link #${i + 1}`, `链接 #${i + 1}`);
     }
     if (r.model === IMAGE_MODEL_ID) return 'Qwen-Image ComfyUI';
     const m = validModels.find((x) => x.id === r.model);
-    return m ? m.name.split('·')[0].trim() : r.model.replace(/^ollama:/, '');
+    return m ? tModelName(m.id, m.name).split('·')[0].trim() : r.model.replace(/^ollama:/, '');
   };
 
   return (
@@ -1225,7 +1290,7 @@ export function DeployWorkspace({
                     setActiveIdx((prev) => Math.max(0, prev >= i ? prev - 1 : prev));
                   }}
                   className={`rounded p-0.5 ${active ? 'hover:bg-white/20' : 'hover:bg-rose-50 hover:text-rose-600'}`}
-                  aria-label={`移除部署项 #${i + 1}`}
+                  aria-label={tx(`Remove item #${i + 1}`, `移除部署项 #${i + 1}`)}
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -1247,7 +1312,7 @@ export function DeployWorkspace({
               className="inline-flex items-center gap-1 rounded-lg border border-dashed border-[#CFD4DC] bg-white px-2.5 py-1 text-[12px] font-medium text-[#555966] transition hover:border-[#111113] hover:text-[#111113]"
             >
               <Plus className="h-3.5 w-3.5" />
-              再加一项
+              {tx('Add Item', '再加一项')}
             </button>
           )}
         </div>
@@ -1259,7 +1324,7 @@ export function DeployWorkspace({
         <div className="space-y-4 lg:col-span-6">
           <section className="rounded-2xl border border-[#E6E8EC] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[12.5px] font-semibold text-[#111113]">1. 模型来源</span>
+              <span className="text-[12.5px] font-semibold text-[#111113]">{tx('1. Model Source', '1. 模型来源')}</span>
               <div className="inline-flex rounded-lg border border-[#E2E5EA] bg-[#FAFAFA] p-0.5 text-[11.5px]">
                 <button
                   type="button"
@@ -1287,7 +1352,7 @@ export function DeployWorkspace({
                       : 'text-[#646873] hover:text-[#111113]'
                   }`}
                 >
-                  模型库
+                  {tx('Library', '模型库')}
                 </button>
                 <button
                   type="button"
@@ -1309,7 +1374,7 @@ export function DeployWorkspace({
                   }`}
                 >
                   <Link2 className="h-3 w-3" />
-                  粘贴链接
+                  {tx('Paste Link', '粘贴链接')}
                 </button>
                 <button
                   type="button"
@@ -1327,7 +1392,7 @@ export function DeployWorkspace({
                   }`}
                 >
                   <FolderOpen className="h-3 w-3" />
-                  本地 GGUF
+                  {tx('Local GGUF', '本地 GGUF')}
                 </button>
               </div>
             </div>
@@ -1367,7 +1432,7 @@ export function DeployWorkspace({
                   className="w-full rounded-xl border border-[#DCDFE5] bg-white px-3.5 py-2.5 text-[13.5px] font-medium text-[#111113] outline-none transition focus:border-[#111113]"
                 >
                   {localOllamaModels.length > 0 && (
-                    <optgroup label="本机已安装（Ollama）">
+                    <optgroup label={tx('Installed Locally (Ollama)', '本机已安装（Ollama）')}>
                       {localOllamaModels.map((m) => (
                         <option key={`ollama:${m.name}`} value={`ollama:${m.name}`}>
                           {m.name} {m.size_gib ? `· ${m.size_gib} GB` : ''}
@@ -1375,17 +1440,20 @@ export function DeployWorkspace({
                       ))}
                     </optgroup>
                   )}
-                  <optgroup label="文字与多模态模型（精选 & HF 收藏）">
+                  <optgroup label={tx('Text & Multimodal Models (Curated & HF Saved)', '文字与多模态模型（精选 & HF 收藏）')}>
                     {validModels.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.name} · 权重 {m.download_gib ? `${m.download_gib}G` : `需 ${m.min_vram_gib}G`}
+                        {tModelName(m.id, m.name)} ·{' '}
+                        {m.download_gib
+                          ? tx(`Weights ${m.download_gib}G`, `权重 ${m.download_gib}G`)
+                          : tx(`Needs ${m.min_vram_gib}G`, `需 ${m.min_vram_gib}G`)}
                       </option>
                     ))}
                   </optgroup>
-                  <optgroup label="文生图与 Space 应用">
+                  <optgroup label={tx('Image Gen & Space Apps', '文生图与 Space 应用')}>
                     {webappPresets.map((w) => (
                       <option key={w.id} value={w.id}>
-                        {w.title} · {w.platform}
+                        {tWebAppTitle(w.id, w.title)} · {w.platform}
                       </option>
                     ))}
                     <option value={IMAGE_MODEL_ID}>Qwen-Image 2.1 Turbo · ComfyUI</option>
@@ -1400,12 +1468,12 @@ export function DeployWorkspace({
                           key={useTag}
                           className="rounded bg-white px-1.5 py-0.5 text-[10.5px] font-medium text-[#3F434D] ring-1 ring-[#E6E8EC]"
                         >
-                          {useTag}
+                          {tTag(useTag)}
                         </span>
                       ))}
                       {(selectedModelInfo.vision || selectedModelInfo.mmproj_filename) && (
                         <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700">
-                          可看图
+                          {tx('Vision', '可看图')}
                         </span>
                       )}
                       {selectedModelInfo.engine && selectedModelInfo.engine !== 'llama.cpp' && (
@@ -1415,11 +1483,13 @@ export function DeployWorkspace({
                       )}
                       <span className="ml-auto font-mono text-[11px] text-[#8A8F98]">
                         {selectedModelInfo.quant ? `${selectedModelInfo.quant} · ` : ''}
-                        需 {selectedModelInfo.min_vram_gib}G
+                        {tx(`Min ${selectedModelInfo.min_vram_gib}G`, `需 ${selectedModelInfo.min_vram_gib}G`)}
                       </span>
                     </div>
                     {selectedModelInfo.description && (
-                      <p className="truncate text-[11.5px] text-[#646873]">{selectedModelInfo.description}</p>
+                      <p className="truncate text-[11.5px] text-[#646873]">
+                        {tModelDesc(selectedModelInfo.id, selectedModelInfo.description)}
+                      </p>
                     )}
                   </div>
                 )}
@@ -1445,7 +1515,7 @@ export function DeployWorkspace({
                       type="text"
                       value={row.localPath}
                       onChange={(e) => updateRow(safeIdx, (r) => ({ ...r, localPath: e.target.value }))}
-                      placeholder="本机主权重路径，例如 D:/Models/model-Q4_K_M.gguf"
+                      placeholder={tx('Local main weights path, e.g. D:/Models/model-Q4_K_M.gguf', '本机主权重路径，例如 D:/Models/model-Q4_K_M.gguf')}
                       className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-2 font-mono text-[12px] text-[#111113] outline-none focus:border-[#111113]"
                     />
                     <button
@@ -1459,7 +1529,7 @@ export function DeployWorkspace({
                       ) : (
                         <FolderOpen className="h-3.5 w-3.5" />
                       )}
-                      浏览…
+                      {tx('Browse…', '浏览…')}
                     </button>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -1467,7 +1537,7 @@ export function DeployWorkspace({
                       type="text"
                       value={row.localMmprojPath}
                       onChange={(e) => updateRow(safeIdx, (r) => ({ ...r, localMmprojPath: e.target.value }))}
-                      placeholder="可选：同目录视觉编码器 mmproj-.gguf 路径"
+                      placeholder={tx('Optional: vision projector mmproj-.gguf path in same folder', '可选：同目录视觉编码器 mmproj-.gguf 路径')}
                       className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-2 font-mono text-[12px] text-[#111113] outline-none focus:border-[#111113]"
                     />
                     <button
@@ -1481,12 +1551,17 @@ export function DeployWorkspace({
                       ) : (
                         <FolderOpen className="h-3.5 w-3.5" />
                       )}
-                      浏览…
+                      {tx('Browse…', '浏览…')}
                     </button>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#646873]">
-                  <span>免下载由本机 llama-server 直接托管，可直接点击下方「立即部署」或先读取权重头</span>
+                  <span>
+                    {tx(
+                      'Served directly by local llama-server with zero download. Click Deploy below or read exact VRAM first.',
+                      '免下载由本机 llama-server 直接托管，可直接点击下方「立即部署」或先读取权重头',
+                    )}
+                  </span>
                   <button
                     type="button"
                     disabled={!row.localPath.trim() || importingLocalRow}
@@ -1494,7 +1569,7 @@ export function DeployWorkspace({
                     className="inline-flex items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#111113] hover:border-[#111113] disabled:opacity-40"
                   >
                     {importingLocalRow && <Loader2 className="h-3 w-3 animate-spin" />}
-                    读取精确显存
+                    {tx('Read Exact VRAM', '读取精确显存')}
                   </button>
                 </div>
               </div>
@@ -1516,7 +1591,7 @@ export function DeployWorkspace({
 
               {row.inspected?.aux_files?.mmproj?.length ? (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#F0F1F4] pt-3 text-[12px]">
-                  <span className="font-medium text-[#3F434D]">视觉编码器（mmproj）</span>
+                  <span className="font-medium text-[#3F434D]">{tx('Vision Projector (mmproj)', '视觉编码器（mmproj）')}</span>
                   <select
                     value={row.selectedMmproj ?? ''}
                     onChange={(e) =>
@@ -1529,7 +1604,7 @@ export function DeployWorkspace({
                         {m.filename} ({m.download_gib}G)
                       </option>
                     ))}
-                    <option value="">不挂载视觉编码器</option>
+                    <option value="">{tx('Do not attach vision projector', '不挂载视觉编码器')}</option>
                   </select>
                 </div>
               ) : null}
@@ -1546,11 +1621,14 @@ export function DeployWorkspace({
                 <div className="min-w-0 text-[11.5px] text-emerald-900">
                   <div className="flex items-center gap-1.5 font-medium">
                     <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
-                    <span className="truncate">推荐：{row.plan.best.summary}</span>
+                    <span className="truncate">
+                      {tx('Recommended: ', '推荐：')}
+                      {tPlanSummary(row.plan.best.summary, row.plan.best.machine)}
+                    </span>
                   </div>
                   {row.plan.best.reasons.length > 0 && (
                     <div className="mt-0.5 truncate text-[10.5px] text-emerald-800/80">
-                      {row.plan.best.reasons.join(' · ')}
+                      {row.plan.best.reasons.map((rsn) => tPlanReason(rsn)).join(' · ')}
                     </div>
                   )}
                 </div>
@@ -1574,7 +1652,7 @@ export function DeployWorkspace({
                   }}
                   className="shrink-0 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-emerald-800"
                 >
-                  套用
+                  {tx('Apply', '套用')}
                 </button>
               </div>
             )}
@@ -1605,13 +1683,13 @@ export function DeployWorkspace({
                     ) : (
                       <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#646873]" />
                     )}
-                    <span className="shrink-0">Colab 卡型</span>
+                    <span className="shrink-0">{tx('Colab GPU', 'Colab 卡型')}</span>
                     <span className="truncate font-normal text-[#646873]">
                       {colabMeta.isFreeT4
-                        ? '免费 T4 (15G)'
+                        ? tx('Free T4 (15G)', '免费 T4 (15G)')
                         : colabMeta.mode === 'single'
-                          ? `指定 ${colabMeta.singleGpu} (${colabMeta.effectiveVram}G)`
-                          : `轮询 ${colabMeta.order.join('›')}`}
+                          ? tx(`Pinned ${colabMeta.singleGpu} (${colabMeta.effectiveVram}G)`, `指定 ${colabMeta.singleGpu} (${colabMeta.effectiveVram}G)`)
+                          : tx(`Pool ${colabMeta.order.join('›')}`, `轮询 ${colabMeta.order.join('›')}`)}
                     </span>
                   </button>
                   <button
@@ -1619,7 +1697,7 @@ export function DeployWorkspace({
                     onClick={() => setColabPanelOpen((v) => !v)}
                     className="shrink-0 text-[11px] font-medium text-[#111113] underline-offset-2 hover:underline"
                   >
-                    {colabPanelOpen ? '收起' : '切换卡型 / 策略'}
+                    {colabPanelOpen ? tx('Collapse', '收起') : tx('GPU / Policy', '切换卡型 / 策略')}
                   </button>
                 </div>
 
@@ -1627,7 +1705,7 @@ export function DeployWorkspace({
                 <div className="mt-2.5 space-y-2.5 border-t border-[#ECEEF2] pt-2.5">
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-medium text-[#3F434D]">分配方式</span>
+                    <span className="font-medium text-[#3F434D]">{tx('Allocation Mode', '分配方式')}</span>
                     <div className="inline-flex rounded-md border border-[#DCDFE5] bg-white p-0.5 text-[11px]">
                       <button
                         type="button"
@@ -1645,7 +1723,7 @@ export function DeployWorkspace({
                             : 'text-[#646873] hover:text-[#111113]'
                         }`}
                       >
-                        轮询抢卡（推荐）
+                        {tx('Pool Fallback (Recommended)', '轮询抢卡（推荐）')}
                       </button>
                       <button
                         type="button"
@@ -1667,7 +1745,7 @@ export function DeployWorkspace({
                             : 'text-[#646873] hover:text-[#111113]'
                         }`}
                       >
-                        指定单卡
+                        {tx('Single GPU', '指定单卡')}
                       </button>
                     </div>
                   </div>
@@ -1695,12 +1773,21 @@ export function DeployWorkspace({
                             }
                             title={
                               ineligible
-                                ? `当前已选/可用账号权限不含 ${gpu.id}（通常需 ${gpu.tierHint}）`
+                                ? tx(
+                                    `Selected account tier does not include ${gpu.id} (typically requires ${gpu.tierHint})`,
+                                    `当前已选/可用账号权限不含 ${gpu.id}（通常需 ${gpu.tierHint}）`,
+                                  )
                                 : vramShort
-                                  ? `${gpu.id} (${gpu.vram}GB) 对当前模型显存偏小（需 ~${est?.totalGib}G）`
+                                  ? tx(
+                                      `${gpu.id} (${gpu.vram}GB) may be too small for this model (~${est?.totalGib}G needed)`,
+                                      `${gpu.id} (${gpu.vram}GB) 对当前模型显存偏小（需 ~${est?.totalGib}G）`,
+                                    )
                                   : gpu.free
-                                    ? 'Google Colab 免费 T4 (15GB)，优先用免费号且 0 CU/h'
-                                    : `直接申请 ${gpu.id} (${gpu.vram}GB)`
+                                    ? tx(
+                                        'Google Colab Free T4 (15GB): prioritizes free accounts at 0 CU/h',
+                                        'Google Colab 免费 T4 (15GB)，优先用免费号且 0 CU/h',
+                                      )
+                                    : tx(`Request ${gpu.id} (${gpu.vram}GB) directly`, `直接申请 ${gpu.id} (${gpu.vram}GB)`)
                             }
                             className={`flex flex-col items-center rounded-lg border px-1.5 py-1.5 transition ${
                               picked
@@ -1729,13 +1816,13 @@ export function DeployWorkspace({
                               }`}
                             >
                               {ineligible
-                                ? `${gpu.vram}G·无权`
+                                ? tx(`${gpu.vram}G·Locked`, `${gpu.vram}G·无权`)
                                 : gpu.free
                                   ? vramShort
-                                    ? '15G·偏小'
-                                    : '15G·免费'
+                                    ? tx('15G·Small', '15G·偏小')
+                                    : tx('15G·Free', '15G·免费')
                                   : vramShort
-                                    ? `${gpu.vram}G·偏小`
+                                    ? tx(`${gpu.vram}G·Small`, `${gpu.vram}G·偏小`)
                                     : `${gpu.vram}G`}
                             </span>
                           </button>
@@ -1753,7 +1840,10 @@ export function DeployWorkspace({
                               key={gpuId}
                               title={
                                 ineligible
-                                  ? `当前账号权限不含 ${gpuId}，轮询时会自动跳过不浪费请求`
+                                  ? tx(
+                                      `Not allowed by current tier; skipped automatically during fallback`,
+                                      `当前账号权限不含 ${gpuId}，轮询时会自动跳过不浪费请求`,
+                                    )
                                   : `${gpuId}${vram ? ` (${vram}GB)` : ''}`
                               }
                               className={`inline-flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 font-mono text-[11px] ${
@@ -1767,7 +1857,7 @@ export function DeployWorkspace({
                                 disabled={gIdx === 0}
                                 onClick={() => moveInlineColabGpu(gIdx, -1)}
                                 className="text-[#8A8F98] hover:text-[#111113] disabled:opacity-25"
-                                aria-label={`前移 ${gpuId}`}
+                                aria-label={tx(`Move ${gpuId} earlier`, `前移 ${gpuId}`)}
                               >
                                 <ArrowLeft className="h-2.5 w-2.5" />
                               </button>
@@ -1775,13 +1865,13 @@ export function DeployWorkspace({
                                 {gpuId}
                               </span>
                               {vram && <span className="text-[9.5px] text-[#8A8F98]">{vram}G</span>}
-                              {ineligible && <span className="font-sans text-[9.5px] text-amber-700">跳过</span>}
+                              {ineligible && <span className="font-sans text-[9.5px] text-amber-700">{tx('Skip', '跳过')}</span>}
                               <button
                                 type="button"
                                 disabled={gIdx === currentPoolOrder.length - 1}
                                 onClick={() => moveInlineColabGpu(gIdx, 1)}
                                 className="text-[#8A8F98] hover:text-[#111113] disabled:opacity-25"
-                                aria-label={`后移 ${gpuId}`}
+                                aria-label={tx(`Move ${gpuId} later`, `后移 ${gpuId}`)}
                               >
                                 <ArrowRight className="h-2.5 w-2.5" />
                               </button>
@@ -1790,7 +1880,7 @@ export function DeployWorkspace({
                                   type="button"
                                   onClick={() => toggleInlineColabGpu(gpuId, false)}
                                   className="ml-0.5 text-[#9CA0AB] hover:text-rose-600"
-                                  aria-label={`移除 ${gpuId}`}
+                                  aria-label={tx(`Remove ${gpuId}`, `移除 ${gpuId}`)}
                                 >
                                   <X className="h-2.5 w-2.5" />
                                 </button>
@@ -1820,16 +1910,22 @@ export function DeployWorkspace({
                             }))
                           }
                           className="rounded-md border border-emerald-200 bg-emerald-50/70 px-1.5 py-0.5 font-sans text-[10.5px] font-medium text-emerald-800 hover:border-emerald-500"
-                          title="切到免费 T4 (15GB)，0 CU/h"
+                          title={tx('Switch to Free T4 (15GB), 0 CU/h', '切到免费 T4 (15GB)，0 CU/h')}
                         >
-                          切免费 T4 (15G)
+                          {tx('Free T4 (15G)', '切免费 T4 (15G)')}
                         </button>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-[#8A8F98]">
                         <span>
                           {colabMeta.eligibleSet
-                            ? '已按账号订阅权限自动标记可用卡型；Pro 账号轮询时自动跳过无权卡'
-                            : '按顺序依次尝试，优先抢到的卡自动启动；不同订阅账号会自动跳过无权卡'}
+                            ? tx(
+                                'GPUs are tagged by your subscription tier; ineligible cards are skipped automatically.',
+                                '已按账号订阅权限自动标记可用卡型；Pro 账号轮询时自动跳过无权卡',
+                              )
+                            : tx(
+                                'Tries GPUs in priority order and boots the first available one; skips unsupported tiers automatically.',
+                                '按顺序依次尝试，优先抢到的卡自动启动；不同订阅账号会自动跳过无权卡',
+                              )}
                         </span>
                         {row.colabGpuOrder &&
                           JSON.stringify(row.colabGpuOrder) !== JSON.stringify(colabOpts?.gpu_order || []) && (
@@ -1840,7 +1936,7 @@ export function DeployWorkspace({
                               className="inline-flex shrink-0 items-center gap-1 rounded border border-[#DCDFE5] bg-white px-2 py-0.5 font-medium text-[#111113] hover:border-[#111113] disabled:opacity-45"
                             >
                               <Check className="h-3 w-3" />
-                              存为默认
+                              {tx('Save Default', '存为默认')}
                             </button>
                           )}
                       </div>
@@ -1860,17 +1956,29 @@ export function DeployWorkspace({
                       ) : (
                         <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#646873]" />
                       )}
-                      <span className="shrink-0">账号与保活</span>
+                      <span className="shrink-0">{tx('Accounts & Keepalive', '账号与保活')}</span>
                       <span className="truncate font-normal text-[#646873]">
                         {row.colabAccount
-                          ? `指定 · ${readyColabAccs.find((a) => a.id === row.colabAccount)?.label || row.colabAccount}`
+                          ? tx(
+                              `Pinned · ${readyColabAccs.find((a) => a.id === row.colabAccount)?.label || row.colabAccount}`,
+                              `指定 · ${readyColabAccs.find((a) => a.id === row.colabAccount)?.label || row.colabAccount}`,
+                            )
                           : row.machine === 'colab-t4'
-                            ? `优先免费号（${freeColabCount} 免费 / 共 ${readyColabAccs.length}）`
-                            : `自动高余额优先（共 ${readyColabAccs.length} 账号）`}
+                            ? tx(
+                                `Free first (${freeColabCount} free / ${readyColabAccs.length} total)`,
+                                `优先免费号（${freeColabCount} 免费 / 共 ${readyColabAccs.length}）`,
+                              )
+                            : tx(
+                                `Auto highest balance (${readyColabAccs.length} accts)`,
+                                `自动高余额优先（共 ${readyColabAccs.length} 账号）`,
+                              )}
                         {' · '}
                         {colabOpts?.keepalive_enabled !== false
-                          ? `${Math.round((colabOpts?.idle_release_sec ?? 3600) / 60)}m释卡`
-                          : '保活关'}
+                          ? tx(
+                              `${Math.round((colabOpts?.idle_release_sec ?? 3600) / 60)}m idle release`,
+                              `${Math.round((colabOpts?.idle_release_sec ?? 3600) / 60)}m释卡`,
+                            )
+                          : tx('Keepalive off', '保活关')}
                       </span>
                     </button>
                     <button
@@ -1878,7 +1986,7 @@ export function DeployWorkspace({
                       onClick={() => setColabExpanded((v) => !v)}
                       className="shrink-0 font-sans text-[11px] font-medium text-[#111113] underline-offset-2 hover:underline"
                     >
-                      {colabExpanded ? '收起' : '就地调整'}
+                      {colabExpanded ? tx('Collapse', '收起') : tx('Adjust Inline', '就地调整')}
                     </button>
                   </div>
 
@@ -1886,7 +1994,7 @@ export function DeployWorkspace({
                     <div className="mt-2 space-y-2 border-t border-[#ECEEF2] pt-2">
                       {readyColabAccs.length > 0 && (
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[#646873]">调度账号</span>
+                          <span className="text-[#646873]">{tx('Account', '调度账号')}</span>
                           <select
                             value={row.colabAccount || ''}
                             onChange={(e) =>
@@ -1896,8 +2004,14 @@ export function DeployWorkspace({
                           >
                             <option value="">
                               {row.machine === 'colab-t4'
-                                ? `自动（${freeColabCount} 免费 / 共 ${readyColabAccs.length}）`
-                                : `自动（高余额优先 · 共 ${readyColabAccs.length}）`}
+                                ? tx(
+                                    `Auto (${freeColabCount} free / ${readyColabAccs.length} total)`,
+                                    `自动（${freeColabCount} 免费 / 共 ${readyColabAccs.length}）`,
+                                  )
+                                : tx(
+                                    `Auto (highest CU · ${readyColabAccs.length} accts)`,
+                                    `自动（高余额优先 · 共 ${readyColabAccs.length}）`,
+                                  )}
                             </option>
                             {readyColabAccs.map((acc) => {
                               const planTag =
@@ -1906,7 +2020,7 @@ export function DeployWorkspace({
                                   : acc.plan === 'pro'
                                     ? 'Pro'
                                     : acc.tier === 'free'
-                                      ? '免费T4'
+                                      ? tx('Free T4', '免费T4')
                                       : '';
                               return (
                                 <option key={acc.id} value={acc.id}>
@@ -1916,7 +2030,7 @@ export function DeployWorkspace({
                                     ? ` · ${acc.balance.toFixed(1)} CU`
                                     : ''}
                                   {acc.eligible_gpus?.length ? ` [${acc.eligible_gpus.join('/')}]` : ''}
-                                  {acc.running ? ` (${acc.accelerators.join('/') || '云卡待命'})` : ''}
+                                  {acc.running ? ` (${acc.accelerators.join('/') || tx('GPU Warm', '云卡待命')})` : ''}
                                 </option>
                               );
                             })}
@@ -1935,7 +2049,7 @@ export function DeployWorkspace({
                               }
                               className="accent-[#111113]"
                             />
-                            双层保活心跳
+                            {tx('Dual Keepalive Heartbeat', '双层保活心跳')}
                           </label>
                           {row.machine === 'colab-a100' && (
                             <label className="inline-flex cursor-pointer items-center gap-1.5 text-[#3F434D]">
@@ -1948,7 +2062,7 @@ export function DeployWorkspace({
                                 }
                                 className="accent-[#111113]"
                               />
-                              停机自动释卡停扣费
+                              {tx('Auto-release GPU on stop', '停机自动释卡停扣费')}
                             </label>
                           )}
                         </div>
@@ -1957,7 +2071,7 @@ export function DeployWorkspace({
                           onClick={onOpenCompute}
                           className="text-[10.5px] text-[#646873] underline-offset-2 hover:text-[#111113] hover:underline"
                         >
-                          添加/管理 Google 账号 ↗
+                          {tx('Add / Manage Google Accounts ↗', '添加/管理 Google 账号 ↗')}
                         </button>
                       </div>
                     </div>
@@ -1979,15 +2093,24 @@ export function DeployWorkspace({
             <span className="truncate font-medium text-amber-800">{submitBlocker}</span>
           ) : (
             <span className="truncate text-[#4A4E5A]">
-              共 <strong className="font-mono text-[#111113]">{rows.length}</strong> 项就绪
+              {isZh ? (
+                <>
+                  共 <strong className="font-mono text-[#111113]">{rows.length}</strong> 项就绪
+                </>
+              ) : (
+                <>
+                  <strong className="font-mono text-[#111113]">{rows.length}</strong>{' '}
+                  {rows.length > 1 ? 'deployments ready' : 'deployment ready'}
+                </>
+              )}
               {chosenTarget ? ` · ${chosenTarget.name}` : ''}
               {hasPaidColab ? (
                 <span className="ml-2 rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-800">
-                  含付费节点（按 CU 计费）
+                  {tx('Includes paid node (CU billed)', '含付费节点（按 CU 计费）')}
                 </span>
               ) : (
                 <span className="ml-2 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">
-                  预计消耗免费/本机算力
+                  {tx('Free / local compute', '预计消耗免费/本机算力')}
                 </span>
               )}
             </span>
@@ -2008,10 +2131,10 @@ export function DeployWorkspace({
                 if (fresh.model) void requestPlanForModel(fresh.key, fresh.model, true);
               }}
               className="inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-[12px] font-medium text-[#646873] transition hover:bg-neutral-100 hover:text-[#111113]"
-              title="同时并行部署多个模型"
+              title={tx('Deploy multiple models in parallel', '同时并行部署多个模型')}
             >
               <Plus className="h-3.5 w-3.5" />
-              多模型并行
+              {tx('Deploy Parallel', '多模型并行')}
             </button>
           )}
           <button
@@ -2019,7 +2142,7 @@ export function DeployWorkspace({
             onClick={onBack}
             className="rounded-lg border border-[#E2E5EA] bg-white px-4 py-2 text-[13px] font-medium text-[#3F434D] transition hover:bg-neutral-50"
           >
-            返回{returnLabel}
+            {tx(`Back to ${returnLabel}`, `返回${returnLabel}`)}
           </button>
           <button
             type="button"
@@ -2028,7 +2151,11 @@ export function DeployWorkspace({
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-5 py-2 text-[13px] font-medium text-white shadow-xs transition hover:bg-neutral-800 disabled:opacity-40"
           >
             {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Rocket className="h-3.5 w-3.5" />}
-            {submitting ? '正在提交…' : rows.length > 1 ? `立即部署全部 (${rows.length})` : '立即部署'}
+            {submitting
+              ? tx('Submitting…', '正在提交…')
+              : rows.length > 1
+                ? tx(`Deploy All (${rows.length})`, `立即部署全部 (${rows.length})`)
+                : tx('Deploy Now', '立即部署')}
           </button>
         </div>
       </div>

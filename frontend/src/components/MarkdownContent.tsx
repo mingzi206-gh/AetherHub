@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { Brain, Check, ChevronDown, ChevronRight, Copy } from 'lucide-react';
 import { copyToClipboard, openExternalUrl } from '../lib/api';
+import { useI18n } from '../lib/i18n';
 
 interface MarkdownContentProps {
   content: string;
@@ -9,6 +10,7 @@ interface MarkdownContentProps {
 }
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
+  const { tx } = useI18n();
   const [copied, setCopied] = useState(false);
   const handleCopy = async () => {
     if (await copyToClipboard(code)) {
@@ -26,7 +28,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[#D4D4D8] transition hover:bg-white/10 hover:text-white"
         >
           {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-          {copied ? '已复制' : '复制'}
+          {copied ? tx('Copied', '已复制') : tx('Copy', '复制')}
         </button>
       </div>
       <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-relaxed">
@@ -300,6 +302,7 @@ function splitInlineThink(rawContent: string, externalReasoning?: string): { rea
 }
 
 export function MarkdownContent({ content, reasoning, streaming }: MarkdownContentProps) {
+  const { tx } = useI18n();
   const { reasoning: thought, body } = splitInlineThink(content, reasoning);
   const [thinkOpen, setThinkOpen] = useState(false);
 
@@ -333,8 +336,10 @@ export function MarkdownContent({ content, reasoning, streaming }: MarkdownConte
           >
             <span className="inline-flex items-center gap-1.5">
               <Brain className={`h-3.5 w-3.5 ${isThinkingNow ? 'animate-pulse text-amber-500' : 'text-[#646873]'}`} />
-              {isThinkingNow ? '正在深度思考…' : '已深度思考'}
-              <span className="font-mono text-[10.5px] text-[#8A8F98]">({thought.length} 字)</span>
+              {isThinkingNow ? tx('Thinking…', '正在深度思考…') : tx('Thought Process', '已深度思考')}
+              <span className="font-mono text-[10.5px] text-[#8A8F98]">
+                ({tx(`${thought.length} chars`, `${thought.length} 字`)})
+              </span>
             </span>
             {thinkOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
           </button>

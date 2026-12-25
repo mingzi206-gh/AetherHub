@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Loader2, Wand2 } from 'lucide-react';
 import type { HfInspectFile } from '../../types';
+import { type Locale, txFor, useI18n } from '../../lib/i18n';
 import {
   type DraftItem,
   type RankedTarget,
@@ -13,11 +14,12 @@ function curateQuantTiers(
   files: HfInspectFile[],
   bestForGpu: HfInspectFile | undefined,
   selectedFilename: string,
+  locale: Locale,
 ): Array<{ file: HfInspectFile; role: string; tone: 'emerald' | 'sky' | 'indigo' | 'muted' }> {
   if (files.length <= 4) {
     return files.map((file) => ({
       file,
-      role: file.filename === bestForGpu?.filename ? '推荐' : '',
+      role: file.filename === bestForGpu?.filename ? txFor(locale, 'Recommended', '推荐') : '',
       tone: file.filename === bestForGpu?.filename ? 'emerald' : 'muted',
     }));
   }
@@ -39,12 +41,12 @@ function curateQuantTiers(
     seen.add(file.filename);
     picked.push({ file, role, tone });
   };
-  push(compact, '省显存', 'sky');
-  push(balanced, '均衡推荐', 'emerald');
-  push(quality, '高精度', 'indigo');
+  push(compact, txFor(locale, 'Compact', '省显存'), 'sky');
+  push(balanced, txFor(locale, 'Balanced', '均衡推荐'), 'emerald');
+  push(quality, txFor(locale, 'High Quality', '高精度'), 'indigo');
   if (selectedFilename && !seen.has(selectedFilename)) {
     const cur = files.find((f) => f.filename === selectedFilename);
-    push(cur, '已选', 'muted');
+    push(cur, txFor(locale, 'Selected', '已选'), 'muted');
   }
   return picked;
 }
@@ -66,6 +68,7 @@ export function LinkInspectPanel({
   inspectInlineLink,
   buildRankedTargets,
 }: LinkInspectPanelProps) {
+  const { locale, tx, isZh } = useI18n();
   const [showAllFiles, setShowAllFiles] = useState(false);
 
   return (
@@ -91,7 +94,10 @@ export function LinkInspectPanel({
               void inspectInlineLink(idx);
             }
           }}
-          placeholder="粘贴 HF / 魔搭模型或 Space 链接、owner/repo 或 Ollama 标签"
+          placeholder={tx(
+            'Paste Hugging Face / ModelScope model or Space URL, owner/repo, or Ollama tag',
+            '粘贴 HF / 魔搭模型或 Space 链接、owner/repo 或 Ollama 标签',
+          )}
           className="flex-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-2 font-mono text-[12px] text-[#111113] outline-none placeholder:font-sans placeholder:text-[#9CA0AB] focus:border-[#111113]"
         />
         <select
@@ -103,12 +109,15 @@ export function LinkInspectPanel({
             }))
           }
           className="rounded-lg border border-[#DCDFE5] bg-white px-2 py-2 text-[12px] text-[#3F434D] outline-none focus:border-[#111113]"
-          aria-label="元数据来源"
-          title="模型元数据获取线路：自动源优先直连并支持镜像回退，国内网络访问慢时可切国内镜像"
+          aria-label={tx('Metadata source', '元数据来源')}
+          title={tx(
+            'Metadata route: Auto tries direct first with mirror fallback; pick China Mirror if Hugging Face is slow.',
+            '模型元数据获取线路：自动源优先直连并支持镜像回退，国内网络访问慢时可切国内镜像',
+          )}
         >
-          <option value="auto">自动源</option>
-          <option value="mirror">国内镜像</option>
-          <option value="official">官方源</option>
+          <option value="auto">{tx('Auto', '自动源')}</option>
+          <option value="mirror">{tx('CN Mirror', '国内镜像')}</option>
+          <option value="official">{tx('Official', '官方源')}</option>
         </select>
         <button
           type="button"
@@ -117,13 +126,13 @@ export function LinkInspectPanel({
           className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#111113] px-3 py-2 text-[12px] font-medium text-white transition hover:bg-neutral-800 disabled:opacity-40"
         >
           {row.inspecting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-          解析
+          {tx('Inspect', '解析')}
         </button>
       </div>
 
       {!row.inspected && !row.inspecting && (
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#646873]">
-          <span>快捷填入：</span>
+          <span>{tx('Quick fill:', '快捷填入：')}</span>
           {[
             { label: 'Lakonik/pi-H3 (Space)', value: 'https://huggingface.co/spaces/Lakonik/pi-H3' },
             { label: 'Qwen2.5-7B-GGUF', value: 'Qwen/Qwen2.5-7B-Instruct-GGUF' },
@@ -138,7 +147,10 @@ export function LinkInspectPanel({
             </button>
           ))}
           <span className="w-full text-[10.5px] text-[#8A8F98]">
-            已有本机 .gguf 权重？直接切换上方「本地 GGUF」页签免下载导入。
+            {tx(
+              'Already have a local .gguf weight file? Switch to the "Local GGUF" tab above to import directly.',
+              '已有本机 .gguf 权重？直接切换上方「本地 GGUF」页签免下载导入。',
+            )}
           </span>
         </div>
       )}
@@ -160,13 +172,13 @@ export function LinkInspectPanel({
             </span>
           </div>
           <p className="text-[11.5px] text-[#646873]">
-            {row.inspected.description || '部署至 Radeon Cloud 48GB 并通过本地回环桥接访问。'}
+            {row.inspected.description || tx('Deploys to Radeon Cloud 48GB and bridges to localhost automatically.', '部署至 Radeon Cloud 48GB 并通过本地回环桥接访问。')}
           </p>
           <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-[#8A8F98]">
             <span>spaces/{row.inspected.space_id}</span>
             {row.inspected.preset_id && (
               <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-sans font-medium text-emerald-700">
-                已匹配优化配方
+                {tx('Optimized Recipe', '已匹配优化配方')}
               </span>
             )}
           </div>
@@ -194,7 +206,7 @@ export function LinkInspectPanel({
             {row.inspected.description}
           </p>
           <div className="space-y-1">
-            <div className="text-[11px] font-medium text-[#646873]">部署方式</div>
+            <div className="text-[11px] font-medium text-[#646873]">{tx('Deployment Mode', '部署方式')}</div>
             <div className="max-h-36 space-y-1 overflow-y-auto pr-0.5">
               {(row.inspected.linked_spaces || []).map((sp) => {
                 const val =
@@ -228,7 +240,7 @@ export function LinkInspectPanel({
                             : 'bg-[#F0F1F4] text-[#3F434D]'
                         }`}
                       >
-                        {sp.official ? '官方 Space' : '关联 Space'}
+                        {sp.official ? tx('Official Space', '官方 Space') : tx('Linked Space', '关联 Space')}
                       </span>
                       <span className="truncate font-mono text-[11.5px] text-[#3F434D]">
                         {sp.space_id}
@@ -260,7 +272,7 @@ export function LinkInspectPanel({
                       Diffusers WebUI
                     </span>
                     <span className="truncate font-mono text-[11.5px] text-[#3F434D]">
-                      自动生成 Gradio 生图界面
+                      {tx('Auto-generated Gradio image UI', '自动生成 Gradio 生图界面')}
                     </span>
                   </span>
                   {row.selectedImageDeploy === `hf-image:${row.inspected.repository}` && (
@@ -278,12 +290,21 @@ export function LinkInspectPanel({
           {row.inspected.resolved_from && (
             <div className="rounded-md border border-emerald-200 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] text-emerald-800 space-y-1">
               <div>
-                原仓库 <span className="font-mono font-medium">{row.inspected.resolved_from}</span> 不含 GGUF，已自动匹配{' '}
-                <span className="font-mono font-medium">{row.inspected.repository}</span>
+                {isZh ? (
+                  <>
+                    原仓库 <span className="font-mono font-medium">{row.inspected.resolved_from}</span> 不含 GGUF，已自动匹配{' '}
+                    <span className="font-mono font-medium">{row.inspected.repository}</span>
+                  </>
+                ) : (
+                  <>
+                    No GGUF in <span className="font-mono font-medium">{row.inspected.resolved_from}</span>; auto-matched{' '}
+                    <span className="font-mono font-medium">{row.inspected.repository}</span>
+                  </>
+                )}
               </div>
               {(row.inspected.companion_repos?.length || 0) > 1 && (
                 <div className="flex flex-wrap items-center gap-1">
-                  <span className="text-emerald-700">切换 GGUF 源：</span>
+                  <span className="text-emerald-700">{tx('Switch GGUF repo:', '切换 GGUF 源：')}</span>
                   {row.inspected.companion_repos!.map((comp) => (
                     <button
                       key={`${comp.source_platform}:${comp.repository}`}
@@ -331,12 +352,12 @@ export function LinkInspectPanel({
                     className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 ring-1 ring-emerald-200 hover:bg-emerald-100"
                   >
                     <Wand2 className="h-2.5 w-2.5" />
-                    推荐 {bestQ.quant}
+                    {tx(`Recommend ${bestQ.quant}`, `推荐 ${bestQ.quant}`)}
                   </button>
                 );
               })()}
               <span className="font-mono text-[10.5px] text-[#646873]">
-                {row.inspected.files.length} 个版本 · {row.inspected.metadata_source}
+                {tx(`${row.inspected.files.length} quants`, `${row.inspected.files.length} 个版本`)} · {row.inspected.metadata_source}
               </span>
             </div>
           </div>
@@ -347,13 +368,13 @@ export function LinkInspectPanel({
                 ? pickBestQuantForVram(allFiles, chosenTarget.vram, chosenTarget.id)
                 : undefined;
             const hasMany = allFiles.length > 4;
-            const curated = curateQuantTiers(allFiles, bestForGpu, row.selectedHfFile);
+            const curated = curateQuantTiers(allFiles, bestForGpu, row.selectedHfFile, locale);
             const displayItems =
               hasMany && !showAllFiles
                 ? curated
                 : allFiles.map((file) => ({
                     file,
-                    role: file.filename === bestForGpu?.filename ? '推荐' : '',
+                    role: file.filename === bestForGpu?.filename ? tx('Recommended', '推荐') : '',
                     tone: (file.filename === bestForGpu?.filename ? 'emerald' : 'muted') as 'emerald' | 'sky' | 'indigo' | 'muted',
                   }));
             return (
@@ -404,7 +425,7 @@ export function LinkInspectPanel({
                           </span>
                           {f.shard_count && f.shard_count > 1 && (
                             <span className="shrink-0 rounded bg-blue-50 px-1 py-0.5 text-[10px] font-medium text-blue-700">
-                              {f.shard_count}分片
+                              {tx(`${f.shard_count} shards`, `${f.shard_count}分片`)}
                             </span>
                           )}
                           <span className="truncate font-mono text-[11px] text-[#646873]">
@@ -425,7 +446,9 @@ export function LinkInspectPanel({
                     className="inline-flex items-center gap-1 pt-0.5 text-[11px] font-medium text-[#646873] hover:text-[#111113]"
                   >
                     {showAllFiles ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-                    {showAllFiles ? '收起为精选 3 档' : `展开全部 ${allFiles.length} 个量化版本`}
+                    {showAllFiles
+                      ? tx('Show top 3 picks', '收起为精选 3 档')
+                      : tx(`Show all ${allFiles.length} quants`, `展开全部 ${allFiles.length} 个量化版本`)}
                   </button>
                 )}
               </div>

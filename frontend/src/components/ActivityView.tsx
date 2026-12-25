@@ -2,12 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Check, CheckCircle2, Clock, Copy, RefreshCw, Terminal, XCircle } from 'lucide-react';
 import type { JobRecord } from '../types';
 import { apiRequest, copyToClipboard, formatRelativeTime } from '../lib/api';
+import { useI18n } from '../lib/i18n';
 
 interface ActivityViewProps {
   focusJobId?: string;
 }
 
-const ACTION_LABELS: Record<string, string> = {
+const ACTION_LABELS_ZH: Record<string, string> = {
   release_deploy: '部署模型服务',
   release_stop: '停止模型服务',
   login_language: '更新 Radeon 登录',
@@ -25,17 +26,37 @@ const ACTION_LABELS: Record<string, string> = {
   stop_module: '停止客户端（历史）',
 };
 
-const STATE_STYLES: Record<string, { label: string; dot: string; badge: string }> = {
-  success: { label: '成功', dot: 'bg-emerald-500', badge: 'bg-emerald-50 text-emerald-700' },
-  running: { label: '运行中', dot: 'bg-amber-500', badge: 'bg-amber-50 text-amber-700' },
-  cancelling: { label: '取消中', dot: 'bg-amber-500', badge: 'bg-amber-50 text-amber-700' },
-  attention: { label: '需处理', dot: 'bg-rose-500', badge: 'bg-rose-50 text-rose-700' },
-  failed: { label: '失败', dot: 'bg-rose-500', badge: 'bg-rose-50 text-rose-700' },
-  cancelled: { label: '已取消', dot: 'bg-neutral-400', badge: 'bg-neutral-100 text-[#646873]' },
-  interrupted: { label: '已中断', dot: 'bg-neutral-400', badge: 'bg-neutral-100 text-[#646873]' },
+const ACTION_LABELS_EN: Record<string, string> = {
+  release_deploy: 'Deploy Model Service',
+  release_stop: 'Stop Model Service',
+  login_language: 'Refresh Radeon Auth',
+  login_image: 'Refresh ModelScope Auth',
+  shutdown_all: 'Safe Shutdown All',
+  stop_service: 'Stop Model Service',
+  deploy_language: 'Deploy Language Model (Legacy)',
+  connect_language: 'Switch Primary Route (Legacy)',
+  recover_all: 'Recover Core Services (Legacy)',
+  recover_language: 'Recover Language Model (Legacy)',
+  recover_image: 'Recover Image Service (Legacy)',
+  install_image: 'Image Test Run (Legacy)',
+  verify: 'Connectivity Check (Legacy)',
+  configure_tavern: 'Client Sync (Legacy)',
+  stop_module: 'Stop Client (Legacy)',
+};
+
+const STATE_STYLES: Record<string, { en: string; zh: string; dot: string; badge: string }> = {
+  success: { en: 'Success', zh: '成功', dot: 'bg-emerald-500', badge: 'bg-emerald-50 text-emerald-700' },
+  running: { en: 'Running', zh: '运行中', dot: 'bg-amber-500', badge: 'bg-amber-50 text-amber-700' },
+  cancelling: { en: 'Cancelling', zh: '取消中', dot: 'bg-amber-500', badge: 'bg-amber-50 text-amber-700' },
+  attention: { en: 'Attention', zh: '需处理', dot: 'bg-rose-500', badge: 'bg-rose-50 text-rose-700' },
+  failed: { en: 'Failed', zh: '失败', dot: 'bg-rose-500', badge: 'bg-rose-50 text-rose-700' },
+  cancelled: { en: 'Cancelled', zh: '已取消', dot: 'bg-neutral-400', badge: 'bg-neutral-100 text-[#646873]' },
+  interrupted: { en: 'Interrupted', zh: '已中断', dot: 'bg-neutral-400', badge: 'bg-neutral-100 text-[#646873]' },
 };
 
 export function ActivityView({ focusJobId }: ActivityViewProps) {
+  const { isZh, tx } = useI18n();
+  const actionLabels = isZh ? ACTION_LABELS_ZH : ACTION_LABELS_EN;
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [selectedId, setSelectedId] = useState(focusJobId || '');
   const [filter, setFilter] = useState<'all' | 'success' | 'failed'>('all');
@@ -69,7 +90,7 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
         return list[0]?.id || '';
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : '读取运行记录失败');
+      setError(err instanceof Error ? err.message : tx('Failed to load activity logs', '读取运行记录失败'));
     } finally {
       if (!silent) setLoading(false);
     }
@@ -158,13 +179,13 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
         <div className="flex items-center gap-2 text-[12.5px] text-[#646873]">
           <span>
             {filter === 'all'
-              ? `共 ${jobs.length} 条记录`
-              : `筛选 ${filtered.length} / 共 ${jobs.length} 条`}
+              ? tx(`${jobs.length} records`, `共 ${jobs.length} 条记录`)
+              : tx(`${filtered.length} of ${jobs.length} records`, `筛选 ${filtered.length} / 共 ${jobs.length} 条`)}
           </span>
           {hasRunning && (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
               <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse" />
-              实时刷新中
+              {tx('Live updating', '实时刷新中')}
             </span>
           )}
         </div>
@@ -172,9 +193,9 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
         <div className="flex items-center gap-2">
           <div className="inline-flex rounded-lg border border-[#E6E8EC] bg-white p-0.5 text-[12px]">
             {[
-              ['all', '全部'],
-              ['success', '成功'],
-              ['failed', '异常/中断'],
+              ['all', tx('All', '全部')],
+              ['success', tx('Success', '成功')],
+              ['failed', tx('Issues', '异常/中断')],
             ].map(([id, label]) => (
               <button
                 key={id}
@@ -195,7 +216,7 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E5EA] bg-white px-3 py-1.5 text-[12.5px] font-medium text-[#3F434D] transition hover:bg-neutral-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            刷新
+            {tx('Refresh', '刷新')}
           </button>
         </div>
       </div>
@@ -211,17 +232,19 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
         {/* Left Job List */}
         <div className="overflow-y-auto rounded-xl border border-[#E6E8EC] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)] divide-y divide-[#F2F3F5]">
           {filtered.length === 0 ? (
-            <div className="p-8 text-center text-[12.5px] text-[#646873]">暂无符合条件的记录</div>
+            <div className="p-8 text-center text-[12.5px] text-[#646873]">{tx('No matching records', '暂无符合条件的记录')}</div>
           ) : (
             filtered.map((job) => {
               const st = STATE_STYLES[job.state] || {
-                label: job.state || '未知',
+                en: job.state || 'Unknown',
+                zh: job.state || '未知',
                 dot: 'bg-neutral-400',
                 badge: 'bg-neutral-100 text-[#646873]',
               };
+              const stLabel = isZh ? st.zh : st.en;
               const active = current?.id === job.id;
               const resources = Array.isArray(job.resources) ? job.resources : [];
-              const sub = job.deployment?.platform || (resources.length ? resources.join(', ') : job.action || '系统任务');
+              const sub = job.deployment?.platform || (resources.length ? resources.join(', ') : job.action || tx('System task', '系统任务'));
               return (
                 <button
                   key={job.id}
@@ -235,7 +258,7 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                     <span className="flex items-center gap-2 truncate text-[13px] font-medium text-[#111113]">
                       <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${st.dot}`} />
                       <span className="truncate">
-                        {job.deployment?.model || ACTION_LABELS[job.action] || job.action || '未命名任务'}
+                        {job.deployment?.model || actionLabels[job.action] || job.action || tx('Untitled Task', '未命名任务')}
                       </span>
                     </span>
                     <span className="shrink-0 text-[11px] text-[#8A8F98]">
@@ -244,7 +267,7 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                   </div>
                   <div className="flex items-center justify-between pl-3.5 text-[11.5px] text-[#646873]">
                     <span className="truncate">{sub}</span>
-                    <span className="shrink-0">{st.label}</span>
+                    <span className="shrink-0">{stLabel}</span>
                   </div>
                 </button>
               );
@@ -257,7 +280,7 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
           {!current ? (
             <div className="flex flex-1 flex-col items-center justify-center text-[#8A8F98]">
               <Terminal className="mb-2 h-5 w-5" />
-              <span className="text-[12.5px]">选择左侧记录查看详细阶段与日志</span>
+              <span className="text-[12.5px]">{tx('Select a record to inspect stages and logs', '选择左侧记录查看详细阶段与日志')}</span>
             </div>
           ) : (
             <>
@@ -265,14 +288,18 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <h2 className="truncate text-[14.5px] font-semibold text-[#111113]">
-                      {current.deployment?.model || ACTION_LABELS[current.action] || current.action}
+                      {current.deployment?.model || actionLabels[current.action] || current.action}
                     </h2>
                     <span
                       className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${
                         (STATE_STYLES[current.state] || STATE_STYLES.cancelled).badge
                       }`}
                     >
-                      {(STATE_STYLES[current.state] || { label: current.state }).label}
+                      {STATE_STYLES[current.state]
+                        ? isZh
+                          ? STATE_STYLES[current.state].zh
+                          : STATE_STYLES[current.state].en
+                        : current.state}
                     </span>
                   </div>
                   <div className="flex items-center gap-2 font-mono text-[11px] text-[#8A8F98]">
@@ -288,14 +315,14 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                         type="button"
                         onClick={() => void handleCopyLogs()}
                         className="inline-flex items-center gap-1 rounded-md border border-[#E2E5EA] bg-white px-2 py-0.5 font-sans text-[11px] font-medium text-[#3F434D] transition hover:border-[#111113] hover:text-[#111113]"
-                        title="复制当前任务的完整日志"
+                        title={tx('Copy full task logs', '复制当前任务的完整日志')}
                       >
                         {copiedLogs ? (
                           <Check className="h-3 w-3 text-emerald-600" />
                         ) : (
                           <Copy className="h-3 w-3" />
                         )}
-                        {copiedLogs ? '已复制' : '复制日志'}
+                        {copiedLogs ? tx('Copied', '已复制') : tx('Copy Logs', '复制日志')}
                       </button>
                     )}
                   </div>
@@ -347,7 +374,7 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                 className="min-h-0 flex-1 overflow-auto bg-[#FAFAFA] p-4 font-mono text-[11.5px] leading-relaxed"
               >
                 {collapsedLogs.length === 0 ? (
-                  <p className="text-[#8A8F98]">该任务暂无额外日志输出。</p>
+                  <p className="text-[#8A8F98]">{tx('No additional log output for this task.', '该任务暂无额外日志输出。')}</p>
                 ) : (
                   <div className="space-y-0.5">
                     {collapsedLogs.map((entry, idx) => {
@@ -369,7 +396,7 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                           {entry.count > 1 && (
                             <span
                               className="shrink-0 rounded-full bg-[#ECEEF2] px-1.5 py-0.2 text-[10px] font-medium text-[#4A4E5A]"
-                              title={`连续重复 ${entry.count} 次（已自动折叠）`}
+                              title={tx(`Repeated ${entry.count} times consecutively (auto-collapsed)`, `连续重复 ${entry.count} 次（已自动折叠）`)}
                             >
                               ×{entry.count}
                             </span>

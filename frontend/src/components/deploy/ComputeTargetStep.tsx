@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Cpu, ExternalLink, HardDrive, Sparkles } from 'lucide-react';
 import type { SshMachine } from '../../types';
 import { openExternalUrl } from '../../lib/api';
+import { useI18n } from '../../lib/i18n';
 import {
   type DraftItem,
   type RankedTarget,
@@ -34,6 +35,7 @@ export function ComputeTargetStep({
   onOpenCompute,
   updateRow,
 }: ComputeTargetStepProps) {
+  const { tx, isZh } = useI18n();
   const [showUnavailable, setShowUnavailable] = useState(false);
 
   const isPrimary = (t: RankedTarget) => t.fitsVram && t.loggedIn && (t.kind !== 'local' || localEngineReady);
@@ -122,7 +124,7 @@ export function ComputeTargetStep({
               <span className="truncate">{t.name}</span>
               {isBest && (
                 <span className="shrink-0 rounded bg-[#111113] px-1.5 py-0.5 text-[10px] font-medium leading-none text-white">
-                  推荐
+                  {tx('Best', '推荐')}
                 </span>
               )}
             </div>
@@ -148,7 +150,7 @@ export function ComputeTargetStep({
                 }}
                 className="rounded-md border border-[#DCDFE5] bg-white px-2 py-0.5 text-[11px] font-medium text-[#111113] hover:border-[#111113]"
               >
-                去登录
+                {tx('Sign In', '去登录')}
               </span>
             )}
             {t.kind === 'local' && !localEngineReady && onOpenCompute && (
@@ -167,7 +169,7 @@ export function ComputeTargetStep({
                 }}
                 className="rounded-md border border-[#DCDFE5] bg-white px-2 py-0.5 text-[11px] font-medium text-[#111113] hover:border-[#111113]"
               >
-                去配置
+                {tx('Setup', '去配置')}
               </span>
             )}
             {t.kind === 'cloud' && t.loggedIn && t.needsManualStart && t.startUrl && (
@@ -185,9 +187,9 @@ export function ComputeTargetStep({
                   }
                 }}
                 className="inline-flex items-center gap-0.5 rounded-md border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-900 hover:bg-amber-100"
-                title="平台开机需人工点击或过一次验证；打开控制台启动后 AetherHub 会自动检测并续接"
+                title={tx('This platform requires a one-time manual start or verification click; open its console to boot and AetherHub will auto-detect and resume.', '平台开机需人工点击或过一次验证；打开控制台启动后 AetherHub 会自动检测并续接')}
               >
-                去开机
+                {tx('Launch', '去开机')}
                 <ExternalLink className="h-2.5 w-2.5" />
               </span>
             )}
@@ -254,13 +256,16 @@ export function ComputeTargetStep({
               />
             </div>
             <span className="shrink-0 font-mono text-[10.5px] text-[#646873] tabular-nums">
-              约占 {t.vramUsedGib.toFixed(1)}/{t.vram}G ({usedPct}%)
+              {tx(`~${t.vramUsedGib.toFixed(1)}/${t.vram}G (${usedPct}%)`, `约占 ${t.vramUsedGib.toFixed(1)}/${t.vram}G (${usedPct}%)`)}
             </span>
           </div>
         )}
         {selected && t.needsManualStart && (
           <div className="mt-1.5 pl-6 text-[10.5px] text-amber-800">
-            点击「立即部署」后将自动弹出该平台开机页，你只需点一下启动并完成验证，本机自动检测就绪并接管后续部署。
+            {tx(
+              'Clicking Deploy will open the platform console automatically. Click Start and pass any check once — AetherHub will detect readiness and finish deployment.',
+              '点击「立即部署」后将自动弹出该平台开机页，你只需点一下启动并完成验证，本机自动检测就绪并接管后续部署。',
+            )}
           </div>
         )}
       </button>
@@ -270,20 +275,20 @@ export function ComputeTargetStep({
   return (
     <div className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[12.5px] font-semibold text-[#111113]">选择算力节点</span>
+        <span className="text-[12.5px] font-semibold text-[#111113]">{tx('Select Compute Node', '选择算力节点')}</span>
         {isPlanActive && planSummaryNote ? (
           <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
             <Check className="h-3 w-3" />
             {planSummaryNote}
           </span>
         ) : (
-          <span className="text-[11px] text-[#8A8F98]">优先免费可用节点</span>
+          <span className="text-[11px] text-[#8A8F98]">{tx('Free available nodes first', '优先免费可用节点')}</span>
         )}
       </div>
 
       {rankedTargets.length === 0 ? (
         <p className="rounded-xl border border-dashed border-[#DCDFE5] bg-white p-4 text-[12px] text-[#646873]">
-          暂无兼容该模型的算力节点。
+          {tx('No compatible compute nodes available for this model.', '暂无兼容该模型的算力节点。')}
         </p>
       ) : (
         <div className="space-y-1.5">
@@ -302,13 +307,21 @@ export function ComputeTargetStep({
                   <ChevronRight className="h-3.5 w-3.5" />
                 )}
                 {showUnavailable || forceShowUnavailable
-                  ? '收起其他节点'
+                  ? tx('Hide other nodes', '收起其他节点')
                   : unloggedCount > 0
-                    ? `连接更多算力节点（含 ${unloggedCount} 个未登录平台）`
-                    : `展开 ${unavailableTargets.length} 个暂不可用节点（${unavailableTargets
-                        .slice(0, 2)
-                        .map((u) => u.name.split('·')[0].trim())
-                        .join('、')}${unavailableTargets.length > 2 ? '等' : ''}）`}
+                    ? tx(
+                        `Connect more compute nodes (${unloggedCount} not signed in)`,
+                        `连接更多算力节点（含 ${unloggedCount} 个未登录平台）`,
+                      )
+                    : isZh
+                      ? `展开 ${unavailableTargets.length} 个暂不可用节点（${unavailableTargets
+                          .slice(0, 2)
+                          .map((u) => u.name.split('·')[0].trim())
+                          .join('、')}${unavailableTargets.length > 2 ? '等' : ''}）`
+                      : `Show ${unavailableTargets.length} unavailable node${unavailableTargets.length > 1 ? 's' : ''} (${unavailableTargets
+                          .slice(0, 2)
+                          .map((u) => u.name.split('·')[0].trim())
+                          .join(', ')}${unavailableTargets.length > 2 ? ', …' : ''})`}
               </button>
 
               {(showUnavailable || forceShowUnavailable) && (
@@ -323,7 +336,7 @@ export function ComputeTargetStep({
 
       {sshMachine && (
         <div className="space-y-1.5 pt-1">
-          <div className="text-[12px] font-medium text-[#3F434D]">指定显卡</div>
+          <div className="text-[12px] font-medium text-[#3F434D]">{tx('Select GPU Devices', '指定显卡')}</div>
           <div className="space-y-1">
             {sshMachine.devices.map((gpu) => {
               const checked = row.devices.includes(gpu.uuid);
@@ -349,7 +362,7 @@ export function ComputeTargetStep({
                     </span>
                   </span>
                   <span className="font-mono text-[#646873]">
-                    {Math.round(gpu.free / 1024)}/{Math.round(gpu.total / 1024)} GB 空闲
+                    {Math.round(gpu.free / 1024)}/{Math.round(gpu.total / 1024)} {tx('GB free', 'GB 空闲')}
                   </span>
                 </label>
               );

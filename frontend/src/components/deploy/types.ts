@@ -8,7 +8,7 @@ export const COLAB_GPU_SPECS: Array<{ id: string; label: string; vram: number; t
   { id: 'H100', label: 'H100', vram: 80, tierHint: 'Pro+' },
   { id: 'A100', label: 'A100', vram: 40, tierHint: 'Pro' },
   { id: 'L4', label: 'L4', vram: 24, tierHint: 'Pro' },
-  { id: 'T4', label: 'T4', vram: 15, tierHint: '免费', free: true },
+  { id: 'T4', label: 'T4', vram: 15, tierHint: 'Free', free: true },
 ];
 
 export interface DraftItem {
