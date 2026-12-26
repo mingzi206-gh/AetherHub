@@ -49,11 +49,35 @@ def load_logo_svg() -> str:
     )
 
 
-def resolve_mcp_command(url: str = 'http://127.0.0.1:18090') -> tuple[str, list[str]]:
+def _is_transient_uvx_env(executable: Path) -> bool:
+    parts = [p.lower() for p in executable.parts]
+    has_uv_cache = ('uv' in parts and 'cache' in parts) or any('uv-cache' in p for p in parts)
+    has_archive = any(p.startswith('archive') or p == 'environments-v2' for p in parts)
+    return has_uv_cache and has_archive
+
+
+def resolve_mcp_command(
+    url: str = 'http://127.0.0.1:18090',
+    *,
+    executable: str | Path | None = None,
+    code_root: Path | None = None,
+    which_fn=None,
+) -> tuple[str, list[str]]:
     """Return a reliable (command, args) pair for launching aetherhub-mcp across OSes and install modes."""
     clean_url = mcp_server.validate_loopback_url(url)
-    # Prefer the sibling console script inside the current Python environment first, then PATH.
-    exe_dir = Path(sys.executable).resolve().parent
+    which = which_fn or shutil.which
+    exe_path = Path(executable or sys.executable).resolve()
+    root = Path(code_root or ROOT).resolve()
+
+    if _is_transient_uvx_env(exe_path):
+        uvx_bin = which('uvx')
+        if uvx_bin:
+            return uvx_bin, ['--from', 'aetherhub', 'aetherhub-mcp', '--url', clean_url]
+
+    if not aetherhub_paths.is_site_packages_install(root):
+        return str(exe_path), ['-B', '-X', 'utf8', str((root / 'mcp_server.py').resolve()), '--url', clean_url]
+
+    exe_dir = exe_path.parent
     candidates = [
         exe_dir / ('aetherhub-mcp.exe' if os.name == 'nt' else 'aetherhub-mcp'),
         exe_dir / 'Scripts' / 'aetherhub-mcp.exe',
@@ -61,10 +85,10 @@ def resolve_mcp_command(url: str = 'http://127.0.0.1:18090') -> tuple[str, list[
     for cand in candidates:
         if cand.is_file():
             return str(cand), ['--url', clean_url]
-    on_path = shutil.which('aetherhub-mcp')
+    on_path = which('aetherhub-mcp')
     if on_path:
         return on_path, ['--url', clean_url]
-    return sys.executable, ['-B', '-X', 'utf8', str(Path(mcp_server.__file__).resolve()), '--url', clean_url]
+    return str(exe_path), ['-B', '-X', 'utf8', str(Path(mcp_server.__file__).resolve()), '--url', clean_url]
 
 
 def _backup_if_exists(path: Path) -> Path | None:

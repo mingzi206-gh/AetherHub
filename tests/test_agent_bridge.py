@@ -149,6 +149,23 @@ class AgentInstallerTests(unittest.TestCase):
         self.assertIn('skills', res['targets'])
         self.assertNotIn('cursor', res['targets'])
 
+    def test_resolve_mcp_command_handles_transient_uvx_cache_and_source_checkout(self):
+        fake_uvx_py = self.home / 'uv' / 'cache' / 'archive-v0' / 'abc123' / 'Scripts' / 'python.exe'
+        cmd, args = agent_bridge.resolve_mcp_command(
+            'http://127.0.0.1:18090',
+            executable=fake_uvx_py,
+            which_fn=lambda name: '/usr/local/bin/uvx' if name == 'uvx' else None,
+        )
+        self.assertEqual(cmd, '/usr/local/bin/uvx')
+        self.assertEqual(args, ['--from', 'aetherhub', 'aetherhub-mcp', '--url', 'http://127.0.0.1:18090'])
+
+        cmd_src, args_src = agent_bridge.resolve_mcp_command(
+            'http://127.0.0.1:18090',
+            which_fn=lambda name: '/stale/bin/aetherhub-mcp' if name == 'aetherhub-mcp' else None,
+        )
+        self.assertIn('mcp_server.py', ' '.join(args_src))
+        self.assertNotEqual(cmd_src, '/stale/bin/aetherhub-mcp')
+
 
 class CodingCliLauncherTests(unittest.TestCase):
     def test_build_claude_launch_spec_injects_anthropic_env_and_runs_tool_probe(self):
