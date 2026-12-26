@@ -3,12 +3,27 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>AetherHub</title>
-    <script type="module" crossorigin src="/assets/index-DAdANPJs.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-B_GdZmfJ.css">
+    <script>
+      // Apply the stored theme before first paint so dark mode never flashes light.
+      (function () {
+        try {
+          var mode = localStorage.getItem('aetherhub-theme') || 'auto';
+          var dark =
+            mode === 'dark' ||
+            (mode !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+        } catch (err) {
+          document.documentElement.dataset.theme = 'light';
+        }
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-CrLHDf2L.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-C4gUYiqS.css">
   </head>
-  <body class="bg-[#FAFAFA] text-[#111113] antialiased selection:bg-[#111113] selection:text-white">
-    <div id="root"></div>
+  <body class="bg-paper text-ink antialiased">
+    <div id="root"></div>
   </body>
 </html>

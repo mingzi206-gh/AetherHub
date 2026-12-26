@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Cpu, ExternalLink, HardDrive, Sparkles } from 'lucide-react';
+import { HugeiconsIcon } from '@hugeicons/react';
+import { ArrowDown01Icon, ArrowRight01Icon, CpuIcon, HardDriveIcon, LinkSquare01Icon, SparklesIcon, Tick02Icon } from '@hugeicons/core-free-icons';
 import type { SshMachine } from '../../types';
 import { openExternalUrl } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
@@ -98,32 +99,32 @@ export function ComputeTargetStep({
         onClick={() => handleSelectTarget(t)}
         className={`flex w-full flex-col rounded-xl border px-3 py-2.5 text-left transition ${
           selected
-            ? 'border-[#111113] bg-white shadow-[0_1px_3px_rgba(0,0,0,0.06)] ring-1 ring-[#111113]/5'
+            ? 'border-ink bg-surface ring-1 ring-ink/5'
             : dimmed
-              ? 'border-[#ECEEF2] bg-[#FAFAFA] opacity-75 hover:opacity-100'
-              : 'border-[#E6E8EC] bg-white hover:border-[#C5C9D2]'
+              ? 'border-line bg-surface-2 opacity-75 hover:opacity-100'
+              : 'border-line bg-surface hover:border-line-2'
         }`}
       >
         <div className="flex w-full items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <span
               className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                selected ? 'border-[#111113] bg-[#111113] text-white' : 'border-[#CFD3DC] bg-white'
+                selected ? 'border-ink solid' : 'border-line-2 bg-surface'
               }`}
             >
-              {selected && <Check className="h-2.5 w-2.5" strokeWidth={3} />}
+              {selected && <HugeiconsIcon icon={Tick02Icon} className="h-2.5 w-2.5" strokeWidth={3} />}
             </span>
-            <div className="flex min-w-0 items-center gap-1.5 text-[13px] font-medium text-[#111113]">
+            <div className="flex min-w-0 items-center gap-1.5 text-[14px] font-medium text-ink">
               {t.kind === 'local' ? (
-                <Cpu className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                <HugeiconsIcon icon={CpuIcon} className="h-3.5 w-3.5 shrink-0 text-ok" />
               ) : t.kind === 'ssh' ? (
-                <HardDrive className="h-3.5 w-3.5 shrink-0 text-neutral-600" />
+                <HugeiconsIcon icon={HardDriveIcon} className="h-3.5 w-3.5 shrink-0 text-ink-3" />
               ) : (
-                <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#7A7F8B]" />
+                <HugeiconsIcon icon={SparklesIcon} className="h-3.5 w-3.5 shrink-0 text-ink-3" />
               )}
               <span className="truncate">{t.name}</span>
               {isBest && (
-                <span className="shrink-0 rounded bg-[#111113] px-1.5 py-0.5 text-[10px] font-medium leading-none text-white">
+                <span className="shrink-0 rounded solid px-1.5 py-0.5 text-[14px] font-medium leading-none">
                   {tx('Best', '推荐')}
                 </span>
               )}
@@ -132,7 +133,7 @@ export function ComputeTargetStep({
 
           <div className="flex shrink-0 items-center gap-1.5">
             {t.vram > 0 && (
-              <span className="font-mono text-[11px] font-medium text-[#4A4E5A] tabular-nums">{t.vram}G</span>
+              <span className="font-mono text-[14px] font-medium text-ink-2 tabular-nums">{t.vram}G</span>
             )}
             {t.kind === 'cloud' && !t.loggedIn && onOpenCompute && (
               <span
@@ -143,12 +144,12 @@ export function ComputeTargetStep({
                   onOpenCompute();
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.key === 'Enter' || e.key === '') {
                     e.stopPropagation();
                     onOpenCompute();
                   }
                 }}
-                className="rounded-md border border-[#DCDFE5] bg-white px-2 py-0.5 text-[11px] font-medium text-[#111113] hover:border-[#111113]"
+                className="rounded-lg border border-line-2 bg-surface px-2 py-0.5 text-[14px] font-medium text-ink hover:border-ink"
               >
                 {tx('Sign In', '去登录')}
               </span>
@@ -162,12 +163,12 @@ export function ComputeTargetStep({
                   onOpenCompute();
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.key === 'Enter' || e.key === '') {
                     e.stopPropagation();
                     onOpenCompute();
                   }
                 }}
-                className="rounded-md border border-[#DCDFE5] bg-white px-2 py-0.5 text-[11px] font-medium text-[#111113] hover:border-[#111113]"
+                className="rounded-lg border border-line-2 bg-surface px-2 py-0.5 text-[14px] font-medium text-ink hover:border-ink"
               >
                 {tx('Setup', '去配置')}
               </span>
@@ -181,27 +182,27 @@ export function ComputeTargetStep({
                   openExternalUrl(t.startUrl!);
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
+                  if (e.key === 'Enter' || e.key === '') {
                     e.stopPropagation();
                     openExternalUrl(t.startUrl!);
                   }
                 }}
-                className="inline-flex items-center gap-0.5 rounded-md border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-900 hover:bg-amber-100"
+                className="inline-flex items-center gap-0.5 rounded-lg border border-warn-line bg-warn-soft px-1.5 py-0.5 text-[14px] font-medium text-warn hover:bg-warn-soft"
                 title={tx('This platform requires a one-time manual start or verification click; open its console to boot and AetherHub will auto-detect and resume.', '平台开机需人工点击或过一次验证；打开控制台启动后 AetherHub 会自动检测并续接')}
               >
                 {tx('Launch', '去开机')}
-                <ExternalLink className="h-2.5 w-2.5" />
+                <HugeiconsIcon icon={LinkSquare01Icon} className="h-2.5 w-2.5" />
               </span>
             )}
             <span
-              className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+              className={`rounded-full px-2 py-0.5 text-[14px] font-medium ${
                 t.statusTone === 'ok'
-                  ? 'bg-emerald-50 text-emerald-700'
+                  ? 'bg-ok-soft text-ok'
                   : t.statusTone === 'warn'
-                    ? 'bg-amber-50 text-amber-700'
+                    ? 'bg-warn-soft text-warn'
                     : t.statusTone === 'err'
-                      ? 'bg-rose-50 text-rose-700'
-                      : 'bg-[#F0F1F4] text-[#646873]'
+                      ? 'bg-err-soft text-err'
+                      : 'bg-line text-ink-3'
               }`}
             >
               {t.statusText}
@@ -211,13 +212,13 @@ export function ComputeTargetStep({
 
         {/* Clean secondary metadata strip (keeps row 1 titles 100% readable) */}
         {(t.costBadge || t.metaHint || t.reason) && (
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-6 text-[11px]">
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-6 text-[14px]">
             {t.costBadge && (
               <span
-                className={`rounded px-1.5 py-0.5 text-[10px] font-medium leading-none ${
+                className={`rounded px-1.5 py-0.5 text-[14px] font-medium leading-none ${
                   t.costTone === 'paid'
-                    ? 'bg-amber-50 text-amber-800 ring-1 ring-amber-200/80'
-                    : 'bg-emerald-50 text-emerald-700'
+                    ? 'bg-warn-soft text-warn ring-1 ring-warn-line/80'
+                    : 'bg-ok-soft text-ok'
                 }`}
               >
                 {t.costBadge}
@@ -225,19 +226,19 @@ export function ComputeTargetStep({
             )}
             {t.metaHint && (
               <span
-                className={`font-mono text-[10.5px] ${
+                className={`font-mono text-[14px] ${
                   t.metaTone === 'warn'
-                    ? 'text-amber-700'
+                    ? 'text-warn'
                     : t.metaTone === 'ok'
-                      ? 'text-emerald-700'
-                      : 'text-[#8A8F98]'
+                      ? 'text-ok'
+                      : 'text-ink-4'
                 }`}
               >
                 {t.metaHint}
               </span>
             )}
             {t.reason && (
-              <span className={t.statusTone === 'err' ? 'text-rose-600' : 'text-[#8A8F98]'}>
+              <span className={t.statusTone === 'err' ? 'text-err' : 'text-ink-4'}>
                 {t.metaHint ? `· ${t.reason}` : t.reason}
               </span>
             )}
@@ -247,21 +248,21 @@ export function ComputeTargetStep({
         {/* Live VRAM progress indicator on selected card */}
         {selected && t.fitsVram && usedPct !== null && t.vramUsedGib != null && (
           <div className="mt-2 flex w-full items-center gap-2 pl-6">
-            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#ECEEF2]">
+            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-line">
               <div
                 className={`h-full rounded-full transition-all duration-200 ${
-                  t.tightVram ? 'bg-amber-500' : 'bg-emerald-500'
+                  t.tightVram ? 'bg-warn' : 'bg-ok'
                 }`}
                 style={{ width: `${usedPct}%` }}
               />
             </div>
-            <span className="shrink-0 font-mono text-[10.5px] text-[#646873] tabular-nums">
+            <span className="shrink-0 font-mono text-[14px] text-ink-3 tabular-nums">
               {tx(`~${t.vramUsedGib.toFixed(1)}/${t.vram}G (${usedPct}%)`, `约占 ${t.vramUsedGib.toFixed(1)}/${t.vram}G (${usedPct}%)`)}
             </span>
           </div>
         )}
         {selected && t.needsManualStart && (
-          <div className="mt-1.5 pl-6 text-[10.5px] text-amber-800">
+          <div className="mt-1.5 pl-6 text-[14px] text-warn">
             {tx(
               'Clicking Deploy will open the platform console automatically. Click Start and pass any check once — AetherHub will detect readiness and finish deployment.',
               '点击「立即部署」后将自动弹出该平台开机页，你只需点一下启动并完成验证，本机自动检测就绪并接管后续部署。',
@@ -275,19 +276,19 @@ export function ComputeTargetStep({
   return (
     <div className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[12.5px] font-semibold text-[#111113]">{tx('Select Compute Node', '选择算力节点')}</span>
+        <span className="text-[14px] font-semibold text-ink">{tx('Select Compute Node', '选择算力节点')}</span>
         {isPlanActive && planSummaryNote ? (
-          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
-            <Check className="h-3 w-3" />
+          <span className="inline-flex items-center gap-1 rounded-lg bg-ok-soft px-2 py-0.5 text-[14px] font-medium text-ok">
+            <HugeiconsIcon icon={Tick02Icon} className="h-3 w-3" />
             {planSummaryNote}
           </span>
         ) : (
-          <span className="text-[11px] text-[#8A8F98]">{tx('Free available nodes first', '优先免费可用节点')}</span>
+          <span className="text-[14px] text-ink-4">{tx('Free available nodes first', '优先免费可用节点')}</span>
         )}
       </div>
 
       {rankedTargets.length === 0 ? (
-        <p className="rounded-xl border border-dashed border-[#DCDFE5] bg-white p-4 text-[12px] text-[#646873]">
+        <p className="rounded-xl border border-dashed border-line-2 bg-surface p-4 text-[14px] text-ink-3">
           {tx('No compatible compute nodes available for this model.', '暂无兼容该模型的算力节点。')}
         </p>
       ) : (
@@ -299,12 +300,12 @@ export function ComputeTargetStep({
               <button
                 type="button"
                 onClick={() => setShowUnavailable((v) => !v)}
-                className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[#646873] transition-colors hover:text-[#111113]"
+                className="inline-flex items-center gap-1 text-[14px] font-medium text-ink-3 transition-colors hover:text-ink"
               >
                 {showUnavailable || forceShowUnavailable ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
+                  <HugeiconsIcon icon={ArrowDown01Icon} className="h-3.5 w-3.5" />
                 ) : (
-                  <ChevronRight className="h-3.5 w-3.5" />
+                  <HugeiconsIcon icon={ArrowRight01Icon} className="h-3.5 w-3.5" />
                 )}
                 {showUnavailable || forceShowUnavailable
                   ? tx('Hide other nodes', '收起其他节点')
@@ -321,7 +322,7 @@ export function ComputeTargetStep({
                       : `Show ${unavailableTargets.length} unavailable node${unavailableTargets.length > 1 ? 's' : ''} (${unavailableTargets
                           .slice(0, 2)
                           .map((u) => u.name.split('·')[0].trim())
-                          .join(', ')}${unavailableTargets.length > 2 ? ', …' : ''})`}
+                          .join(',')}${unavailableTargets.length > 2 ? ', …' : ''})`}
               </button>
 
               {(showUnavailable || forceShowUnavailable) && (
@@ -336,14 +337,14 @@ export function ComputeTargetStep({
 
       {sshMachine && (
         <div className="space-y-1.5 pt-1">
-          <div className="text-[12px] font-medium text-[#3F434D]">{tx('Select GPU Devices', '指定显卡')}</div>
+          <div className="text-[14px] font-medium text-ink-2">{tx('Select GPU Devices', '指定显卡')}</div>
           <div className="space-y-1">
             {sshMachine.devices.map((gpu) => {
               const checked = row.devices.includes(gpu.uuid);
               return (
                 <label
                   key={gpu.uuid}
-                  className="flex cursor-pointer items-center justify-between rounded-lg border border-[#E6E8EC] bg-white px-3 py-2 text-[12px]"
+                  className="flex cursor-pointer items-center justify-between rounded-lg border border-line bg-surface px-3 py-2 text-[14px]"
                 >
                   <span className="flex items-center gap-2">
                     <input
@@ -355,13 +356,13 @@ export function ComputeTargetStep({
                           : row.devices.filter((id) => id !== gpu.uuid);
                         updateRow(idx, (r) => ({ ...r, devices: next }));
                       }}
-                      className="accent-[#111113]"
+                      className="accent-ink"
                     />
-                    <span className="font-medium text-[#111113]">
+                    <span className="font-medium text-ink">
                       GPU {gpu.index} · {gpu.name}
                     </span>
                   </span>
-                  <span className="font-mono text-[#646873]">
+                  <span className="font-mono text-ink-3">
                     {Math.round(gpu.free / 1024)}/{Math.round(gpu.total / 1024)} {tx('GB free', 'GB 空闲')}
                   </span>
                 </label>
