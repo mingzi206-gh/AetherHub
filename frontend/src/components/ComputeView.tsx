@@ -1,24 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import {
-  ArrowLeft,
-  ArrowRight,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Cloud,
-  Copy,
-  Cpu,
-  ExternalLink,
-  HardDrive,
-  KeyRound,
-  Pause,
-  Play,
-  Plus,
-  RefreshCw,
-  Settings2,
-  Trash2,
-  X,
-} from 'lucide-react';
+import { HugeiconsIcon } from '@hugeicons/react';
+import { ArrowDown01Icon, ArrowLeft01Icon, ArrowRight01Icon, Cancel01Icon, CloudIcon, Copy01Icon, CpuIcon, Delete02Icon, HardDriveIcon, LinkSquare01Icon, PauseIcon, PlayIcon, PlusSignIcon, RefreshIcon, Settings02Icon, SquareLock01Icon, Tick02Icon } from '@hugeicons/core-free-icons';
 import type { AppState, ColabSettings, LocalRuntimeSettings, PlatformStatus } from '../types';
 import { apiRequest, copyToClipboard, formatRelativeTime, openExternalUrl } from '../lib/api';
 import { useI18n } from '../lib/i18n';
@@ -311,7 +293,7 @@ export function ComputeView({
         envelope: Record<string, unknown>;
       }>('/api/compute/auth/sync-export', { body: { providers: syncProviders, ttl_sec: 900 } });
       setSyncExported(res);
-      onNotify(tx(`Encrypted sync bundle generated (${res.included.join(', ')})`, `已生成加密同步包（含 ${res.included.join(', ')}）`));
+      onNotify(tx(`Encrypted sync bundle generated (${res.included.join(',')})`, `已生成加密同步包（含 ${res.included.join(',')}）`));
     } catch (err) {
       onNotify(err instanceof Error ? err.message : tx('Failed to export encrypted sync bundle', '导出加密同步包失败'), 'error');
     } finally {
@@ -667,18 +649,18 @@ export function ComputeView({
                 ? tx('Resume periodic background polling for cloud login, runtime, and quota status', '恢复后台定时查询云端平台的登录状态、运行状态与剩余配额')
                 : tx('Pause background cloud polling (useful for local-only mode or saving network requests)', '暂停后台定时查询云平台状态与剩余配额（仅用本机显卡或节省网络请求时可开启）')
             }
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E5EA] bg-white px-3 py-2 text-[12.5px] font-medium text-[#3F434D] transition hover:bg-neutral-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-2 text-[14px] font-medium text-ink-2 transition hover:bg-surface-2"
           >
-            {state.status_probes_paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+            {state.status_probes_paused ? <HugeiconsIcon icon={PlayIcon} className="h-3.5 w-3.5" /> : <HugeiconsIcon icon={PauseIcon} className="h-3.5 w-3.5" />}
             {state.status_probes_paused ? tx('Resume Probes', '恢复云探测') : tx('Pause Probes', '暂停云探测')}
           </button>
           <button
             type="button"
             disabled={refreshingPlatforms}
             onClick={() => void onRefreshPlatforms(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E5EA] bg-white px-3 py-2 text-[12.5px] font-medium text-[#111113] transition hover:bg-neutral-50 disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-2 text-[14px] font-medium text-ink transition hover:bg-surface-2 disabled:opacity-40"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshingPlatforms ? 'animate-spin' : ''}`} />
+            <HugeiconsIcon icon={RefreshIcon} className={`h-3.5 w-3.5 ${refreshingPlatforms ? 'animate-spin' : ''}`} />
             {tx('Refresh', '刷新状态')}
           </button>
           <button
@@ -689,57 +671,57 @@ export function ComputeView({
               setSyncModalOpen(true);
             }}
             title={tx('Encrypt and sync logged-in sessions to headless Linux / Meta Muse, or generate a 5-min pairing code', '将本机登录态加密同步到无头 Linux / Meta Muse 容器，或生成 5 分钟配对码')}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E5EA] bg-white px-3 py-2 text-[12.5px] font-medium text-[#3F434D] transition hover:bg-neutral-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-2 text-[14px] font-medium text-ink-2 transition hover:bg-surface-2"
           >
-            <KeyRound className="h-3.5 w-3.5" />
+            <HugeiconsIcon icon={SquareLock01Icon} className="h-3.5 w-3.5" />
             {tx('Sync Devices', '跨设备同步')}
           </button>
           <button
             type="button"
             onClick={() => setSshModalOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3.5 py-2 text-[12.5px] font-medium text-white transition hover:bg-neutral-800"
+            className="inline-flex items-center gap-1.5 rounded-lg solid px-3.5 py-2 text-[14px] font-medium transition"
           >
-            <Plus className="h-4 w-4" />
+            <HugeiconsIcon icon={PlusSignIcon} className="h-4 w-4" />
             {tx('Add SSH Host', '添加 SSH 机器')}
           </button>
       </div>
 
       {/* Persistent inline login guide banner when waiting for browser login */}
       {loginGuide && (
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-[#DCDFE5] bg-white px-4 py-3 text-[12.5px] text-[#111113] shadow-xs">
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-line-2 bg-surface px-4 py-3 text-[14px] text-ink">
           <span>{loginGuide}</span>
           <button
             type="button"
             onClick={() => setLoginGuide('')}
-            className="shrink-0 text-[#8A8F98] hover:text-[#111113]"
+            className="shrink-0 text-ink-4 hover:text-ink"
             aria-label={tx('Dismiss notice', '关闭提示')}
           >
-            <X className="h-4 w-4" />
+            <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
           </button>
         </div>
       )}
 
       {/* Section 1: Local & Own SSH Machines */}
       <section className="space-y-3">
-        <h2 className="text-[12px] font-medium uppercase tracking-wider text-[#646873]">
+        <h2 className="text-[14px] font-medium text-ink-3">
           {tx('Local & Self-Hosted', '本机与自有机器')}
         </h2>
         <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
           {/* Local GPU Card */}
-          <article className="rounded-xl border border-[#E6E8EC] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+          <article className="rounded-xl border border-line bg-surface p-4">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2.5">
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#F4F5F6] text-[#111113]">
-                  <Cpu className="h-4 w-4" />
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-surface-3 text-ink">
+                  <HugeiconsIcon icon={CpuIcon} className="h-4 w-4" />
                 </div>
                 <div>
                   <div className="flex items-center gap-2">
-                    <h3 className="text-[14px] font-semibold text-[#111113]">{tx('Local GPU', '本机 GPU')}</h3>
-                    <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700">
+                    <h3 className="text-[14px] font-semibold text-ink">{tx('Local GPU', '本机 GPU')}</h3>
+                    <span className="rounded bg-ok-soft px-1.5 py-0.5 text-[14px] font-medium text-ok">
                       {tx('Local Free', '本机免费')}
                     </span>
                   </div>
-                  <p className="text-[12px] text-[#646873]">{tx('Direct Ollama / llama.cpp inference with zero network latency', 'Ollama / llama.cpp 直连推理，零网络延迟')}</p>
+                  <p className="text-[14px] text-ink-3">{tx('Direct Ollama / llama.cpp inference with zero network latency', 'Ollama / llama.cpp 直连推理，零网络延迟')}</p>
                 </div>
               </div>
               <button
@@ -748,9 +730,9 @@ export function ComputeView({
                   setLocalForm(state.local.settings);
                   setLocalModalOpen(true);
                 }}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] px-2.5 py-1 text-[12px] font-medium text-[#3F434D] hover:bg-neutral-50"
+                className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-[14px] font-medium text-ink-2 hover:bg-surface-2"
               >
-                <Settings2 className="h-3.5 w-3.5" />
+                <HugeiconsIcon icon={Settings02Icon} className="h-3.5 w-3.5" />
                 {tx('Configure', '配置')}
               </button>
             </div>
@@ -761,11 +743,11 @@ export function ComputeView({
                   local.gpus.map((g) => (
                     <span
                       key={g.uuid}
-                      className="inline-flex items-center gap-1.5 rounded-md bg-[#F4F5F6] px-2 py-1 text-[11.5px] text-[#111113]"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-surface-3 px-2 py-1 text-[14px] text-ink"
                     >
                       <span className="font-medium">{g.name}</span>
                       {g.total_mib > 0 && (
-                        <span className="font-mono text-[#646873]">
+                        <span className="font-mono text-ink-3">
                           {g.unified_memory && g.unified_total_mib
                             ? tx(
                                 `Unified ${Math.round(g.unified_total_mib / 1024)}G (Metal ${(g.total_mib / 1024).toFixed(1).replace(/\.0$/, '')}G)`,
@@ -777,45 +759,45 @@ export function ComputeView({
                     </span>
                   ))
                 ) : (
-                  <span className="text-[12px] text-[#8A8F98]">{tx('No discrete GPU detected (CPU mode available)', '未检测到独立显卡（可使用 CPU 模式）')}</span>
+                  <span className="text-[14px] text-ink-4">{tx('No discrete GPU detected (CPU mode available)', '未检测到独立显卡（可使用 CPU 模式）')}</span>
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2 pt-1 text-[12px]">
-                <div className="rounded-lg border border-[#EFEFF2] bg-[#FAFAFA] px-3 py-2">
+              <div className="grid grid-cols-2 gap-2 pt-1 text-[14px]">
+                <div className="rounded-lg border border-line bg-surface-2 px-3 py-2">
                   <div className="flex items-center justify-between">
-                    <span className="font-medium text-[#3F434D]">Ollama</span>
+                    <span className="font-medium text-ink-2">Ollama</span>
                     <span
-                      className={`inline-flex items-center gap-1 text-[11px] font-medium ${
-                        local?.ollama?.running ? 'text-emerald-700' : 'text-[#8A8F98]'
+                      className={`inline-flex items-center gap-1 text-[14px] font-medium ${
+                        local?.ollama?.running ? 'text-ok' : 'text-ink-4'
                       }`}
                     >
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
-                          local?.ollama?.running ? 'bg-emerald-500' : 'bg-neutral-300'
+                          local?.ollama?.running ? 'bg-ok' : 'bg-line-2'
                         }`}
                       />
                       {local?.ollama?.running ? tx('Running', '运行中') : tx('Stopped', '未启动')}
                     </span>
                   </div>
-                  <p className="mt-1 font-mono text-[11px] text-[#646873]">
+                  <p className="mt-1 font-mono text-[14px] text-ink-3">
                     {local?.ollama?.running
                       ? tx(`${local.ollama.models.length} pulled models`, `${local.ollama.models.length} 个已拉取模型`)
                       : local?.ollama?.url || '127.0.0.1:11434'}
                   </p>
                 </div>
 
-                <div className="rounded-lg border border-[#EFEFF2] bg-[#FAFAFA] px-3 py-2">
+                <div className="rounded-lg border border-line bg-surface-2 px-3 py-2">
                   <div className="flex items-center justify-between">
-                    <span className="font-medium text-[#3F434D]">llama.cpp</span>
+                    <span className="font-medium text-ink-2">llama.cpp</span>
                     <span
-                      className={`inline-flex items-center gap-1 text-[11px] font-medium ${
-                        local?.llama?.running || local?.llama?.binary ? 'text-emerald-700' : 'text-[#8A8F98]'
+                      className={`inline-flex items-center gap-1 text-[14px] font-medium ${
+                        local?.llama?.running || local?.llama?.binary ? 'text-ok' : 'text-ink-4'
                       }`}
                     >
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
-                          local?.llama?.running || local?.llama?.binary ? 'bg-emerald-500' : 'bg-neutral-300'
+                          local?.llama?.running || local?.llama?.binary ? 'bg-ok' : 'bg-line-2'
                         }`}
                       />
                       {local?.llama?.running
@@ -825,7 +807,7 @@ export function ComputeView({
                           : tx('Not Set', '未配置')}
                     </span>
                   </div>
-                  <p className="mt-1 truncate font-mono text-[11px] text-[#646873]">
+                  <p className="mt-1 truncate font-mono text-[14px] text-ink-3">
                     {local?.llama?.binary
                       ? tx('llama-server detected', 'llama-server 可用')
                       : local?.llama?.url || tx('Set path in Configure', '可在配置中指定路径')}
@@ -839,22 +821,22 @@ export function ComputeView({
           {state.release.machines.map((m) => (
             <article
               key={m.id}
-              className="flex flex-col justify-between rounded-xl border border-[#E6E8EC] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+              className="flex flex-col justify-between rounded-xl border border-line bg-surface p-4"
             >
               <div>
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2.5">
-                    <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#F4F5F6] text-[#111113]">
-                      <HardDrive className="h-4 w-4" />
+                    <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-surface-3 text-ink">
+                      <HugeiconsIcon icon={HardDriveIcon} className="h-4 w-4" />
                     </div>
                     <div>
                       <div className="flex items-center gap-2">
-                        <h3 className="font-mono text-[13.5px] font-semibold text-[#111113]">{m.alias}</h3>
-                        <span className="rounded bg-[#F4F5F6] px-1.5 py-0.5 text-[10.5px] font-medium text-[#4A4E5A]">
+                        <h3 className="font-mono text-[14px] font-semibold text-ink">{m.alias}</h3>
+                        <span className="rounded bg-surface-3 px-1.5 py-0.5 text-[14px] font-medium text-ink-2">
                           {tx('Self-Hosted', '自有主机')}
                         </span>
                       </div>
-                      <p className="text-[12px] text-[#646873]">
+                      <p className="text-[14px] text-ink-3">
                         SSH Linux · {tx('Disk free', '磁盘空闲')} <span className="font-mono">{m.disk_gib} GB</span>
                       </p>
                     </div>
@@ -862,22 +844,22 @@ export function ComputeView({
                   <button
                     type="button"
                     onClick={() => void removeSsh(m.id, m.alias)}
-                    className="rounded-lg p-1.5 text-[#8A8F98] hover:bg-rose-50 hover:text-rose-600"
+                    className="rounded-lg p-1.5 text-ink-4 hover:bg-err-soft hover:text-err"
                     title={tx('Remove host', '移除机器')}
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <HugeiconsIcon icon={Delete02Icon} className="h-3.5 w-3.5" />
                   </button>
                 </div>
                 <div className="mt-3 space-y-1.5">
                   {m.devices.map((g) => (
                     <div
                       key={g.uuid}
-                      className="flex items-center justify-between rounded-lg border border-[#EFEFF2] bg-[#FAFAFA] px-3 py-1.5 text-[12px]"
+                      className="flex items-center justify-between rounded-lg border border-line bg-surface-2 px-3 py-1.5 text-[14px]"
                     >
-                      <span className="font-medium text-[#111113]">
+                      <span className="font-medium text-ink">
                         GPU {g.index} · {g.name}
                       </span>
-                      <span className="font-mono text-[11.5px] text-[#646873]">
+                      <span className="font-mono text-[14px] text-ink-3">
                         {Math.round(g.free / 1024)}/{Math.round(g.total / 1024)} GB
                       </span>
                     </div>
@@ -911,22 +893,22 @@ export function ComputeView({
           return (
             <>
         <div className="flex items-center justify-between">
-          <h2 className="text-[12px] font-medium uppercase tracking-wider text-[#646873]">
+          <h2 className="text-[14px] font-medium text-ink-3">
             {readyClouds.length > 0
               ? tx(`Connected Cloud GPUs (${readyClouds.length})`, `已连接云算力 (${readyClouds.length})`)
               : tx(`Starter Cloud GPUs (${primaryClouds.length})`, `推荐入门云算力 (${primaryClouds.length})`)}
           </h2>
           <div className="flex items-center gap-3">
             {state.status_probes_paused && (
-              <span className="text-[11.5px] text-amber-700">{tx('Auto cloud probing paused', '云端状态自动探测已暂停')}</span>
+              <span className="text-[14px] text-warn">{tx('Auto cloud probing paused', '云端状态自动探测已暂停')}</span>
             )}
             {secondaryClouds.length > 0 && (
               <button
                 type="button"
                 onClick={() => setShowMoreClouds((v) => !v)}
-                className="inline-flex items-center gap-1 text-[12px] font-medium text-[#646873] hover:text-[#111113]"
+                className="inline-flex items-center gap-1 text-[14px] font-medium text-ink-3 hover:text-ink"
               >
-                {showMoreClouds ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                {showMoreClouds ? <HugeiconsIcon icon={ArrowDown01Icon} className="h-3.5 w-3.5" /> : <HugeiconsIcon icon={ArrowRight01Icon} className="h-3.5 w-3.5" />}
                 {showMoreClouds
                   ? tx('Hide unconfigured providers', '收起未配置平台')
                   : tx(`More cloud providers (${secondaryClouds.length})`, `更多可选云平台 (${secondaryClouds.length})`)}
@@ -982,21 +964,21 @@ export function ComputeView({
             return (
               <article
                 key={p.id}
-                className="relative flex flex-col justify-between rounded-xl border border-[#E6E8EC] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+                className="relative flex flex-col justify-between rounded-xl border border-line bg-surface p-4"
               >
                 <div>
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
-                      <Cloud className="h-4 w-4 shrink-0 text-[#646873]" />
+                      <HugeiconsIcon icon={CloudIcon} className="h-4 w-4 shrink-0 text-ink-3" />
                       <h3
-                        className="truncate text-[13.5px] font-semibold text-[#111113]"
+                        className="truncate text-[14px] font-semibold text-ink"
                         title={isColabPool ? tx('Google Colab Multi-Account Pool', 'Google Colab 多账号池') : tProvider(p.id, p.name)}
                       >
                         {isColabPool ? tx('Colab Account Pool', 'Colab 多账号池') : tProvider(p.id, p.name)}
                       </h3>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
-                      <span className="font-mono text-[11.5px] font-medium text-[#646873] tabular-nums">
+                      <span className="font-mono text-[14px] font-medium text-ink-3 tabular-nums">
                         {isColabPool ? '96G / 15G' : `${p.vram_gib}G`}
                       </span>
                       {isColabPool && (
@@ -1004,73 +986,73 @@ export function ComputeView({
                           <button
                             type="button"
                             onClick={() => void openColabPopover()}
-                            className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
+                            className={`inline-flex items-center gap-1 rounded-lg border px-1.5 py-0.5 text-[14px] font-medium transition-colors ${
                               colabPopoverOpen
-                                ? 'border-[#111113] bg-[#111113] text-white'
-                                : 'border-[#E2E5EA] bg-white text-[#4A4E5A] hover:border-[#111113] hover:text-[#111113]'
+                                ? 'border-ink solid'
+                                : 'border-line bg-surface text-ink-2 hover:border-ink hover:text-ink'
                             }`}
                             title={tx('Configure Colab GPU fallback order, keepalive, and CU safety valves', '配置 Colab 自定义抢卡顺序、保活与安全阀')}
                           >
-                            <Settings2 className="h-3 w-3" />
+                            <HugeiconsIcon icon={Settings02Icon} className="h-3 w-3" />
                             {tx('Policy', '策略')}
                           </button>
 
                           {colabPopoverOpen && (
-                            <div className="absolute right-0 top-7 z-40 w-[320px] rounded-xl border border-[#DCDFE5] bg-white p-3.5 shadow-xl space-y-3">
-                              <div className="flex items-center justify-between border-b border-[#F2F3F5] pb-2">
-                                <span className="text-[12px] font-semibold text-[#111113]">{tx('Colab Scheduling & Safety', 'Colab 调度与安全阀')}</span>
+                            <div className="absolute right-0 top-7 z-40 w-[320px] rounded-xl border border-line-2 bg-surface p-3.5 space-y-3">
+                              <div className="flex items-center justify-between border-b border-surface-3 pb-2">
+                                <span className="text-[14px] font-semibold text-ink">{tx('Colab Scheduling & Safety', 'Colab 调度与安全阀')}</span>
                                 <button
                                   type="button"
                                   onClick={() => setColabPopoverOpen(false)}
-                                  className="text-[#8A8F98] hover:text-[#111113]"
+                                  className="text-ink-4 hover:text-ink"
                                 >
-                                  <X className="h-3.5 w-3.5" />
+                                  <HugeiconsIcon icon={Cancel01Icon} className="h-3.5 w-3.5" />
                                 </button>
                               </div>
 
                               {loadingColab ? (
-                                <div className="py-4 text-center text-[11.5px] text-[#8A8F98]">{tx('Loading policy…', '加载策略中…')}</div>
+                                <div className="py-4 text-center text-[14px] text-ink-4">{tx('Loading policy…', '加载策略中…')}</div>
                               ) : (
                                 <>
                                   <div className="space-y-2">
-                                    <div className="flex items-center justify-between text-[11px] text-[#646873]">
-                                      <span className="font-medium text-[#3F434D]">{tx('GPU Priority Order', '自定义抢卡顺序')}</span>
+                                    <div className="flex items-center justify-between text-[14px] text-ink-3">
+                                      <span className="font-medium text-ink-2">{tx('GPU Priority Order', '自定义抢卡顺序')}</span>
                                       <span>{tx('Reorder / Edit', '调序 / 增删')}</span>
                                     </div>
                                     <div className="flex flex-wrap items-center gap-1">
                                       {colabForm.gpu_order.map((gpu, idx) => (
                                         <span
                                           key={gpu}
-                                          className="inline-flex items-center gap-0.5 rounded-md border border-[#DCDFE5] bg-[#FAFAFA] px-1.5 py-0.5 font-mono text-[11px] text-[#111113]"
+                                          className="inline-flex items-center gap-0.5 rounded-lg border border-line-2 bg-surface-2 px-1.5 py-0.5 font-mono text-[14px] text-ink"
                                         >
                                           <button
                                             type="button"
                                             disabled={idx === 0}
                                             onClick={() => moveColabGpu(idx, -1)}
-                                            className="text-[#8A8F98] hover:text-[#111113] disabled:opacity-25"
+                                            className="text-ink-4 hover:text-ink disabled:opacity-25"
                                             aria-label={tx(`Move ${gpu} earlier`, `前移 ${gpu}`)}
                                           >
-                                            <ArrowLeft className="h-2.5 w-2.5" />
+                                            <HugeiconsIcon icon={ArrowLeft01Icon} className="h-2.5 w-2.5" />
                                           </button>
                                           <span className="px-0.5 font-semibold">{gpu}</span>
                                           <button
                                             type="button"
                                             disabled={idx === colabForm.gpu_order.length - 1}
                                             onClick={() => moveColabGpu(idx, 1)}
-                                            className="text-[#8A8F98] hover:text-[#111113] disabled:opacity-25"
+                                            className="text-ink-4 hover:text-ink disabled:opacity-25"
                                             aria-label={tx(`Move ${gpu} later`, `后移 ${gpu}`)}
                                           >
-                                            <ArrowRight className="h-2.5 w-2.5" />
+                                            <HugeiconsIcon icon={ArrowRight01Icon} className="h-2.5 w-2.5" />
                                           </button>
                                           {colabForm.gpu_order.length > 1 && (
                                             <button
                                               type="button"
                                               onClick={() => removeColabGpu(gpu)}
-                                              className="ml-0.5 text-[#9CA0AB] hover:text-rose-600"
+                                              className="ml-0.5 text-ink-4 hover:text-err"
                                               aria-label={tx(`Remove ${gpu}`, `移除 ${gpu}`)}
                                               title={tx(`Remove ${gpu} from priority list`, `从抢卡列表移除 ${gpu}`)}
                                             >
-                                              <X className="h-2.5 w-2.5" />
+                                              <HugeiconsIcon icon={Cancel01Icon} className="h-2.5 w-2.5" />
                                             </button>
                                           )}
                                         </span>
@@ -1078,14 +1060,14 @@ export function ComputeView({
                                     </div>
 
                                     {candidateGpus.length > 0 && (
-                                      <div className="flex flex-wrap items-center gap-1 text-[10.5px]">
-                                        <span className="text-[#8A8F98]">{tx('Add:', '可添加：')}</span>
+                                      <div className="flex flex-wrap items-center gap-1 text-[14px]">
+                                        <span className="text-ink-4">{tx('Add:', '可添加：')}</span>
                                         {candidateGpus.map((gpu) => (
                                           <button
                                             key={gpu}
                                             type="button"
                                             onClick={() => addColabGpu(gpu)}
-                                            className="rounded border border-dashed border-[#CFD4DC] bg-white px-1.5 py-0.5 font-mono text-[#4A4E5A] transition-colors hover:border-[#111113] hover:text-[#111113]"
+                                            className="rounded border border-dashed border-line-2 bg-surface px-1.5 py-0.5 font-mono text-ink-2 transition-colors hover:border-ink hover:text-ink"
                                           >
                                             + {gpu}
                                           </button>
@@ -1105,35 +1087,35 @@ export function ComputeView({
                                           }
                                         }}
                                         placeholder={tx('Custom GPU code (e.g. B200)', '自定义新卡型（如 B200）')}
-                                        className="min-w-0 flex-1 rounded-md border border-[#DCDFE5] px-2 py-1 font-mono text-[11px] text-[#111113] outline-none placeholder:font-sans placeholder:text-[#9CA0AB] focus:border-[#111113]"
+                                        className="min-w-0 flex-1 rounded-lg border border-line-2 px-2 py-1 font-mono text-[14px] text-ink outline-none placeholder:font-sans placeholder:text-ink-4 focus:border-ink"
                                       />
                                       <button
                                         type="button"
                                         disabled={!customGpuInput.trim()}
                                         onClick={() => addColabGpu(customGpuInput)}
-                                        className="rounded-md border border-[#DCDFE5] bg-[#FAFAFA] px-2 py-1 text-[11px] font-medium text-[#111113] hover:border-[#111113] disabled:opacity-35"
+                                        className="rounded-lg border border-line-2 bg-surface-2 px-2 py-1 text-[14px] font-medium text-ink hover:border-ink disabled:opacity-35"
                                       >
                                         {tx('Add', '添加')}
                                       </button>
                                     </div>
                                   </div>
 
-                                  <div className="space-y-2 border-t border-[#F2F3F5] pt-2.5 text-[11.5px]">
+                                  <div className="space-y-2 border-t border-surface-3 pt-2.5 text-[14px]">
                                     <label className="flex cursor-pointer items-center justify-between gap-2">
-                                      <span className="text-[#3F434D]">{tx('Dual Keepalive Heartbeat', '双层保活心跳')}</span>
+                                      <span className="text-ink-2">{tx('Dual Keepalive Heartbeat', '双层保活心跳')}</span>
                                       <input
                                         type="checkbox"
                                         checked={colabForm.keepalive_enabled}
                                         onChange={(e) =>
                                           setColabForm((prev) => ({ ...prev, keepalive_enabled: e.target.checked }))
                                         }
-                                        className="accent-[#111113]"
+                                        className="accent-ink"
                                       />
                                     </label>
 
                                     <div className="flex items-center justify-between gap-2">
-                                      <span className="text-[#3F434D]">{tx('Idle Auto-Release', '无请求空闲释卡')}</span>
-                                      <div className="inline-flex rounded-md border border-[#E2E5EA] bg-[#FAFAFA] p-0.5">
+                                      <span className="text-ink-2">{tx('Idle Auto-Release', '无请求空闲释卡')}</span>
+                                      <div className="inline-flex rounded-lg border border-line bg-surface-2 p-0.5">
                                         {IDLE_RELEASE_PRESETS.map((opt) => (
                                           <button
                                             key={opt.sec}
@@ -1141,10 +1123,10 @@ export function ComputeView({
                                             onClick={() =>
                                               setColabForm((prev) => ({ ...prev, idle_release_sec: opt.sec }))
                                             }
-                                            className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] transition-colors ${
+                                            className={`rounded px-1.5 py-0.5 font-mono text-[14px] transition-colors ${
                                               colabForm.idle_release_sec === opt.sec
-                                                ? 'bg-[#111113] text-white'
-                                                : 'text-[#646873] hover:text-[#111113]'
+                                                ? 'solid'
+                                                : 'text-ink-3 hover:text-ink'
                                             }`}
                                           >
                                             {isZh && opt.labelZh ? opt.labelZh : opt.label}
@@ -1154,7 +1136,7 @@ export function ComputeView({
                                     </div>
 
                                     <div className="flex items-center justify-between gap-2">
-                                      <span className="text-[#3F434D]">{tx('Low-CU Cutoff Floor', '余额熔断底线 (CU)')}</span>
+                                      <span className="text-ink-2">{tx('Low-CU Cutoff Floor', '余额熔断底线 (CU)')}</span>
                                       <input
                                         type="number"
                                         min={0}
@@ -1167,40 +1149,40 @@ export function ComputeView({
                                             min_ccu_floor: Math.max(0, Number(e.target.value) || 0),
                                           }))
                                         }
-                                        className="w-16 rounded-md border border-[#DCDFE5] px-2 py-0.5 text-right font-mono text-[11px] text-[#111113] outline-none focus:border-[#111113]"
+                                        className="w-16 rounded-lg border border-line-2 px-2 py-0.5 text-right font-mono text-[14px] text-ink outline-none focus:border-ink"
                                       />
                                     </div>
 
                                     <label className="flex cursor-pointer items-center justify-between gap-2">
-                                      <span className="text-[#3F434D]">{tx('Release GPU on service stop', '停机自动释放 GPU 停扣费')}</span>
+                                      <span className="text-ink-2">{tx('Release GPU on service stop', '停机自动释放 GPU 停扣费')}</span>
                                       <input
                                         type="checkbox"
                                         checked={colabForm.release_on_stop}
                                         onChange={(e) =>
                                           setColabForm((prev) => ({ ...prev, release_on_stop: e.target.checked }))
                                         }
-                                        className="accent-[#111113]"
+                                        className="accent-ink"
                                       />
                                     </label>
 
                                     <label className="flex cursor-pointer items-center justify-between gap-2">
-                                      <span className="text-[#3F434D]">{tx('Google Drive SHA256 Cache', 'Google Drive SHA256 缓存')}</span>
+                                      <span className="text-ink-2">{tx('Google Drive SHA256 Cache', 'Google Drive SHA256 缓存')}</span>
                                       <input
                                         type="checkbox"
                                         checked={colabForm.drive_cache}
                                         onChange={(e) =>
                                           setColabForm((prev) => ({ ...prev, drive_cache: e.target.checked }))
                                         }
-                                        className="accent-[#111113]"
+                                        className="accent-ink"
                                       />
                                     </label>
                                   </div>
 
-                                  <div className="flex justify-end gap-1.5 border-t border-[#F2F3F5] pt-2.5">
+                                  <div className="flex justify-end gap-1.5 border-t border-surface-3 pt-2.5">
                                     <button
                                       type="button"
                                       onClick={() => setColabPopoverOpen(false)}
-                                      className="rounded-md border border-[#E2E5EA] px-2.5 py-1 text-[11.5px] text-[#4A4E5A] hover:bg-neutral-50"
+                                      className="rounded-lg border border-line px-2.5 py-1 text-[14px] text-ink-2 hover:bg-surface-2"
                                     >
                                       {tx('Cancel', '取消')}
                                     </button>
@@ -1208,7 +1190,7 @@ export function ComputeView({
                                       type="button"
                                       disabled={savingColab}
                                       onClick={() => void saveColabSettings()}
-                                      className="rounded-md bg-[#111113] px-3 py-1 text-[11.5px] font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
+                                      className="rounded-lg solid px-3 py-1 text-[14px] font-medium disabled:opacity-40"
                                     >
                                       {savingColab ? tx('Saving…', '保存中…') : tx('Save', '保存')}
                                     </button>
@@ -1222,7 +1204,7 @@ export function ComputeView({
                     </div>
                   </div>
 
-                  <p className="mt-1.5 text-[12px] leading-relaxed text-[#646873]">
+                  <p className="mt-1.5 text-[14px] leading-relaxed text-ink-3">
                     {isColabPool
                       ? tx(
                           'Free accounts automatically run T4 15G; Pro/Ultra accounts schedule high-VRAM GPUs in your priority order across multiple accounts.',
@@ -1233,21 +1215,21 @@ export function ComputeView({
 
                   <div className="mt-3 flex flex-wrap items-center gap-1.5">
                     <span
-                      className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                      className={`rounded-full px-2 py-0.5 text-[14px] font-medium ${
                         isColabPool
-                          ? 'bg-amber-50 text-amber-800'
-                          : 'bg-sky-50 text-sky-700'
+                          ? 'bg-warn-soft text-warn'
+                          : 'bg-info-soft text-info'
                       }`}
                     >
                       {isColabPool ? tx('Free T4 + CU', '免费T4 + 按CU') : tx('Free Quota', '免费配额')}
                     </span>
                     <span
-                      className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                      className={`rounded-full px-2 py-0.5 text-[14px] font-medium ${
                         loginInfo.tone === 'ok'
-                          ? 'bg-emerald-50 text-emerald-700'
+                          ? 'bg-ok-soft text-ok'
                           : loginInfo.tone === 'warn'
-                            ? 'bg-rose-50 text-rose-700'
-                            : 'bg-[#F4F5F6] text-[#646873]'
+                            ? 'bg-err-soft text-err'
+                            : 'bg-surface-3 text-ink-3'
                       }`}
                     >
                       {isColabPool && accounts.length > 0
@@ -1259,10 +1241,10 @@ export function ComputeView({
                             : loginInfo.text}
                     </span>
                     <span
-                      className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                      className={`rounded-full px-2 py-0.5 text-[14px] font-medium ${
                         effectiveRuntime === 'running'
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : 'bg-[#F4F5F6] text-[#646873]'
+                          ? 'bg-ok-soft text-ok'
+                          : 'bg-surface-3 text-ink-3'
                       }`}
                       title={
                         effectiveRuntime === 'running'
@@ -1274,14 +1256,14 @@ export function ComputeView({
                     </span>
                     {poolStatus && effectiveRuntime !== 'running' && (
                       <span
-                        className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium tabular-nums ${
+                        className={`rounded-full px-2 py-0.5 text-[14px] font-medium tabular-nums ${
                           poolState === 'full'
-                            ? 'bg-rose-50 text-rose-700'
+                            ? 'bg-err-soft text-err'
                             : poolState === 'tight'
-                              ? 'bg-amber-50 text-amber-800'
+                              ? 'bg-warn-soft text-warn'
                               : poolState === 'available'
-                                ? 'bg-emerald-50 text-emerald-700'
-                                : 'bg-[#F4F5F6] text-[#646873]'
+                                ? 'bg-ok-soft text-ok'
+                                : 'bg-surface-3 text-ink-3'
                         }`}
                         title={
                           poolState === 'full'
@@ -1304,66 +1286,66 @@ export function ComputeView({
                       </span>
                     )}
                     {hourlyRate !== null && hourlyRate > 0 && (
-                      <span className="rounded-full bg-amber-50 px-2 py-0.5 font-mono text-[10.5px] font-medium text-amber-800 tabular-nums">
+                      <span className="rounded-full bg-warn-soft px-2 py-0.5 font-mono text-[14px] font-medium text-warn tabular-nums">
                         {hourlyRate.toFixed(2)} {snap?.quota?.unit === 'credits' ? tx('cr/h', '积分/h') : 'CU/h'}
                       </span>
                     )}
                   </div>
 
-                  <div className="mt-2.5 flex items-center justify-between text-[11.5px] text-[#8A8F98] tabular-nums">
-                    <span className="font-mono text-[#4A4E5A]">
+                  <div className="mt-2.5 flex items-center justify-between text-[14px] text-ink-4 tabular-nums">
+                    <span className="font-mono text-ink-2">
                       {quotaText}
-                      {hourlyRate !== null && hourlyRate === 0 && snap?.quota?.unit === 'CU' ? ' · 0 CU/h' : ''}
+                      {hourlyRate !== null && hourlyRate === 0 && snap?.quota?.unit === 'CU' ? '· 0 CU/h' : ''}
                     </span>
                     <span>{snap?.checked_at ? formatRelativeTime(snap.checked_at) : ''}</span>
                   </div>
 
                   {isColabPool && accounts.length > 0 && (
-                    <div className="mt-2.5 divide-y divide-[#F2F3F5] border-t border-[#F2F3F5] pt-1.5">
+                    <div className="mt-2.5 divide-y divide-surface-3 border-t border-surface-3 pt-1.5">
                       {accounts.map((acc) => {
                         const isEnabled = acc.enabled !== false && !disabledAccounts.has(acc.id);
                         const isFree = acc.tier === 'free' || (acc.login === 'ready' && acc.balance !== null && acc.balance < 0.5);
                         return (
                           <div
                             key={acc.id}
-                            className="group flex items-center justify-between gap-2 py-1 text-[11px] tabular-nums"
+                            className="group flex items-center justify-between gap-2 py-1 text-[14px] tabular-nums"
                           >
                             <div className="flex min-w-0 items-center gap-1.5">
                               <span
                                 className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                                   acc.login === 'expired'
-                                    ? 'bg-rose-400'
+                                    ? 'bg-err'
                                     : !isEnabled
-                                      ? 'bg-neutral-300'
+                                      ? 'bg-line-2'
                                       : acc.running
-                                        ? 'bg-emerald-500'
-                                        : 'bg-neutral-400'
+                                        ? 'bg-ok'
+                                        : 'bg-ink-4'
                                 }`}
                               />
                               <span
                                 className={`truncate font-mono ${
-                                  isEnabled ? 'text-[#3F434D]' : 'text-[#9CA0AB] line-through'
+                                  isEnabled ? 'text-ink-2' : 'text-ink-4 line-through'
                                 }`}
                               >
                                 {acc.label}
                               </span>
                               {acc.accelerators.length > 0 ? (
-                                <span className="rounded bg-emerald-50 px-1 font-mono text-[10px] font-medium text-emerald-700">
+                                <span className="rounded bg-ok-soft px-1 font-mono text-[14px] font-medium text-ok">
                                   {acc.accelerators.join('/')}
                                 </span>
                               ) : isFree ? (
-                                <span className="rounded bg-[#F4F5F6] px-1 text-[10px] text-[#646873]">{tx('Free T4', '免费T4')}</span>
+                                <span className="rounded bg-surface-3 px-1 text-[14px] text-ink-3">{tx('Free T4', '免费T4')}</span>
                               ) : acc.plan === 'pro_plus' ? (
                                 <span
-                                  className="rounded bg-indigo-50 px-1 font-mono text-[10px] font-medium text-indigo-700"
-                                  title={acc.eligible_gpus?.length ? tx(`Eligible GPUs: ${acc.eligible_gpus.join(' / ')}`, `支持卡型：${acc.eligible_gpus.join(' / ')}`) : undefined}
+                                  className="rounded bg-info-soft px-1 font-mono text-[14px] font-medium text-info"
+                                  title={acc.eligible_gpus?.length ? tx(`Eligible GPUs: ${acc.eligible_gpus.join('/')}`, `支持卡型：${acc.eligible_gpus.join('/')}`) : undefined}
                                 >
                                   Pro+
                                 </span>
                               ) : acc.plan === 'pro' ? (
                                 <span
-                                  className="rounded bg-sky-50 px-1 font-mono text-[10px] font-medium text-sky-700"
-                                  title={acc.eligible_gpus?.length ? tx(`Eligible GPUs: ${acc.eligible_gpus.join(' / ')}`, `支持卡型：${acc.eligible_gpus.join(' / ')}`) : undefined}
+                                  className="rounded bg-info-soft px-1 font-mono text-[14px] font-medium text-info"
+                                  title={acc.eligible_gpus?.length ? tx(`Eligible GPUs: ${acc.eligible_gpus.join('/')}`, `支持卡型：${acc.eligible_gpus.join('/')}`) : undefined}
                                 >
                                   Pro
                                 </span>
@@ -1375,32 +1357,32 @@ export function ComputeView({
                                 <button
                                   type="button"
                                   onClick={() => openColabAuthModal(acc.label, true)}
-                                  className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10.5px] font-medium text-rose-700 transition-colors hover:bg-rose-100"
+                                  className="rounded border border-err-line bg-err-soft px-1.5 py-0.5 text-[14px] font-medium text-err transition-colors hover:bg-err-soft"
                                 >
                                   {tx('Re-auth', '重新授权')}
                                 </button>
                               ) : (
                                 <>
-                                  <span className="font-mono text-[#4A4E5A]">
+                                  <span className="font-mono text-ink-2">
                                     {acc.balance !== null ? (
                                       <>
                                         {acc.balance.toFixed(1)} CU
                                         {acc.hourly !== null && acc.hourly > 0 && (
-                                          <span className="ml-1 text-amber-700">· {acc.hourly.toFixed(2)}/h</span>
+                                          <span className="ml-1 text-warn">· {acc.hourly.toFixed(2)}/h</span>
                                         )}
                                       </>
                                     ) : (
-                                      <span className="font-sans text-[#8A8F98]">{tx('Unknown', '未知')}</span>
+                                      <span className="font-sans text-ink-4">{tx('Unknown', '未知')}</span>
                                     )}
                                   </span>
                                   <button
                                     type="button"
                                     disabled={togglingAcc === acc.id}
                                     onClick={() => void toggleColabAccountEnabled(acc.id, isEnabled)}
-                                    className={`rounded px-1 py-0.5 text-[10px] font-medium transition-colors ${
+                                    className={`rounded px-1 py-0.5 text-[14px] font-medium transition-colors ${
                                       isEnabled
-                                        ? 'text-[#8A8F98] hover:bg-[#F4F5F6] hover:text-[#111113]'
-                                        : 'bg-amber-50 text-amber-800 hover:bg-amber-100'
+                                        ? 'text-ink-4 hover:bg-surface-3 hover:text-ink'
+                                        : 'bg-warn-soft text-warn hover:bg-warn-soft'
                                     }`}
                                     title={isEnabled ? tx('Pause account from auto-scheduling', '暂停此账号参与自动调度') : tx('Resume account for auto-scheduling', '恢复此账号参与自动调度')}
                                   >
@@ -1412,10 +1394,10 @@ export function ComputeView({
                                 type="button"
                                 disabled={togglingAcc === acc.id}
                                 onClick={() => void removeColabAccount(acc.id, acc.label)}
-                                className="rounded p-0.5 text-[#B5BAC4] opacity-70 transition-colors hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100"
+                                className="rounded p-0.5 text-line-2 opacity-70 transition-colors hover:bg-err-soft hover:text-err group-hover:opacity-100"
                                 title={tx(`Remove ${acc.label}`, `移除 ${acc.label}`)}
                               >
-                                <Trash2 className="h-3 w-3" />
+                                <HugeiconsIcon icon={Delete02Icon} className="h-3 w-3" />
                               </button>
                             </div>
                           </div>
@@ -1425,14 +1407,14 @@ export function ComputeView({
                   )}
                 </div>
 
-                <div className="mt-4 flex items-center gap-2 border-t border-[#F2F3F5] pt-3">
+                <div className="mt-4 flex items-center gap-2 border-t border-surface-3 pt-3">
                   {isColabPool && (
                     <button
                       type="button"
                       onClick={() => openColabAuthModal('', false)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-1 text-[12px] font-medium text-[#111113] transition-colors hover:border-[#111113]"
+                      className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-[14px] font-medium text-ink transition-colors hover:border-ink"
                     >
-                      <Plus className="h-3.5 w-3.5" />
+                      <HugeiconsIcon icon={PlusSignIcon} className="h-3.5 w-3.5" />
                       {tx('Add Account', '添加账号')}
                     </button>
                   )}
@@ -1444,10 +1426,10 @@ export function ComputeView({
                           setMsTokenText('');
                           setMsTokenModalOpen(true);
                         }}
-                        className={`rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                        className={`rounded-lg border px-2.5 py-1 text-[14px] font-medium transition-colors ${
                           snap?.login === 'ready'
-                            ? 'border-[#E6E8EC] bg-[#FAFAFA] text-[#4A4E5A] hover:border-[#111113] hover:text-[#111113]'
-                            : 'border-[#111113] bg-[#111113] text-white hover:bg-neutral-800'
+                            ? 'border-line bg-surface-2 text-ink-2 hover:border-ink hover:text-ink'
+                            : 'border-ink solid'
                         }`}
                         title={tx('Recommended: paste official ModelScope Access Token (no DevTools, no captcha, auto-refresh)', '推荐：粘贴魔搭官方 Access Token（免 F12、免滑块、过期自动续登）')}
                       >
@@ -1457,7 +1439,7 @@ export function ComputeView({
                         type="button"
                         disabled={loginBusy === 'modelscope'}
                         onClick={() => void triggerLogin('modelscope')}
-                        className="rounded-lg border border-[#E6E8EC] bg-white px-2 py-1 text-[11.5px] text-[#646873] hover:border-[#111113] hover:text-[#111113] disabled:opacity-45"
+                        className="rounded-lg border border-line bg-surface px-2 py-1 text-[14px] text-ink-3 hover:border-ink hover:text-ink disabled:opacity-45"
                         title={tx('Built-in desktop login window', '桌面内置窗口登录')}
                       >
                         {loginBusy === 'modelscope' ? tx('Checking…', '验证中…') : tx('Window', '窗口登录')}
@@ -1468,7 +1450,7 @@ export function ComputeView({
                           setCookieModalProvider('modelscope');
                           setCookieText('');
                         }}
-                        className="rounded-lg border border-[#E6E8EC] bg-white px-2 py-1 text-[11.5px] text-[#646873] hover:border-[#111113] hover:text-[#111113]"
+                        className="rounded-lg border border-line bg-surface px-2 py-1 text-[14px] text-ink-3 hover:border-ink hover:text-ink"
                         title={tx('Fallback: manually paste browser Cookie header', '备用：手动粘贴浏览器 Cookie 完成登录')}
                       >
                         Cookie
@@ -1480,10 +1462,10 @@ export function ComputeView({
                       type="button"
                       disabled={loginBusy === 'kaggle'}
                       onClick={() => void triggerLogin('kaggle')}
-                      className={`rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors disabled:opacity-45 ${
+                      className={`rounded-lg border px-2.5 py-1 text-[14px] font-medium transition-colors disabled:opacity-45 ${
                         snap?.login === 'ready'
-                          ? 'border-[#E6E8EC] bg-[#FAFAFA] text-[#4A4E5A] hover:border-[#111113] hover:text-[#111113]'
-                          : 'border-[#111113] bg-[#111113] text-white hover:bg-neutral-800'
+                          ? 'border-line bg-surface-2 text-ink-2 hover:border-ink hover:text-ink'
+                          : 'border-ink solid'
                       }`}
                     >
                       {loginBusy === 'kaggle'
@@ -1498,10 +1480,10 @@ export function ComputeView({
                       <button
                         type="button"
                         onClick={() => void startRadeonRccAuth()}
-                        className={`rounded-lg border px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                        className={`rounded-lg border px-2.5 py-1 text-[14px] font-medium transition-colors ${
                           snap?.login === 'ready'
-                            ? 'border-[#E6E8EC] bg-[#FAFAFA] text-[#4A4E5A] hover:border-[#111113] hover:text-[#111113]'
-                            : 'border-[#111113] bg-[#111113] text-white hover:bg-neutral-800'
+                            ? 'border-line bg-surface-2 text-ink-2 hover:border-ink hover:text-ink'
+                            : 'border-ink solid'
                         }`}
                         title={tx('Recommended: authorize via official AMD RCC device link (cookie-free, works on phone & headless Linux)', '推荐：通过 AMD 官方一次性链接授权（免 Cookie、支持手机/无头 Linux 跨设备确认）')}
                       >
@@ -1511,7 +1493,7 @@ export function ComputeView({
                         type="button"
                         disabled={loginBusy === 'radeon'}
                         onClick={() => void triggerLogin('radeon')}
-                        className="rounded-lg border border-[#E6E8EC] bg-white px-2 py-1 text-[11.5px] text-[#646873] hover:border-[#111113] hover:text-[#111113] disabled:opacity-45"
+                        className="rounded-lg border border-line bg-surface px-2 py-1 text-[14px] text-ink-3 hover:border-ink hover:text-ink disabled:opacity-45"
                         title={tx('Sign in via built-in desktop window', '使用桌面内置窗口登录 Radeon Cloud')}
                       >
                         {loginBusy === 'radeon' ? tx('Checking…', '检查中…') : tx('Window', '窗口登录')}
@@ -1522,7 +1504,7 @@ export function ComputeView({
                           setCookieModalProvider('radeon');
                           setCookieText('');
                         }}
-                        className="rounded-lg border border-[#E6E8EC] bg-white px-2 py-1 text-[11.5px] text-[#646873] hover:border-[#111113] hover:text-[#111113]"
+                        className="rounded-lg border border-line bg-surface px-2 py-1 text-[14px] text-ink-3 hover:border-ink hover:text-ink"
                         title={tx('Fallback: manually paste browser Cookie header', '备用：手动粘贴浏览器 Cookie 完成登录')}
                       >
                         Cookie
@@ -1533,10 +1515,10 @@ export function ComputeView({
                     <button
                       type="button"
                       onClick={() => openExternalUrl(p.url)}
-                      className="ml-auto inline-flex items-center gap-1 text-[12px] text-[#646873] hover:text-[#111113]"
+                      className="ml-auto inline-flex items-center gap-1 text-[14px] text-ink-3 hover:text-ink"
                     >
                       {tx('Console', '控制台')}
-                      <ExternalLink className="h-3 w-3" />
+                      <HugeiconsIcon icon={LinkSquare01Icon} className="h-3 w-3" />
                     </button>
                   )}
                 </div>
@@ -1558,12 +1540,12 @@ export function ComputeView({
           <form
             onSubmit={completeColabOAuth}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[460px] rounded-2xl border border-[#E6E8EC] bg-white p-6 shadow-2xl space-y-4"
+            className="w-full max-w-[460px] rounded-2xl border border-line bg-surface p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <KeyRound className="h-4 w-4 text-[#111113]" />
-                <h3 className="text-[15px] font-semibold text-[#111113]">
+                <HugeiconsIcon icon={SquareLock01Icon} className="h-4 w-4 text-ink" />
+                <h3 className="text-[15px] font-semibold text-ink">
                   {colabAuthLocked
                     ? tx(`Re-authorize Colab Account · ${colabAuthLabel}`, `重新授权 Colab 账号 · ${colabAuthLabel}`)
                     : tx('Add Google Colab Account', '添加 Google Colab 账号')}
@@ -1572,15 +1554,15 @@ export function ComputeView({
               <button
                 type="button"
                 onClick={() => setColabAuthOpen(false)}
-                className="text-[#646873] hover:text-[#111113]"
+                className="text-ink-3 hover:text-ink"
               >
-                <X className="h-4 w-4" />
+                <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
             </div>
 
             <div className="space-y-3">
               <div className="space-y-1">
-                <label className="text-[12px] font-medium text-[#3F434D]">{tx('Local Account Alias (saved locally only)', '本地账号代号（仅保存在本机）')}</label>
+                <label className="text-[14px] font-medium text-ink-2">{tx('Local Account Alias (saved locally only)', '本地账号代号（仅保存在本机）')}</label>
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
@@ -1589,13 +1571,13 @@ export function ComputeView({
                     value={colabAuthLabel}
                     onChange={(e) => setColabAuthLabel(e.target.value)}
                     placeholder={tx('e.g. account4 or free-t4-1', '如 account4 或 free-t4-1')}
-                    className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] px-3 py-2 font-mono text-[12.5px] outline-none focus:border-[#111113] disabled:bg-[#FAFAFA] disabled:text-[#646873]"
+                    className="min-w-0 flex-1 rounded-lg border border-line-2 px-3 py-2 font-mono text-[14px] outline-none focus:border-ink disabled:bg-surface-2 disabled:text-ink-3"
                   />
                   <button
                     type="button"
                     disabled={!colabAuthLabel.trim() || colabAuthBusy === 'start'}
                     onClick={() => void startColabOAuth()}
-                    className="shrink-0 rounded-lg bg-[#111113] px-3.5 py-2 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800 disabled:opacity-40"
+                    className="shrink-0 rounded-lg solid px-3.5 py-2 text-[14px] font-medium transition-colors disabled:opacity-40"
                   >
                     {colabAuthBusy === 'start'
                       ? tx('Generating…', '生成中…')
@@ -1604,7 +1586,7 @@ export function ComputeView({
                         : tx('Get Auth Link', '生成授权链接')}
                   </button>
                 </div>
-                <p className="text-[11.5px] text-[#646873]">
+                <p className="text-[14px] text-ink-3">
                   {tx(
                     'Both free and Pro/Ultra Google accounts work: free accounts automatically target T4, while paid accounts schedule in parallel by highest CU balance.',
                     '免费与付费 Google 账号均可加入：免费号自动优先跑 T4，付费 Pro/Ultra 号按余额择优并行调度。',
@@ -1613,17 +1595,17 @@ export function ComputeView({
               </div>
 
               {colabAuthUrl && (
-                <div className="space-y-3 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] p-3.5">
+                <div className="space-y-3 rounded-xl border border-line bg-surface-2 p-3.5">
                   <div className="space-y-1.5">
-                    <div className="text-[12px] font-medium text-[#111113]">{tx('Step 1: Approve in your target Google account browser', '第 1 步：在目标 Google 账号浏览器中同意授权')}</div>
+                    <div className="text-[14px] font-medium text-ink">{tx('Step 1: Approve in your target Google account browser', '第 1 步：在目标 Google 账号浏览器中同意授权')}</div>
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         onClick={() => openExternalUrl(colabAuthUrl)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+                        className="inline-flex items-center gap-1.5 rounded-lg solid px-3 py-1.5 text-[14px] font-medium"
                       >
                         {tx('Open Google Auth Page', '打开 Google 授权页')}
-                        <ExternalLink className="h-3.5 w-3.5" />
+                        <HugeiconsIcon icon={LinkSquare01Icon} className="h-3.5 w-3.5" />
                       </button>
                       <button
                         type="button"
@@ -1634,20 +1616,20 @@ export function ComputeView({
                             setTimeout(() => setCopiedAuthUrl(false), 1800);
                           }
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] hover:border-[#111113]"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink hover:border-ink"
                       >
                         {copiedAuthUrl ? (
-                          <Check className="h-3.5 w-3.5 text-emerald-600" />
+                          <HugeiconsIcon icon={Tick02Icon} className="h-3.5 w-3.5 text-ok" />
                         ) : (
-                          <Copy className="h-3.5 w-3.5" />
+                          <HugeiconsIcon icon={Copy01Icon} className="h-3.5 w-3.5" />
                         )}
                         {copiedAuthUrl ? tx('Link Copied', '已复制链接') : tx('Copy Link (Multi-Profile)', '复制链接（切多账号窗口）')}
                       </button>
                     </div>
                   </div>
 
-                  <div className="space-y-1.5 border-t border-[#ECEEF2] pt-2.5">
-                    <label className="text-[12px] font-medium text-[#111113]">{tx('Step 2: Paste the authorization code returned by Google', '第 2 步：粘贴 Google 页面返回的授权码')}</label>
+                  <div className="space-y-1.5 border-t border-line pt-2.5">
+                    <label className="text-[14px] font-medium text-ink">{tx('Step 2: Paste the authorization code returned by Google', '第 2 步：粘贴 Google 页面返回的授权码')}</label>
                     <input
                       type="text"
                       required
@@ -1655,7 +1637,7 @@ export function ComputeView({
                       value={colabAuthCode}
                       onChange={(e) => setColabAuthCode(e.target.value)}
                       placeholder={tx('Paste the full code starting with 4/0A...', '粘贴 4/0A... 开头的完整授权码')}
-                      className="w-full rounded-lg border border-[#DCDFE5] bg-white px-3 py-2 font-mono text-[12px] outline-none focus:border-[#111113]"
+                      className="w-full rounded-lg border border-line-2 bg-surface px-3 py-2 font-mono text-[14px] outline-none focus:border-ink"
                     />
                   </div>
                 </div>
@@ -1666,14 +1648,14 @@ export function ComputeView({
               <button
                 type="button"
                 onClick={() => setColabAuthOpen(false)}
-                className="rounded-lg border border-[#E2E5EA] px-3.5 py-2 text-[12.5px] font-medium text-[#4A4E5A]"
+                className="rounded-lg border border-line px-3.5 py-2 text-[14px] font-medium text-ink-2"
               >
                 {tx('Cancel', '取消')}
               </button>
               <button
                 type="submit"
                 disabled={!colabAuthUrl || !colabAuthCode.trim() || colabAuthBusy === 'complete'}
-                className="rounded-lg bg-[#111113] px-4 py-2 text-[12.5px] font-medium text-white disabled:opacity-40"
+                className="rounded-lg solid px-4 py-2 text-[14px] font-medium disabled:opacity-40"
               >
                 {colabAuthBusy === 'complete' ? tx('Binding…', '正在绑定…') : tx('Complete Setup', '完成绑定')}
               </button>
@@ -1691,16 +1673,16 @@ export function ComputeView({
           <form
             onSubmit={addSshMachine}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[440px] rounded-2xl border border-[#E6E8EC] bg-white p-6 shadow-2xl space-y-4"
+            className="w-full max-w-[440px] rounded-2xl border border-line bg-surface p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-[15px] font-semibold text-[#111113]">{tx('Add Self-Hosted NVIDIA SSH Machine', '添加自有 NVIDIA SSH 机器')}</h3>
-              <button type="button" onClick={() => setSshModalOpen(false)} className="text-[#646873] hover:text-[#111113]">
-                <X className="h-4 w-4" />
+              <h3 className="text-[15px] font-semibold text-ink">{tx('Add Self-Hosted NVIDIA SSH Machine', '添加自有 NVIDIA SSH 机器')}</h3>
+              <button type="button" onClick={() => setSshModalOpen(false)} className="text-ink-3 hover:text-ink">
+                <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
             </div>
             <div className="space-y-1.5">
-              <label className="text-[12px] font-medium text-[#3F434D]">{tx('SSH hostname or ~/.ssh/config alias', 'SSH 主机名或 ~/.ssh/config 别名')}</label>
+              <label className="text-[14px] font-medium text-ink-2">{tx('SSH hostname or ~/.ssh/config alias', 'SSH 主机名或 ~/.ssh/config 别名')}</label>
               <input
                 type="text"
                 required
@@ -1708,9 +1690,9 @@ export function ComputeView({
                 value={sshAlias}
                 onChange={(e) => setSshAlias(e.target.value)}
                 placeholder={tx('e.g. ubuntu@192.168.1.50 or gpu-box', '例如 ubuntu@192.168.1.50 或 gpu-box')}
-                className="w-full rounded-lg border border-[#DCDFE5] px-3 py-2 font-mono text-[13px] outline-none focus:border-[#111113]"
+                className="w-full rounded-lg border border-line-2 px-3 py-2 font-mono text-[14px] outline-none focus:border-ink"
               />
-              <p className="text-[11.5px] text-[#646873]">
+              <p className="text-[14px] text-ink-3">
                 {tx(
                   'Connects passwordlessly using your local OpenSSH keys and probes GPU models, VRAM, and free disk space automatically.',
                   '使用本机 OpenSSH 密钥免密连接，自动识别显卡型号、显存与磁盘空间。',
@@ -1721,14 +1703,14 @@ export function ComputeView({
               <button
                 type="button"
                 onClick={() => setSshModalOpen(false)}
-                className="rounded-lg border border-[#E2E5EA] px-3.5 py-2 text-[12.5px] font-medium text-[#4A4E5A]"
+                className="rounded-lg border border-line px-3.5 py-2 text-[14px] font-medium text-ink-2"
               >
                 {tx('Cancel', '取消')}
               </button>
               <button
                 type="submit"
                 disabled={sshBusy || !sshAlias.trim()}
-                className="rounded-lg bg-[#111113] px-4 py-2 text-[12.5px] font-medium text-white disabled:opacity-40"
+                className="rounded-lg solid px-4 py-2 text-[14px] font-medium disabled:opacity-40"
               >
                 {sshBusy ? tx('Probing…', '正在检测…') : tx('Probe GPUs & Connect', '检测显卡并接入')}
               </button>
@@ -1746,21 +1728,21 @@ export function ComputeView({
           <form
             onSubmit={saveLocalSettings}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[460px] rounded-2xl border border-[#E6E8EC] bg-white p-6 shadow-2xl space-y-4"
+            className="w-full max-w-[460px] rounded-2xl border border-line bg-surface p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-[15px] font-semibold text-[#111113]">{tx('Local Inference Engine Settings', '本机推理引擎设置')}</h3>
-              <button type="button" onClick={() => setLocalModalOpen(false)} className="text-[#646873] hover:text-[#111113]">
-                <X className="h-4 w-4" />
+              <h3 className="text-[15px] font-semibold text-ink">{tx('Local Inference Engine Settings', '本机推理引擎设置')}</h3>
+              <button type="button" onClick={() => setLocalModalOpen(false)} className="text-ink-3 hover:text-ink">
+                <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
             </div>
             <div className="space-y-3">
               <div className="space-y-1">
-                <label className="text-[12px] font-medium text-[#3F434D]">{tx('Preferred Engine', '优先引擎')}</label>
+                <label className="text-[14px] font-medium text-ink-2">{tx('Preferred Engine', '优先引擎')}</label>
                 <select
                   value={localForm.engine}
                   onChange={(e) => setLocalForm({ ...localForm, engine: e.target.value as LocalRuntimeSettings['engine'] })}
-                  className="w-full rounded-lg border border-[#DCDFE5] bg-white px-3 py-2 text-[13px] outline-none focus:border-[#111113]"
+                  className="w-full rounded-lg border border-line-2 bg-surface px-3 py-2 text-[14px] outline-none focus:border-ink"
                 >
                   <option value="auto">{tx('Auto (prefer running Ollama)', '自动选择（优先运行中的 Ollama）')}</option>
                   <option value="ollama">Ollama</option>
@@ -1768,33 +1750,33 @@ export function ComputeView({
                 </select>
               </div>
               <div className="space-y-1">
-                <label className="text-[12px] font-medium text-[#3F434D]">{tx('Local Ollama URL', '本机 Ollama 地址')}</label>
+                <label className="text-[14px] font-medium text-ink-2">{tx('Local Ollama URL', '本机 Ollama 地址')}</label>
                 <input
                   type="text"
                   value={localForm.ollama_url}
                   onChange={(e) => setLocalForm({ ...localForm, ollama_url: e.target.value })}
                   placeholder="http://127.0.0.1:11434"
-                  className="w-full rounded-lg border border-[#DCDFE5] px-3 py-2 font-mono text-[12.5px] outline-none focus:border-[#111113]"
+                  className="w-full rounded-lg border border-line-2 px-3 py-2 font-mono text-[14px] outline-none focus:border-ink"
                 />
               </div>
               <div className="space-y-1">
-                <label className="text-[12px] font-medium text-[#3F434D]">{tx('llama-server Executable Path (optional)', 'llama-server 可执行文件路径（可选）')}</label>
+                <label className="text-[14px] font-medium text-ink-2">{tx('llama-server Executable Path (optional)', 'llama-server 可执行文件路径（可选）')}</label>
                 <input
                   type="text"
                   value={localForm.llama_server_path}
                   onChange={(e) => setLocalForm({ ...localForm, llama_server_path: e.target.value })}
                   placeholder={tx('Leave blank to search PATH, or enter full path to llama-server', '留空自动搜索 PATH，或填入 llama-server 完整路径')}
-                  className="w-full rounded-lg border border-[#DCDFE5] px-3 py-2 font-mono text-[12.5px] outline-none focus:border-[#111113]"
+                  className="w-full rounded-lg border border-line-2 px-3 py-2 font-mono text-[14px] outline-none focus:border-ink"
                 />
               </div>
               <div className="space-y-1">
-                <label className="text-[12px] font-medium text-[#3F434D]">{tx('Existing Local OpenAI-Compatible Endpoint (optional)', '已有本机 OpenAI 兼容服务地址（可选）')}</label>
+                <label className="text-[14px] font-medium text-ink-2">{tx('Existing Local OpenAI-Compatible Endpoint (optional)', '已有本机 OpenAI 兼容服务地址（可选）')}</label>
                 <input
                   type="text"
                   value={localForm.llama_url}
                   onChange={(e) => setLocalForm({ ...localForm, llama_url: e.target.value })}
                   placeholder={tx('e.g. http://127.0.0.1:8080', '例如 http://127.0.0.1:8080')}
-                  className="w-full rounded-lg border border-[#DCDFE5] px-3 py-2 font-mono text-[12.5px] outline-none focus:border-[#111113]"
+                  className="w-full rounded-lg border border-line-2 px-3 py-2 font-mono text-[14px] outline-none focus:border-ink"
                 />
               </div>
             </div>
@@ -1802,14 +1784,14 @@ export function ComputeView({
               <button
                 type="button"
                 onClick={() => setLocalModalOpen(false)}
-                className="rounded-lg border border-[#E2E5EA] px-3.5 py-2 text-[12.5px] font-medium text-[#4A4E5A]"
+                className="rounded-lg border border-line px-3.5 py-2 text-[14px] font-medium text-ink-2"
               >
                 {tx('Cancel', '取消')}
               </button>
               <button
                 type="submit"
                 disabled={savingLocal}
-                className="rounded-lg bg-[#111113] px-4 py-2 text-[12.5px] font-medium text-white disabled:opacity-40"
+                className="rounded-lg solid px-4 py-2 text-[14px] font-medium disabled:opacity-40"
               >
                 {savingLocal ? tx('Saving…', '正在保存…') : tx('Save & Scan', '保存并扫描')}
               </button>
@@ -1845,41 +1827,41 @@ export function ComputeView({
                 setMsTokenBusy(false);
               }
             }}
-            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-[#E2E5EA] bg-white p-6 shadow-2xl"
+            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-line bg-surface p-6"
           >
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2">
-                <KeyRound className="h-4 w-4 text-[#111113]" />
-                <h3 className="text-[15px] font-semibold text-[#111113]">{tx('ModelScope · Official Access Token', '魔搭 ModelScope · 官方 Token 登录')}</h3>
+                <HugeiconsIcon icon={SquareLock01Icon} className="h-4 w-4 text-ink" />
+                <h3 className="text-[15px] font-semibold text-ink">{tx('ModelScope · Official Access Token', '魔搭 ModelScope · 官方 Token 登录')}</h3>
               </div>
               <button
                 type="button"
                 disabled={msTokenBusy}
                 onClick={() => setMsTokenModalOpen(false)}
-                className="text-[#646873] hover:text-[#111113]"
+                className="text-ink-3 hover:text-ink"
               >
-                <X className="h-4 w-4" />
+                <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
             </div>
-            <p className="text-[12.5px] leading-relaxed text-[#646873]">
+            <p className="text-[14px] leading-relaxed text-ink-3">
               {tx(
                 'Zero DevTools, zero captcha: exchanges your official ModelScope Access Token for a Notebook session stored locally with automatic re-login on expiry (covers both NVIDIA 24G and AMD 192G).',
                 '免 F12 抓 Cookie、免滑块验证：使用魔搭官方访问令牌自动换取 Notebook 会话并本地安全保存，会话过期时自动无感续登（同时覆盖 NVIDIA 24G 与 AMD 192G）。',
               )}
             </p>
-            <div className="flex items-center justify-between rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] px-3.5 py-2.5 text-[12px]">
-              <span className="text-[#3F434D]">{tx('Step 1: Copy your token from ModelScope', '第 1 步：前往魔搭访问令牌页复制令牌')}</span>
+            <div className="flex items-center justify-between rounded-xl border border-line bg-surface-2 px-3.5 py-2.5 text-[14px]">
+              <span className="text-ink-2">{tx('Step 1: Copy your token from ModelScope', '第 1 步：前往魔搭访问令牌页复制令牌')}</span>
               <button
                 type="button"
                 onClick={() => openExternalUrl('https://modelscope.cn/my/access/token')}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#111113] hover:border-[#111113]"
+                className="inline-flex items-center gap-1 rounded-lg border border-line-2 bg-surface px-2.5 py-1 text-[14px] font-medium text-ink hover:border-ink"
               >
                 {tx('Open Token Page', '打开令牌页')}
-                <ExternalLink className="h-3 w-3" />
+                <HugeiconsIcon icon={LinkSquare01Icon} className="h-3 w-3" />
               </button>
             </div>
             <div className="space-y-1.5">
-              <label className="text-[12px] font-medium text-[#3F434D]">{tx('Step 2: Paste your ModelScope Access Token', '第 2 步：粘贴魔搭访问令牌 (Access Token)')}</label>
+              <label className="text-[14px] font-medium text-ink-2">{tx('Step 2: Paste your ModelScope Access Token', '第 2 步：粘贴魔搭访问令牌 (Access Token)')}</label>
               <input
                 type="password"
                 required
@@ -1887,7 +1869,7 @@ export function ComputeView({
                 value={msTokenText}
                 onChange={(e) => setMsTokenText(e.target.value)}
                 placeholder={tx('Paste ms-... or ModelScope access token', '粘贴 ms-... 或魔搭访问令牌')}
-                className="w-full rounded-lg border border-[#DCDFE5] px-3 py-2 font-mono text-[12.5px] outline-none focus:border-[#111113]"
+                className="w-full rounded-lg border border-line-2 px-3 py-2 font-mono text-[14px] outline-none focus:border-ink"
               />
             </div>
             <div className="flex items-center justify-between gap-2 pt-1">
@@ -1898,7 +1880,7 @@ export function ComputeView({
                   setMsTokenModalOpen(false);
                   void startRemoteBrowserLogin('modelscope');
                 }}
-                className="text-[11.5px] text-[#646873] hover:text-[#111113] underline underline-offset-2"
+                className="text-[14px] text-ink-3 hover:text-ink underline underline-offset-2"
               >
                 {tx('Use Remote Login Window', '改用远程登录窗')}
               </button>
@@ -1907,14 +1889,14 @@ export function ComputeView({
                   type="button"
                   disabled={msTokenBusy}
                   onClick={() => setMsTokenModalOpen(false)}
-                  className="rounded-lg border border-[#E2E5EA] px-3.5 py-2 text-[12.5px] font-medium text-[#4A4E5A]"
+                  className="rounded-lg border border-line px-3.5 py-2 text-[14px] font-medium text-ink-2"
                 >
                   {tx('Cancel', '取消')}
                 </button>
                 <button
                   type="submit"
                   disabled={msTokenBusy || !msTokenText.trim()}
-                  className="rounded-lg bg-[#111113] px-4 py-2 text-[12.5px] font-medium text-white disabled:opacity-40"
+                  className="rounded-lg solid px-4 py-2 text-[14px] font-medium disabled:opacity-40"
                 >
                   {msTokenBusy ? tx('Verifying…', '正在验证并登录…') : tx('Verify & Save', '验证并保存')}
                 </button>
@@ -1952,15 +1934,15 @@ export function ComputeView({
                 setCookieBusy(false);
               }
             }}
-            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-[#E2E5EA] bg-white p-5 shadow-xl"
+            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-line bg-surface p-5"
           >
             <div className="flex items-start justify-between gap-2">
               <div>
-                <h3 className="text-[15px] font-semibold text-[#111113]">
-                  {cookieModalProvider === 'modelscope' ? tx('ModelScope', '魔搭 ModelScope') : 'AMD Radeon Cloud'} ·{' '}
+                <h3 className="text-[15px] font-semibold text-ink">
+                  {cookieModalProvider === 'modelscope' ? tx('ModelScope', '魔搭 ModelScope') : 'AMD Radeon Cloud'} ·{''}
                   {tx('Headless Cookie Import', '无头 Cookie 导入')}
                 </h3>
-                <p className="mt-0.5 text-[12px] text-[#646873]">
+                <p className="mt-0.5 text-[14px] text-ink-3">
                   {tx(
                     'Fallback for headless Linux, Docker, and Meta Muse environments. Verified immediately and saved locally with 0600 permissions.',
                     '适用于 Linux 服务器、Docker 与 Meta Muse 无图形界面环境；粘贴后会立即核验并加密/0600 本地保存。',
@@ -1971,13 +1953,13 @@ export function ComputeView({
                 type="button"
                 disabled={cookieBusy}
                 onClick={() => setCookieModalProvider(null)}
-                className="rounded-lg p-1 text-[#8A8F98] hover:bg-neutral-100 hover:text-[#111113]"
+                className="rounded-lg p-1 text-ink-4 hover:bg-surface-3 hover:text-ink"
               >
-                <X className="h-4 w-4" />
+                <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
             </div>
             <div className="space-y-1.5">
-              <label className="text-[12px] font-medium text-[#3F434D]">
+              <label className="text-[14px] font-medium text-ink-2">
                 {tx('Paste browser Cookie header string or Cookie JSON array', '粘贴浏览器请求头中的 Cookie 字符串或 Cookie JSON 数组')}
               </label>
               <textarea
@@ -1995,7 +1977,7 @@ export function ComputeView({
                         '例如：__Host-oneclick-china-production=...; sso_access_token_prod=...',
                       )
                 }
-                className="w-full rounded-lg border border-[#DCDFE5] px-3 py-2 font-mono text-[12px] outline-none focus:border-[#111113]"
+                className="w-full rounded-lg border border-line-2 px-3 py-2 font-mono text-[14px] outline-none focus:border-ink"
               />
             </div>
             <div className="flex justify-end gap-2">
@@ -2003,14 +1985,14 @@ export function ComputeView({
                 type="button"
                 disabled={cookieBusy}
                 onClick={() => setCookieModalProvider(null)}
-                className="rounded-lg border border-[#E2E5EA] px-3.5 py-2 text-[12.5px] font-medium text-[#4A4E5A]"
+                className="rounded-lg border border-line px-3.5 py-2 text-[14px] font-medium text-ink-2"
               >
                 {tx('Cancel', '取消')}
               </button>
               <button
                 type="submit"
                 disabled={cookieBusy || !cookieText.trim()}
-                className="rounded-lg bg-[#111113] px-4 py-2 text-[12.5px] font-medium text-white disabled:opacity-40"
+                className="rounded-lg solid px-4 py-2 text-[14px] font-medium disabled:opacity-40"
               >
                 {cookieBusy ? tx('Verifying…', '核验中…') : tx('Verify & Save', '验证并保存')}
               </button>
@@ -2030,12 +2012,12 @@ export function ComputeView({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-[#E6E8EC] bg-white p-6 shadow-2xl"
+            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-line bg-surface p-6"
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <KeyRound className="h-4 w-4 text-[#111113]" />
-                <h3 className="text-[15px] font-semibold text-[#111113]">{tx('Radeon Cloud Official Device Link (RCC)', 'Radeon Cloud 官方链接授权 (RCC)')}</h3>
+                <HugeiconsIcon icon={SquareLock01Icon} className="h-4 w-4 text-ink" />
+                <h3 className="text-[15px] font-semibold text-ink">{tx('Radeon Cloud Official Device Link (RCC)', 'Radeon Cloud 官方链接授权 (RCC)')}</h3>
               </div>
               <button
                 type="button"
@@ -2043,30 +2025,30 @@ export function ComputeView({
                   stopRccPolling();
                   setRccModalOpen(false);
                 }}
-                className="text-[#646873] hover:text-[#111113]"
+                className="text-ink-3 hover:text-ink"
               >
-                <X className="h-4 w-4" />
+                <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
             </div>
-            <p className="text-[12.5px] leading-relaxed text-[#646873]">
+            <p className="text-[14px] leading-relaxed text-ink-3">
               {tx(
                 'Uses AMD official one-time device authorization — no browser Cookie extraction needed. Confirm on any desktop or phone browser (ideal for headless Linux / Meta Muse).',
                 '使用 AMD 官方一次性设备授权通道，无需提取浏览器 Cookie，在任意电脑或手机浏览器确认即可自动接入（支持无头 Linux / Meta Muse）。',
               )}
             </p>
             {rccUrl && (
-              <div className="space-y-2.5 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] p-3.5">
-                <div className="truncate font-mono text-[11.5px] text-[#3F434D]" title={rccUrl}>
+              <div className="space-y-2.5 rounded-xl border border-line bg-surface-2 p-3.5">
+                <div className="truncate font-mono text-[14px] text-ink-2" title={rccUrl}>
                   {rccUrl}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => openExternalUrl(rccUrl)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+                    className="inline-flex items-center gap-1.5 rounded-lg solid px-3 py-1.5 text-[14px] font-medium"
                   >
                     {tx('Open AMD Auth Page', '打开 AMD 授权页')}
-                    <ExternalLink className="h-3.5 w-3.5" />
+                    <HugeiconsIcon icon={LinkSquare01Icon} className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"
@@ -2077,17 +2059,17 @@ export function ComputeView({
                         setTimeout(() => setCopiedRccUrl(false), 1800);
                       }
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] hover:border-[#111113]"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink hover:border-ink"
                   >
-                    {copiedRccUrl ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedRccUrl ? <HugeiconsIcon icon={Tick02Icon} className="h-3.5 w-3.5 text-ok" /> : <HugeiconsIcon icon={Copy01Icon} className="h-3.5 w-3.5" />}
                     {copiedRccUrl ? tx('Copied', '已复制') : tx('Copy Link', '复制授权链接')}
                   </button>
                 </div>
               </div>
             )}
-            <div className="flex items-center justify-between gap-2 text-[12px] text-[#646873]">
+            <div className="flex items-center justify-between gap-2 text-[14px] text-ink-3">
               <span className="inline-flex items-center gap-1.5">
-                {rccTxId && <RefreshCw className="h-3.5 w-3.5 animate-spin text-emerald-600" />}
+                {rccTxId && <HugeiconsIcon icon={RefreshIcon} className="h-3.5 w-3.5 animate-spin text-ok" />}
                 {rccStatusText}
               </span>
             </div>
@@ -2096,7 +2078,7 @@ export function ComputeView({
                 type="button"
                 disabled={rccBusy}
                 onClick={() => void startRadeonRccAuth()}
-                className="rounded-lg border border-[#E2E5EA] px-3 py-1.5 text-[12px] font-medium text-[#4A4E5A] hover:bg-neutral-50"
+                className="rounded-lg border border-line px-3 py-1.5 text-[14px] font-medium text-ink-2 hover:bg-surface-2"
               >
                 {tx('New Link', '重新生成链接')}
               </button>
@@ -2106,7 +2088,7 @@ export function ComputeView({
                   stopRccPolling();
                   setRccModalOpen(false);
                 }}
-                className="rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white"
+                className="rounded-lg solid px-3.5 py-1.5 text-[14px] font-medium"
               >
                 {tx('Close', '关闭')}
               </button>
@@ -2123,43 +2105,43 @@ export function ComputeView({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-[#E6E8EC] bg-white p-6 shadow-2xl"
+            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-line bg-surface p-6"
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <KeyRound className="h-4 w-4 text-[#111113]" />
-                <h3 className="text-[15px] font-semibold text-[#111113]">
-                  {rbProvider === 'modelscope' ? tx('ModelScope', '魔搭 ModelScope') : 'Radeon Cloud'} ·{' '}
+                <HugeiconsIcon icon={SquareLock01Icon} className="h-4 w-4 text-ink" />
+                <h3 className="text-[15px] font-semibold text-ink">
+                  {rbProvider === 'modelscope' ? tx('ModelScope', '魔搭 ModelScope') : 'Radeon Cloud'} ·{''}
                   {tx('One-Time Remote Login Window', '一次性远程登录窗')}
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => void closeRemoteBrowserModal(false)}
-                className="text-[#646873] hover:text-[#111113]"
+                className="text-ink-3 hover:text-ink"
               >
-                <X className="h-4 w-4" />
+                <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
             </div>
-            <p className="text-[12.5px] leading-relaxed text-[#646873]">
+            <p className="text-[14px] leading-relaxed text-ink-3">
               {tx(
                 'Zero DevTools, zero desktop app required: open the one-time link on your phone or any browser to sign in. Once complete, credentials are saved automatically and the temporary browser and tunnel self-destruct.',
                 '免 F12 抓 Cookie、免桌面客户端：点击下方一次性安全链接即可在手机或任意浏览器中扫码/输验证码登录，登录完成后自动加密保存并销毁临时浏览器与隧道。',
               )}
             </p>
             {rbUrl && (
-              <div className="space-y-2.5 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] p-3.5">
-                <div className="truncate font-mono text-[11.5px] text-[#3F434D]" title={rbUrl}>
+              <div className="space-y-2.5 rounded-xl border border-line bg-surface-2 p-3.5">
+                <div className="truncate font-mono text-[14px] text-ink-2" title={rbUrl}>
                   {rbUrl}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => openExternalUrl(rbUrl)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+                    className="inline-flex items-center gap-1.5 rounded-lg solid px-3 py-1.5 text-[14px] font-medium"
                   >
                     {tx('Open Login Window', '打开一次性登录窗')}
-                    <ExternalLink className="h-3.5 w-3.5" />
+                    <HugeiconsIcon icon={LinkSquare01Icon} className="h-3.5 w-3.5" />
                   </button>
                   <button
                     type="button"
@@ -2170,30 +2152,30 @@ export function ComputeView({
                         setTimeout(() => setCopiedRbUrl(false), 1800);
                       }
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] hover:border-[#111113]"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink hover:border-ink"
                   >
-                    {copiedRbUrl ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedRbUrl ? <HugeiconsIcon icon={Tick02Icon} className="h-3.5 w-3.5 text-ok" /> : <HugeiconsIcon icon={Copy01Icon} className="h-3.5 w-3.5" />}
                     {copiedRbUrl ? tx('Copied', '已复制') : tx('Copy Link', '复制登录链接')}
                   </button>
                 </div>
               </div>
             )}
-            <div className="flex items-center gap-1.5 text-[12px] text-[#646873]">
-              {(rbBusy || rbUrl) && <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-emerald-600" />}
+            <div className="flex items-center gap-1.5 text-[14px] text-ink-3">
+              {(rbBusy || rbUrl) && <HugeiconsIcon icon={RefreshIcon} className="h-3.5 w-3.5 shrink-0 animate-spin text-ok" />}
               <span>{rbStatusText}</span>
             </div>
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => void closeRemoteBrowserModal(true)}
-                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-[12px] font-medium text-rose-700 hover:bg-rose-100"
+                className="rounded-lg border border-err-line bg-err-soft px-3 py-1.5 text-[14px] font-medium text-err hover:bg-err-soft"
               >
                 {tx('Cancel & Destroy', '取消并销毁会话')}
               </button>
               <button
                 type="button"
                 onClick={() => void closeRemoteBrowserModal(false)}
-                className="rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white"
+                className="rounded-lg solid px-3.5 py-1.5 text-[14px] font-medium"
               >
                 {tx('Wait in Background', '后台等待')}
               </button>
@@ -2210,14 +2192,14 @@ export function ComputeView({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[500px] space-y-4 rounded-2xl border border-[#E6E8EC] bg-white p-6 shadow-2xl"
+            className="w-full max-w-[500px] space-y-4 rounded-2xl border border-line bg-surface p-6"
           >
             <div className="flex items-center justify-between">
               <div>
-                <h3 className="text-[15px] font-semibold text-[#111113]">
+                <h3 className="text-[15px] font-semibold text-ink">
                   {tx('Encrypted Cross-Device Sync (Desktop ⇄ Headless Linux / Meta Muse)', '跨设备加密同步 (桌面端 ⇄ 无头 Linux / Meta Muse)')}
                 </h3>
-                <p className="mt-0.5 text-[12px] text-[#646873]">
+                <p className="mt-0.5 text-[14px] text-ink-3">
                   {tx(
                     'Zero DevTools: transfer signed-in providers via a passcode-encrypted .ahauth file or 5-minute pairing code.',
                     '零 F12 抓 Cookie：通过一次性口令加密的 .ahauth 文件或 5 分钟配对码同步已登录平台。',
@@ -2228,18 +2210,18 @@ export function ComputeView({
                 type="button"
                 disabled={syncBusy}
                 onClick={() => setSyncModalOpen(false)}
-                className="text-[#646873] hover:text-[#111113]"
+                className="text-ink-3 hover:text-ink"
               >
-                <X className="h-4 w-4" />
+                <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="flex rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-1 text-[12px] font-medium">
+            <div className="flex rounded-lg border border-line bg-surface-2 p-1 text-[14px] font-medium">
               <button
                 type="button"
                 onClick={() => setSyncTab('export')}
-                className={`flex-1 rounded-md py-1.5 transition ${
-                  syncTab === 'export' ? 'bg-white text-[#111113] shadow-xs' : 'text-[#646873] hover:text-[#111113]'
+                className={`flex-1 rounded-lg py-1.5 transition ${
+                  syncTab === 'export' ? 'bg-surface text-ink' : 'text-ink-3 hover:text-ink'
                 }`}
               >
                 {tx('Export for Headless (.ahauth)', '导出给无头端 (.ahauth)')}
@@ -2247,8 +2229,8 @@ export function ComputeView({
               <button
                 type="button"
                 onClick={() => setSyncTab('import')}
-                className={`flex-1 rounded-md py-1.5 transition ${
-                  syncTab === 'import' ? 'bg-white text-[#111113] shadow-xs' : 'text-[#646873] hover:text-[#111113]'
+                className={`flex-1 rounded-lg py-1.5 transition ${
+                  syncTab === 'import' ? 'bg-surface text-ink' : 'text-ink-3 hover:text-ink'
                 }`}
               >
                 {tx('Import / Pairing Code', '导入 / 生成配对码')}
@@ -2257,7 +2239,7 @@ export function ComputeView({
 
             {syncTab === 'export' ? (
               <div className="space-y-3">
-                <div className="flex flex-wrap gap-3 text-[12.5px] text-[#3F434D]">
+                <div className="flex flex-wrap gap-3 text-[14px] text-ink-2">
                   {[
                     { id: 'modelscope', label: tx('ModelScope', '魔搭 ModelScope') },
                     { id: 'radeon', label: 'Radeon Cloud' },
@@ -2274,7 +2256,7 @@ export function ComputeView({
                               e.target.checked ? [...prev, item.id] : prev.filter((x) => x !== item.id),
                             );
                           }}
-                          className="accent-[#111113]"
+                          className="accent-ink"
                         />
                         {item.label}
                       </label>
@@ -2285,16 +2267,16 @@ export function ComputeView({
                   type="button"
                   disabled={syncBusy || syncProviders.length === 0}
                   onClick={() => void generateSyncExport()}
-                  className="w-full rounded-lg bg-[#111113] px-4 py-2 text-[12.5px] font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
+                  className="w-full rounded-lg solid px-4 py-2 text-[14px] font-medium disabled:opacity-40"
                 >
                   {syncBusy ? tx('Encrypting bundle…', '正在加密打包…') : tx('Generate Encrypted Bundle (.ahauth · 15m TTL)', '生成加密同步包 (.ahauth · 15 分钟有效)')}
                 </button>
                 {syncExported && (
-                  <div className="space-y-2.5 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] p-3.5 text-[12px]">
+                  <div className="space-y-2.5 rounded-xl border border-line bg-surface-2 p-3.5 text-[14px]">
                     <div className="flex items-center justify-between">
-                      <span className="text-[#646873]">{tx('One-Time Passcode', '一次性解密口令')}</span>
+                      <span className="text-ink-3">{tx('One-Time Passcode', '一次性解密口令')}</span>
                       <div className="flex items-center gap-2">
-                        <span className="rounded bg-white px-2 py-0.5 font-mono text-[13.5px] font-semibold tracking-wider text-[#111113] border border-[#DCDFE5]">
+                        <span className="rounded bg-surface px-2 py-0.5 font-mono text-[14px] font-semibold text-ink border border-line-2">
                           {syncExported.passcode}
                         </span>
                         <button
@@ -2302,23 +2284,23 @@ export function ComputeView({
                           onClick={async () => {
                             if (await copyToClipboard(syncExported.passcode)) onNotify(tx('Copied passcode', '已复制一次性口令'));
                           }}
-                          className="rounded border border-[#DCDFE5] bg-white px-2 py-0.5 text-[11.5px] hover:border-[#111113]"
+                          className="rounded border border-line-2 bg-surface px-2 py-0.5 text-[14px] hover:border-ink"
                         >
                           {tx('Copy', '复制')}
                         </button>
                       </div>
                     </div>
-                    <div className="text-[11.5px] text-[#646873]">
+                    <div className="text-[14px] text-ink-3">
                       {tx(
-                        `Included: ${syncExported.included.join(', ')} (PBKDF2 + HMAC-SHA256 encrypted, zero plaintext)`,
-                        `已包含：${syncExported.included.join(', ')}（PBKDF2 + HMAC-SHA256 加密，不含明文）`,
+                        `Included: ${syncExported.included.join(',')} (PBKDF2 + HMAC-SHA256 encrypted, zero plaintext)`,
+                        `已包含：${syncExported.included.join(',')}（PBKDF2 + HMAC-SHA256 加密，不含明文）`,
                       )}
                     </div>
                     <div className="flex flex-wrap gap-2 pt-1">
                       <button
                         type="button"
                         onClick={downloadSyncBundleFile}
-                        className="rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+                        className="rounded-lg solid px-3 py-1.5 text-[14px] font-medium"
                       >
                         {tx('Download aetherhub-sync.ahauth', '下载 aetherhub-sync.ahauth')}
                       </button>
@@ -2328,7 +2310,7 @@ export function ComputeView({
                           const cmd = `aetherhub sync-import aetherhub-sync.ahauth --passcode ${syncExported.passcode}`;
                           if (await copyToClipboard(cmd)) onNotify(tx('Copied headless import command', '已复制无头端导入命令'));
                         }}
-                        className="rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] hover:border-[#111113]"
+                        className="rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink hover:border-ink"
                       >
                         {tx('Copy Import Command', '复制无头端导入命令')}
                       </button>
@@ -2340,13 +2322,13 @@ export function ComputeView({
               <div className="space-y-4">
                 <form onSubmit={submitSyncImport} className="space-y-2.5">
                   <div className="space-y-1">
-                    <label className="text-[12px] font-medium text-[#3F434D]">{tx('Paste .ahauth file JSON', '粘贴 .ahauth 文件内容')}</label>
+                    <label className="text-[14px] font-medium text-ink-2">{tx('Paste .ahauth file JSON', '粘贴 .ahauth 文件内容')}</label>
                     <textarea
                       rows={3}
                       value={syncImportText}
                       onChange={(e) => setSyncImportText(e.target.value)}
                       placeholder='{"format":"aetherhub-auth-sync-v1",...}'
-                      className="w-full rounded-lg border border-[#DCDFE5] px-3 py-2 font-mono text-[11.5px] outline-none focus:border-[#111113]"
+                      className="w-full rounded-lg border border-line-2 px-3 py-2 font-mono text-[14px] outline-none focus:border-ink"
                     />
                   </div>
                   <div className="flex items-center gap-2">
@@ -2355,33 +2337,33 @@ export function ComputeView({
                       value={syncImportCode}
                       onChange={(e) => setSyncImportCode(e.target.value)}
                       placeholder={tx('One-time passcode XXXX-XXXX', '一次性口令 XXXX-XXXX')}
-                      className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] px-3 py-1.5 font-mono text-[12.5px] outline-none focus:border-[#111113]"
+                      className="min-w-0 flex-1 rounded-lg border border-line-2 px-3 py-1.5 font-mono text-[14px] outline-none focus:border-ink"
                     />
                     <button
                       type="submit"
                       disabled={syncBusy || !syncImportText.trim() || !syncImportCode.trim()}
-                      className="rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white disabled:opacity-40"
+                      className="rounded-lg solid px-3.5 py-1.5 text-[14px] font-medium disabled:opacity-40"
                     >
                       {tx('Decrypt & Import', '解密并导入')}
                     </button>
                   </div>
                 </form>
-                <div className="border-t border-[#EFEFF2] pt-3 space-y-2">
+                <div className="border-t border-line pt-3 space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-[12px] font-medium text-[#3F434D]">{tx('Or: generate a 5-min online pairing code (receive PC push)', '或者：生成 5 分钟在线配对码（接收 PC 推送）')}</span>
+                    <span className="text-[14px] font-medium text-ink-2">{tx('Or: generate a 5-min online pairing code (receive PC push)', '或者：生成 5 分钟在线配对码（接收 PC 推送）')}</span>
                     <button
                       type="button"
                       disabled={syncBusy}
                       onClick={() => void startPairingCode()}
-                      className="rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#111113] hover:border-[#111113]"
+                      className="rounded-lg border border-line-2 bg-surface px-2.5 py-1 text-[14px] font-medium text-ink hover:border-ink"
                     >
                       {tx('Generate Code', '生成配对码')}
                     </button>
                   </div>
                   {pairInfo && (
-                    <div className="rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-2.5 text-[11.5px] space-y-1">
+                    <div className="rounded-lg border border-line bg-surface-2 p-2.5 text-[14px] space-y-1">
                       <div className="flex items-center justify-between font-mono">
-                        <span className="text-[#111113] font-semibold">
+                        <span className="text-ink font-semibold">
                           {pairInfo.pair_id}:{pairInfo.code}
                         </span>
                         <button
@@ -2390,12 +2372,12 @@ export function ComputeView({
                             const cmd = `aetherhub pair --remote-url ${window.location.origin} --push ${pairInfo.pair_id}:${pairInfo.code}`;
                             if (await copyToClipboard(cmd)) onNotify(tx('Copied PC push command', '已复制 PC 推送命令'));
                           }}
-                          className="rounded border border-[#DCDFE5] bg-white px-2 py-0.5 text-[11px] hover:border-[#111113]"
+                          className="rounded border border-line-2 bg-surface px-2 py-0.5 text-[14px] hover:border-ink"
                         >
                           {tx('Copy Push Command', '复制推送命令')}
                         </button>
                       </div>
-                      <p className="text-[#646873]">
+                      <p className="text-ink-3">
                         {tx(
                           `Run this command on your signed-in desktop machine to sync securely (single-use, expires in ${pairInfo.expires_in}s).`,
                           `在已登录的桌面电脑执行该命令即可自动加密同步，${pairInfo.expires_in} 秒内单次有效。`,
