@@ -20,13 +20,16 @@ class AppContext:
     save_config: Callable
     metrics: Any = None
     guardian: Any = None
+    colab_registry: Any = None
+    cloud_tasks: Any = None
 
 
 def register_all_routes(app, ctx: AppContext):
-    from routes import catalog, chat_history, compute, deployments, gateway_v1
+    from routes import catalog, chat_history, cloud_tasks, compute, deployments, gateway_v1
 
     compute.register(app, ctx)
     catalog.register(app, ctx)
     deployments.register(app, ctx)
     gateway_v1.register(app, ctx)
     chat_history.register(app, ctx)
+    cloud_tasks.register(app, ctx)

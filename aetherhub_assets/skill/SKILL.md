@@ -34,11 +34,21 @@ Use AetherHub to inspect your compute pool, deploy open-weight models on free cl
    - Poll `aetherhub_job_status(job_id=...)` to monitor download/startup progress. If `manual_boot_hint` is returned (e.g., ModelScope console needs a one-time Start click), share the `boot_url` with the user and continue polling once they confirm.
    - For offloaded batch subtasks (summarization, extraction, private code analysis, creative drafts), call `aetherhub_infer` directly against a live deployed model.
    - Always call `aetherhub_stop_service(service_id=...)` when a temporary cloud GPU job finishes so credits/CU are never wasted.
+7. **Run heavy scripts & downloads detached — never hit 30s silent disconnects**:
+   - For custom scripts, video/image pipelines (e.g., Wan 2.2), or large model/shard downloads on Colab or SSH GPUs, always use `aetherhub_cloud_task(action="submit", ...)` instead of synchronous foreground `colab exec`.
+   - Preflight `downloads` automatically use `aria2c -x16 -s16` with resume and Google Drive cache (when mounted), write a 10s heartbeat `status.json`, and return compact log tails via `aetherhub_cloud_task(action="status", task_id=...)`.
+8. **Adopt browser-opened Colab GPUs & stop idle CU burn**:
+   - Call `aetherhub_colab_runtimes(action="list")` to see ALL live runtimes across bound Google accounts (including browser-opened A100/G4/H100 not launched by AetherHub) and spot high-burn idle GPUs.
+   - Use `action="adopt"` or `action="lease"` with `reserve_minutes` (e.g., `30`, plus `owner_project`) to hold a GPU for cross-project handoff with automatic expiry/idle unassign, or `action="unassign"` to immediately destroy an unused runtime and stop CU billing.
 
 ## Quick CLI Reference
 
 - Check install, auth status, and MCP readiness: `aetherhub doctor --json`
 - Start/stop background daemon: `aetherhub serve --daemon --port 18090` / `aetherhub stop`
+- Manage browser & CLI Colab runtimes (scan / adopt / countdown lease / unassign):
+  - `aetherhub colab list` · `aetherhub colab adopt --reserve-minutes 30 --project <name>` · `aetherhub colab unassign`
+- Submit & poll detached cloud tasks with `aria2c` prefetch:
+  - `aetherhub task submit --cmd "..." [--download <url>] [--reserve-minutes 30]` · `aetherhub task status <task_id>`
 - Zero-config launch for coding CLIs against your deployed model:
   - `aetherhub run claude [--model <id>]`
   - `aetherhub run codex [--model <id>]`

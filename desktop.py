@@ -1801,11 +1801,11 @@ def main(argv=None):
     parser.add_argument(
         'command',
         nargs='?',
-        choices=['up', 'desktop', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import', 'agent', 'run'],
+        choices=['up', 'desktop', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import', 'agent', 'run', 'colab', 'task'],
         default='up',
-        help='Subcommand: up/desktop, serve, open, doctor, auth, pair, sync-export/sync-import, agent, run, status, stop',
+        help='Subcommand: up/desktop, serve, open, doctor, auth, pair, sync-export/sync-import, agent, run, colab, task, status, stop',
     )
-    parser.add_argument('target', nargs='?', default='', help='Target (auth: modelscope/radeon/colab/kaggle; agent: install/uninstall/status; run: claude/codex)')
+    parser.add_argument('target', nargs='?', default='', help='Target (auth: modelscope/radeon/colab/kaggle; agent: install/uninstall/status; run: claude/codex; colab: list/adopt/lease/unassign; task: submit/status/list/cancel)')
     parser.add_argument('extra', nargs='*', help='Extra positional arguments (e.g. `agent install antigravity` or `run claude -- --help`)')
     parser.add_argument('--home', type=str, default=None, help='数据目录路径（默认：wheel 安装用 ~/.aetherhub，源码/便携包用当前目录）')
     parser.add_argument('--headless', action='store_true', help='仅启动 API 与 /v1 网关，不打开窗口')
@@ -1854,6 +1854,19 @@ def main(argv=None):
     parser.add_argument('--fast-model', type=str, default='', help='run claude 模式：指定轻量快速模型 ID')
     parser.add_argument('--skip-tool-check', action='store_true', help='run 模式：跳过 2 秒 Tool Calling 启动前体检')
     parser.add_argument('--dry-run', action='store_true', help='run 模式：仅打印脱敏启动参数，不实际拉起进程')
+    parser.add_argument('--endpoint', type=str, default='', help='colab/task 模式：指定 Colab 运行时 endpoint ID')
+    parser.add_argument('--reserve-minutes', type=float, default=0.0, help='colab/task 模式：留座倒计时（分钟），超时未续接自动释放停扣费')
+    parser.add_argument('--idle-release', type=int, default=-1, help='colab 模式：空闲自动释放秒数（默认沿用全局配置，0 关闭）')
+    parser.add_argument('--project', type=str, default='', help='colab 模式：登记留座归属项目名（如 liyu-shootout）')
+    parser.add_argument('--label', type=str, default='', help='colab/task 模式：自定义显示备注')
+    parser.add_argument('--no-auto-unassign', action='store_true', help='colab adopt/lease 模式：仅纳管但不自动销毁')
+    parser.add_argument('--target', dest='task_target', type=str, default='colab', help='task submit 模式：执行目标（colab 或 ssh:<alias>）')
+    parser.add_argument('--cmd', type=str, default='', help='task submit 模式：后台脱壳执行的 shell 命令')
+    parser.add_argument('--script-file', type=str, default='', help='task submit 模式：上传并后台执行的本地 Python 脚本路径')
+    parser.add_argument('--download', action='append', default=[], help='task submit 模式：通过 aria2c -x16 -s16 预下载的 URL（可重复传参）')
+    parser.add_argument('--workdir', type=str, default='', help='task submit 模式：远端工作目录（Colab 默认 /content）')
+    parser.add_argument('--no-drive-cache', action='store_true', help='task submit 模式：禁用 Google Drive 下载缓存')
+    parser.add_argument('--tail', type=int, default=40, help='task status 模式：拉取最新日志行数（默认 40）')
     args, unknown_extra = parser.parse_known_args(argv)
     if unknown_extra and args.command != 'run':
         parser.error(f"unrecognized arguments: {' '.join(unknown_extra)}")
@@ -1928,6 +1941,83 @@ def main(argv=None):
         except Exception as exc:
             print(f'[AetherHub] {exc}', file=sys.stderr)
             return 1
+    if args.command == 'colab':
+        import mcp_server
+        sub = (args.target or 'list').strip().lower()
+        host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else config.get('host', '127.0.0.1')
+        base_url = f"http://{host}:{int(config.get('port', 18090))}"
+        client = mcp_server.AetherHubClient(base_url, auto_start=True)
+        srv = mcp_server.AetherHubMcpServer(client)
+        call_args: dict = {'action': sub}
+        if sub == 'list':
+            call_args['refresh'] = bool(args.refresh)
+        elif sub in {'adopt', 'lease'}:
+            if args.account and args.account != 'account1' or '--account' in (argv if argv is not None else sys.argv[1:]):
+                call_args['account'] = args.account
+            if args.endpoint:
+                call_args['endpoint'] = args.endpoint
+            if args.reserve_minutes > 0:
+                call_args['reserve_minutes'] = args.reserve_minutes
+            if args.idle_release >= 0:
+                call_args['idle_release_sec'] = args.idle_release
+            if args.project:
+                call_args['owner_project'] = args.project
+            if args.label:
+                call_args['label'] = args.label
+            call_args['auto_unassign'] = not args.no_auto_unassign
+        elif sub == 'unassign':
+            if '--account' in (argv if argv is not None else sys.argv[1:]):
+                call_args['account'] = args.account
+            if args.endpoint:
+                call_args['endpoint'] = args.endpoint
+            elif args.extra:
+                call_args['endpoint'] = args.extra[0]
+        else:
+            print('Usage: aetherhub colab <list|adopt|lease|unassign> [--account <name>] [--endpoint <id>] [--reserve-minutes <min>] [--project <name>]', file=sys.stderr)
+            return 2
+        res, is_err = srv.dispatch_tool('aetherhub_colab_runtimes', call_args)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 1 if is_err else 0
+    if args.command == 'task':
+        import mcp_server
+        sub = (args.target or 'list').strip().lower()
+        host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else config.get('host', '127.0.0.1')
+        base_url = f"http://{host}:{int(config.get('port', 18090))}"
+        client = mcp_server.AetherHubClient(base_url, auto_start=True)
+        srv = mcp_server.AetherHubMcpServer(client)
+        call_args = {'action': sub}
+        if sub == 'submit':
+            script_text = ''
+            if args.script_file:
+                script_text = Path(args.script_file).expanduser().read_text(encoding='utf8')
+            cmd_text = args.cmd or (' '.join(args.extra) if args.extra else '')
+            call_args.update({
+                'target': args.task_target or 'colab',
+                'command': cmd_text,
+                'script': script_text,
+                'downloads': [{'url': u} for u in (args.download or []) if str(u).strip()],
+                'workdir': args.workdir,
+                'label': args.label,
+                'use_drive_cache': not args.no_drive_cache,
+                'reserve_minutes_after': args.reserve_minutes,
+            })
+            if '--account' in (argv if argv is not None else sys.argv[1:]):
+                call_args['account'] = args.account
+            if args.endpoint:
+                call_args['endpoint'] = args.endpoint
+        elif sub in {'status', 'cancel'}:
+            tid = args.extra[0] if args.extra else ''
+            call_args['task_id'] = tid
+            if sub == 'status':
+                call_args['tail_lines'] = args.tail
+        elif sub == 'list':
+            pass
+        else:
+            print('Usage: aetherhub task <submit|status|list|cancel> [--cmd "..."] [--download <url>] [--reserve-minutes <min>] [task_id]', file=sys.stderr)
+            return 2
+        res, is_err = srv.dispatch_tool('aetherhub_cloud_task', call_args)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 1 if is_err else 0
 
     no_linux_display = os.name != 'nt' and sys.platform != 'darwin' and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
     headless = args.headless or args.no_open or args.command == 'serve' or (args.command in {'up', 'desktop'} and no_linux_display)

@@ -160,12 +160,14 @@ aetherhub agent install all
 | `aetherhub auth <modelscope\|radeon\|colab\|kaggle>` | 4 大云平台免 F12 官方登录 |
 | `aetherhub agent install <antigravity\|claude\|codex\|cursor\|all>` | 自动注册本地 MCP、跨 Agent `SKILL.md` 与 Antigravity 插件 |
 | `aetherhub run <claude\|codex> [--model <id>]` | 零配置直连已部署模型启动 Claude Code 或 Codex CLI |
+| `aetherhub colab <list\|adopt\|lease\|unassign>` | 扫描全部绑定账号下的 Colab 显卡（含网页抢到的卡），一键接管/留座倒计时/释放停扣费 |
+| `aetherhub task <submit\|status\|list\|cancel>` | 后台脱壳跑自定义脚本与 `aria2c -x16 -s16` 断点下载（告别 30s 静默断连） |
 | `aetherhub pair` / `sync-export` / `sync-import` | 桌面端与无头 Linux / Meta Muse 之间加密同步登录态 |
 
 </details>
 
 <details>
-<summary><b>MCP 工具列表与安全边界（10 个工具）</b></summary>
+<summary><b>MCP 工具列表与安全边界（12 个工具）</b></summary>
 
 | 工具名 | 作用 |
 | :--- | :--- |
@@ -178,6 +180,8 @@ aetherhub agent install all
 | `aetherhub_test_tools` | 执行 2 秒标准 Tool Calling 体检，验证模型是否适合接编程 Agent |
 | `aetherhub_infer` | 直接把文本/代码/总结子任务外包给已部署的云端或本机模型（不暴露密钥） |
 | `aetherhub_auth_flow` | 通过官方免 F12 设备链接或 OAuth 发起登录，绝不在对话中接触明文凭据 |
+| `aetherhub_colab_runtimes` | 扫描全账号 Colab 运行时（含网页开启的高消耗 A100/G4）、一键接管留座倒计时或立刻销毁停扣费 |
+| `aetherhub_cloud_task` | 在 Colab/SSH 上后台挂机运行脚本与 `aria2c -x16 -s16` 续传下载，带 10 秒心跳与日志轮询 |
 | `aetherhub_stop_service` | 停止运行中服务并自动释放云卡停扣费 |
 
 **内置安全护栏**：仅限本机回环地址（`127.0.0.1` / `localhost`）、付费卡默认拦截、全部返回值自动脱敏（不回显密钥与 Cookie）。

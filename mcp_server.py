@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 
 SERVER_NAME = 'aetherhub'
-SERVER_VERSION = '2.2.0'
+SERVER_VERSION = '2.3.0'
 DEFAULT_PROTOCOL_VERSION = '2024-11-05'
 PAID_MACHINES = frozenset({'colab-a100'})
 MANUAL_BOOT_URLS = {
@@ -412,6 +412,83 @@ TOOL_DEFINITIONS = [
                 'site': {'type': 'string', 'enum': ['china', 'global'], 'description': 'Radeon Cloud site (default china).'},
             },
             'required': ['provider'],
+            'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'openWorldHint': True},
+    },
+    {
+        'name': 'aetherhub_colab_runtimes',
+        'description': (
+            'Discover ALL live Google Colab runtimes across bound accounts (including browser-opened A100/G4/H100/T4 '
+            'not launched by AetherHub), flag idle high-burn GPUs, adopt an external runtime with automatic idle/countdown '
+            'protection (reservation lease), or unassign & destroy a runtime immediately to stop CU billing.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'action': {
+                    'type': 'string',
+                    'enum': ['list', 'adopt', 'lease', 'unassign'],
+                    'description': 'list: scan all accounts; adopt/lease: claim a runtime & set countdown/idle reaper; unassign: destroy runtime to stop CU billing.',
+                },
+                'refresh': {'type': 'boolean', 'description': 'Force live rescan when action="list".'},
+                'account': {'type': 'string', 'description': 'Optional Colab account alias or filename (e.g. account3 or token.account3.json).'},
+                'endpoint': {'type': 'string', 'description': 'Optional Colab runtime endpoint ID (auto-selected if only one matches).'},
+                'label': {'type': 'string', 'description': 'Optional display label when adopting/leasing.'},
+                'owner_project': {'type': 'string', 'description': 'Optional project name holding the reservation (e.g. liyu-shootout).'},
+                'reserve_minutes': {'type': 'number', 'description': 'Countdown lease minutes before automatic unassign if idle/unclaimed (e.g. 30).'},
+                'idle_release_sec': {'type': 'integer', 'description': 'Idle seconds before automatic unassign (defaults to colab_settings.idle_release_sec; 0 disables idle reaper).'},
+                'auto_unassign': {'type': 'boolean', 'description': 'Auto-destroy runtime when reservation expires or idle timeout hits (default true).'},
+                'reason': {'type': 'string', 'description': 'Optional reason note when unassigning.'},
+            },
+            'required': ['action'],
+            'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': True, 'openWorldHint': True},
+    },
+    {
+        'name': 'aetherhub_cloud_task',
+        'description': (
+            'Run long-running commands, Python scripts, or multi-connection aria2c (-x16 -s16) model/shard downloads '
+            'detached in the background on a live Colab runtime or SSH GPU host. Eliminates the 30-second silent '
+            'disconnect limit of synchronous colab exec: returns task_id immediately, caches downloads on Google Drive '
+            'when mounted, writes a 10s heartbeat status.json, and polls compact log tails via short HTTP reads.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'action': {
+                    'type': 'string',
+                    'enum': ['submit', 'status', 'list', 'cancel'],
+                    'description': 'submit: start detached task; status: poll progress & log tail; list: recent tasks; cancel: stop running task.',
+                },
+                'task_id': {'type': 'string', 'description': 'Task ID returned by submit (required for status/cancel).'},
+                'target': {'type': 'string', 'description': 'Execution target for submit: "colab" (default) or "ssh:<alias>".'},
+                'command': {'type': 'string', 'description': 'Shell command to run detached (bash -lc).'},
+                'script': {'type': 'string', 'description': 'Python script source to run detached.'},
+                'downloads': {
+                    'type': 'array',
+                    'description': 'Optional preflight downloads fetched via aria2c -x16 -s16 with resume & optional Drive cache.',
+                    'items': {
+                        'type': 'object',
+                        'properties': {
+                            'url': {'type': 'string'},
+                            'filename': {'type': 'string'},
+                            'dest': {'type': 'string'},
+                        },
+                        'required': ['url'],
+                    },
+                },
+                'workdir': {'type': 'string', 'description': 'Remote working directory (default /content on Colab).'},
+                'account': {'type': 'string', 'description': 'Optional Colab account alias when multiple accounts have live runtimes.'},
+                'endpoint': {'type': 'string', 'description': 'Optional Colab runtime endpoint ID.'},
+                'label': {'type': 'string', 'description': 'Short human-readable task label.'},
+                'use_drive_cache': {'type': 'boolean', 'description': 'Reuse/save downloads in Google Drive cache if mounted (default true).'},
+                'reserve_minutes_after': {'type': 'number', 'description': 'Hold Colab runtime for N minutes after task finishes before auto-unassign (e.g. 30 for handoff).'},
+                'tail_lines': {'type': 'integer', 'description': 'Log tail lines for status (default 40, max 120).'},
+                'limit': {'type': 'integer', 'description': 'Max tasks returned by list (default 20).'},
+            },
+            'required': ['action'],
             'additionalProperties': False,
         },
         'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'openWorldHint': True},
@@ -872,6 +949,64 @@ class AetherHubMcpServer:
 
         raise ValueError(f'Unsupported auth_flow provider: {provider!r}')
 
+    def _tool_colab_runtimes(self, args: dict) -> dict:
+        action = str(args.get('action') or 'list').strip().lower()
+        if action == 'list':
+            path = '/api/colab/runtimes?refresh=1' if bool(args.get('refresh')) else '/api/colab/runtimes'
+            return self.client.get(path)
+        if action in {'adopt', 'lease'}:
+            body: dict = {
+                'account': str(args.get('account') or ''),
+                'endpoint': str(args.get('endpoint') or ''),
+                'label': str(args.get('label') or ''),
+                'owner_project': str(args.get('owner_project') or ''),
+                'reserve_minutes': float(args.get('reserve_minutes') or 0),
+                'auto_unassign': args.get('auto_unassign', True) is not False,
+            }
+            if args.get('idle_release_sec') is not None:
+                body['idle_release_sec'] = int(args['idle_release_sec'])
+            return self.client.post('/api/colab/runtimes/adopt', body)
+        if action == 'unassign':
+            return self.client.post('/api/colab/runtimes/unassign', {
+                'account': str(args.get('account') or ''),
+                'endpoint': str(args.get('endpoint') or ''),
+                'reason': str(args.get('reason') or 'manual'),
+            })
+        raise ValueError(f'Unsupported colab_runtimes action: {action!r}. Use list, adopt, lease, or unassign.')
+
+    def _tool_cloud_task(self, args: dict) -> dict:
+        action = str(args.get('action') or 'list').strip().lower()
+        if action == 'list':
+            limit = max(1, min(int(args.get('limit') or 20), 50))
+            return self.client.get(f'/api/cloud/tasks?limit={limit}')
+        if action == 'submit':
+            body: dict = {
+                'target': str(args.get('target') or 'colab'),
+                'command': str(args.get('command') or ''),
+                'script': str(args.get('script') or ''),
+                'workdir': str(args.get('workdir') or ''),
+                'account': str(args.get('account') or ''),
+                'endpoint': str(args.get('endpoint') or ''),
+                'label': str(args.get('label') or ''),
+                'use_drive_cache': args.get('use_drive_cache', True) is not False,
+                'reserve_minutes_after': float(args.get('reserve_minutes_after') or 0),
+            }
+            if isinstance(args.get('downloads'), list):
+                body['downloads'] = args['downloads']
+            return self.client.post('/api/cloud/tasks', body)
+        if action == 'status':
+            task_id = str(args.get('task_id') or '').strip()
+            if not task_id:
+                raise ValueError('task_id is required when action="status".')
+            tail = max(1, min(int(args.get('tail_lines') or 40), 120))
+            return self.client.get(f'/api/cloud/tasks/{urllib.parse.quote(task_id, safe="")}?tail={tail}')
+        if action == 'cancel':
+            task_id = str(args.get('task_id') or '').strip()
+            if not task_id:
+                raise ValueError('task_id is required when action="cancel".')
+            return self.client.post(f'/api/cloud/tasks/{urllib.parse.quote(task_id, safe="")}/cancel', {})
+        raise ValueError(f'Unsupported cloud_task action: {action!r}. Use submit, status, list, or cancel.')
+
     def dispatch_tool(self, name: str, arguments: dict | None) -> tuple[dict, bool]:
         args = arguments if isinstance(arguments, dict) else {}
         handlers = {
@@ -885,6 +1020,8 @@ class AetherHubMcpServer:
             'aetherhub_test_tools': self._tool_test_tools,
             'aetherhub_infer': self._tool_infer,
             'aetherhub_auth_flow': self._tool_auth_flow,
+            'aetherhub_colab_runtimes': self._tool_colab_runtimes,
+            'aetherhub_cloud_task': self._tool_cloud_task,
         }
         fn = handlers.get(name)
         if fn is None:
@@ -923,7 +1060,9 @@ class AetherHubMcpServer:
                         'Always check aetherhub_status and aetherhub_compute_status before deploying; '
                         'prefer local or free cloud GPUs (ModelScope 192G/24G, Radeon 48G auto-queueing, '
                         'Kaggle Dual T4, Colab free T4); never pass allow_paid=true without explicit user consent; '
-                        'use aetherhub_infer to offload subtasks to live deployed models and aetherhub_stop_service when done.'
+                        'use aetherhub_infer to offload subtasks to live deployed models, aetherhub_cloud_task for '
+                        'detached downloads/scripts immune to 30s timeouts, aetherhub_colab_runtimes to adopt/lease/'
+                        'unassign browser Colab GPUs, and aetherhub_stop_service when done.'
                     ),
                 },
             }

@@ -160,12 +160,14 @@ aetherhub agent install all
 | `aetherhub auth <modelscope\|radeon\|colab\|kaggle>` | Sign in to cloud GPU providers without browser DevTools |
 | `aetherhub agent install <antigravity\|claude\|codex\|cursor\|all>` | Install local MCP server, cross-agent `SKILL.md`, and Antigravity plugin automatically |
 | `aetherhub run <claude\|codex> [--model <id>]` | Launch Claude Code or Codex CLI against your deployed model with zero manual config |
+| `aetherhub colab <list\|adopt\|lease\|unassign>` | Discover browser-opened Colab GPUs, adopt with countdown auto-unassign, or stop CU burn |
+| `aetherhub task <submit\|status\|list\|cancel>` | Run detached cloud scripts & `aria2c -x16 -s16` downloads immune to 30s timeouts |
 | `aetherhub pair` / `sync-export` / `sync-import` | Sync credentials securely between desktop and headless Linux / Meta Muse |
 
 </details>
 
 <details>
-<summary><b>MCP Tools & Safety Guardrails (10 Tools)</b></summary>
+<summary><b>MCP Tools & Safety Guardrails (12 Tools)</b></summary>
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -178,6 +180,8 @@ aetherhub agent install all
 | `aetherhub_test_tools` | Run a 2-second Tool Calling health check before connecting coding agents |
 | `aetherhub_infer` | Offload a text/coding/summarization subtask directly to a live deployed model |
 | `aetherhub_auth_flow` | Run official zero-F12 device-link or OAuth sign-in flows safely without secrets in chat |
+| `aetherhub_colab_runtimes` | Scan all bound Colab runtimes (including browser GPUs), adopt with countdown lease, or unassign to stop CU burn |
+| `aetherhub_cloud_task` | Submit/poll/cancel detached scripts & `aria2c -x16 -s16` downloads on Colab/SSH (immune to 30s disconnects) |
 | `aetherhub_stop_service` | Stop a running service and release its cloud GPU to prevent idle billing |
 
 **Built-in safety**: Loopback-only target lock (`127.0.0.1` / `localhost`), paid-GPU confirmation guardrail, and automatic secret redaction on every tool response.

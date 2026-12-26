@@ -223,11 +223,13 @@ class McpIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m['id'] for m in lines], [1, 2, 3, 4])
         self.assertEqual(lines[0]['result']['serverInfo']['name'], 'aetherhub')
         tool_names = [t['name'] for t in lines[2]['result']['tools']]
-        self.assertEqual(len(tool_names), 10)
+        self.assertEqual(len(tool_names), 12)
         self.assertIn('aetherhub_deploy', tool_names)
         self.assertIn('aetherhub_inspect_and_plan', tool_names)
         self.assertIn('aetherhub_infer', tool_names)
         self.assertIn('aetherhub_auth_flow', tool_names)
+        self.assertIn('aetherhub_colab_runtimes', tool_names)
+        self.assertIn('aetherhub_cloud_task', tool_names)
 
         status_text = lines[3]['result']['content'][0]['text']
         self.assertNotIn('mcp-secret-must-never-leak', status_text)

@@ -1,0 +1,629 @@
+"""External Colab runtime discovery, one-click adoption, countdown leases, and orphan-GPU unassign."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import threading
+import time
+
+from compute import colab as compute_colab
+from gateway import Attention, atomic_json
+
+ROOT = Path(__file__).resolve().parent.parent
+_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+
+ENDPOINT_RE = re.compile(r'^[a-zA-Z0-9._:-]{3,128}$')
+
+ESTIMATED_CCU_PER_HOUR: dict[str, float] = {
+    'G4': 14.0,
+    'H100': 13.0,
+    'A100': 13.0,
+    'L4': 5.0,
+    'V100': 5.5,
+    'T4': 1.96,
+    'TPU': 2.0,
+    'CPU': 0.1,
+}
+HIGH_BURN_ACCELS = frozenset({'G4', 'H100', 'A100', 'L4', 'V100'})
+
+
+def _chmod_private(path: Path) -> None:
+    if os.name != 'nt':
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _account_label(account_file: str) -> str:
+    stem = str(account_file or '').strip()
+    if stem.startswith('token.') and stem.endswith('.json'):
+        return stem[len('token.'):-len('.json')]
+    if stem.endswith('.json'):
+        return stem[:-len('.json')]
+    return stem
+
+
+def _validate_endpoint(raw: str) -> str:
+    clean = str(raw or '').strip()
+    if not ENDPOINT_RE.fullmatch(clean):
+        raise Attention('无效的 Colab 运行时 endpoint 标识。')
+    return clean
+
+
+def _normalize_optional_account(raw: str | None) -> str:
+    val = str(raw or '').strip()
+    if not val:
+        return ''
+    acc_file, _ = compute_colab.normalize_colab_account(val)
+    return acc_file
+
+
+_SCAN_ALL_SNIPPET = r"""
+import hashlib, json, sys
+from pathlib import Path
+
+replica_root, wb_root, disabled_json = sys.argv[1:4]
+sys.path.insert(0, wb_root)
+from compute.colab_runtime import resolve_colab_helpers
+from colab_cli.client import Client, Prod
+
+settings, credentials, _, _ = resolve_colab_helpers(replica_root)
+disabled = set(json.loads(disabled_json or '[]'))
+cfg_dir = Path(settings.CONFIG_DIR)
+accounts = []
+if cfg_dir.is_dir():
+    for f in sorted(cfg_dir.glob('token*.json')):
+        if f.name not in disabled:
+            accounts.append(f.name)
+
+runtimes = []
+errors = []
+for acc in accounts:
+    try:
+        _, sess = credentials(acc)
+        with sess:
+            cli = Client(Prod(), sess)
+            assignments = cli.list_assignments()
+            ccu_balance = None
+            try:
+                usage = cli.get_consumption_user_info()
+                bal = getattr(usage, 'paid_compute_units_balance', None)
+                if isinstance(bal, (int, float)):
+                    ccu_balance = round(float(bal), 2)
+            except Exception:
+                pass
+            for item in assignments:
+                ep = str(getattr(item, 'endpoint', '') or '').strip()
+                if not ep:
+                    continue
+                accel_obj = getattr(item, 'accelerator', None)
+                accel = getattr(accel_obj, 'name', None) or str(accel_obj or 'CPU').split('.')[-1]
+                if not accel or accel == 'NONE':
+                    accel = 'CPU'
+                proxy = getattr(item, 'runtime_proxy_info', None)
+                p_url = getattr(proxy, 'url', '') if proxy is not None else ''
+                rid = hashlib.sha256(p_url.rstrip('/').encode()).hexdigest() if p_url else ''
+                runtimes.append({
+                    'account': acc,
+                    'endpoint': ep,
+                    'runtime_id': rid,
+                    'accelerator': accel.upper(),
+                    'ccu_balance': ccu_balance,
+                })
+    except Exception as exc:
+        errors.append({'account': acc, 'error': type(exc).__name__})
+
+print(json.dumps({
+    'ok': True,
+    'accounts_scanned': accounts,
+    'runtimes': runtimes,
+    'errors': errors,
+}, ensure_ascii=False))
+"""
+
+
+_ACTION_SNIPPET = r"""
+import json, sys
+replica_root, wb_root, action, account, endpoint = sys.argv[1:6]
+sys.path.insert(0, wb_root)
+from compute.colab_runtime import resolve_colab_helpers
+from colab_cli.client import Client, Prod
+
+_, credentials, _, _ = resolve_colab_helpers(replica_root)
+_, sess = credentials(account)
+with sess:
+    cli = Client(Prod(), sess)
+    if action == 'unassign':
+        try:
+            cli.unassign(endpoint)
+            print(json.dumps({'ok': True, 'released': True, 'account': account, 'endpoint': endpoint}))
+        except Exception as exc:
+            print(json.dumps({'ok': False, 'released': False, 'account': account, 'endpoint': endpoint, 'reason': type(exc).__name__}))
+    elif action == 'keepalive':
+        url = f'https://colab.research.google.com/tun/m/{endpoint}/keep-alive/?authuser=0'
+        try:
+            r = sess.get(url, headers={'X-Colab-Tunnel': 'Google', 'X-Colab-Client-Agent': 'colab-cli'}, timeout=12)
+            out = {'ok': bool(r.ok), 'status': r.status_code, 'account': account, 'endpoint': endpoint}
+            if r.status_code in (401, 404):
+                out['gone'] = True
+            print(json.dumps(out))
+        except Exception as exc:
+            print(json.dumps({'ok': False, 'account': account, 'endpoint': endpoint, 'reason': type(exc).__name__}))
+    else:
+        print(json.dumps({'ok': False, 'reason': 'unknown_action'}))
+"""
+
+
+class ColabRuntimeRegistry:
+    """Manages external Colab runtime discovery, adoption, countdown leases, and automatic unassign."""
+
+    def __init__(
+        self,
+        config: dict,
+        root: Path | str | None = None,
+        *,
+        delivery=None,
+        broadcast=None,
+        runner_fn=None,
+        clock_fn=None,
+    ):
+        self.config = config
+        self.root = Path(root or config.get('workbench_root') or ROOT).resolve()
+        self.delivery = delivery
+        self.broadcast = broadcast or (lambda *a, **kw: None)
+        self._runner_fn = runner_fn
+        self._clock = clock_fn or time.time
+        self._lock = threading.RLock()
+        self._store_path = self.root / 'private' / 'colab-runtime-leases.json'
+        self._leases: dict[str, dict] = {}
+        self._alerts: list[dict] = []
+        self._scan_cache: dict | None = None
+        self._scan_ts: float = 0.0
+        self._last_tick_ts: float = 0.0
+        self._last_keepalive_ts: dict[str, float] = {}
+        self._load_store()
+
+    def _load_store(self) -> None:
+        if not self._store_path.is_file():
+            return
+        try:
+            data = json.loads(self._store_path.read_text(encoding='utf8'))
+            if isinstance(data, dict) and isinstance(data.get('leases'), dict):
+                self._leases = {
+                    str(ep): dict(val)
+                    for ep, val in data['leases'].items()
+                    if isinstance(val, dict) and ENDPOINT_RE.fullmatch(str(ep))
+                }
+        except Exception:
+            self._leases = {}
+
+    def _save_store_locked(self) -> None:
+        self._store_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(self._store_path, {'version': 1, 'leases': self._leases})
+        _chmod_private(self._store_path)
+
+    def _record_alert_locked(self, kind: str, message: str, **extra) -> dict:
+        entry = {
+            'ts': round(float(self._clock()), 2),
+            'kind': kind,
+            'message': message,
+            **extra,
+        }
+        self._alerts.insert(0, entry)
+        del self._alerts[20:]
+        return entry
+
+    def alerts_snapshot(self) -> list[dict]:
+        with self._lock:
+            return [dict(a) for a in self._alerts]
+
+    def _run_helper(self, mode: str, payload: dict) -> dict:
+        if callable(self._runner_fn):
+            return self._runner_fn(mode, payload)
+        venv_py, replica_root = compute_colab._replica_venv_python(self.config, root=ROOT)
+        if not venv_py:
+            raise Attention('未检测到 Colab 运行环境（缺少 colab-cli）。')
+        if mode == 'scan':
+            opts = compute_colab.colab_settings(self.config)
+            cmd = [
+                str(venv_py), '-B', '-X', 'utf8', '-c', _SCAN_ALL_SNIPPET,
+                str(replica_root), str(ROOT.resolve()),
+                json.dumps(opts.get('disabled_accounts') or []),
+            ]
+            timeout = 45
+        elif mode in {'unassign', 'keepalive'}:
+            cmd = [
+                str(venv_py), '-B', '-X', 'utf8', '-c', _ACTION_SNIPPET,
+                str(replica_root), str(ROOT.resolve()),
+                mode, str(payload.get('account') or ''), str(payload.get('endpoint') or ''),
+            ]
+            timeout = 25
+        else:
+            raise ValueError(f'Unknown Colab helper mode: {mode}')
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=_FLAGS)
+        lines = [ln.strip() for ln in (proc.stdout or '').splitlines() if ln.strip()]
+        if not lines:
+            err = (proc.stderr or '').strip()[:240]
+            raise Attention(f'Colab 运行时查询失败：{err or "无输出"}')
+        try:
+            return json.loads(lines[-1])
+        except ValueError as exc:
+            raise Attention(f'Colab 运行时返回格式异常：{lines[-1][:180]}') from exc
+
+    def _managed_endpoint_map(self) -> tuple[dict[str, str], dict[str, str]]:
+        ep_to_sid: dict[str, str] = {}
+        rid_to_sid: dict[str, str] = {}
+        if self.delivery is None:
+            return ep_to_sid, rid_to_sid
+        try:
+            svcs = self.delivery.services_snapshot()
+        except Exception:
+            return ep_to_sid, rid_to_sid
+        for sid, svc in (svcs or {}).items():
+            if not isinstance(svc, dict) or svc.get('status') != 'ready':
+                continue
+            if svc.get('machine') not in {'colab-a100', 'colab-t4'}:
+                continue
+            _, ep, rid, _ = compute_colab._resolve_colab_service_meta(self.config, svc)
+            if ep:
+                ep_to_sid[ep] = sid
+            if rid:
+                rid_to_sid[rid] = sid
+        return ep_to_sid, rid_to_sid
+
+    def _format_lease(self, lease: dict, now: float) -> dict:
+        expires_at = float(lease.get('expires_at') or 0.0)
+        last_act = float(lease.get('last_activity_at') or lease.get('created_at') or now)
+        idle_sec = int(lease.get('idle_release_sec') or 0)
+        remaining_sec = max(0.0, expires_at - now) if expires_at > 0 else None
+        idle_remaining = max(0.0, idle_sec - max(0.0, now - last_act)) if idle_sec > 0 else None
+        return {
+            'account': lease.get('account', ''),
+            'account_label': _account_label(lease.get('account', '')),
+            'endpoint': lease.get('endpoint', ''),
+            'accelerator': lease.get('accelerator', 'GPU'),
+            'label': lease.get('label', ''),
+            'owner_project': lease.get('owner_project', ''),
+            'created_at': round(float(lease.get('created_at') or now), 2),
+            'last_activity_at': round(last_act, 2),
+            'expires_at': round(expires_at, 2) if expires_at > 0 else None,
+            'remaining_sec': round(remaining_sec, 1) if remaining_sec is not None else None,
+            'idle_release_sec': idle_sec,
+            'idle_remaining_sec': round(idle_remaining, 1) if idle_remaining is not None else None,
+            'auto_unassign': bool(lease.get('auto_unassign', True)),
+        }
+
+    def leases_snapshot(self) -> list[dict]:
+        now = float(self._clock())
+        with self._lock:
+            return [self._format_lease(v, now) for v in self._leases.values()]
+
+    def list_runtimes(self, *, force: bool = False) -> dict:
+        now = float(self._clock())
+        with self._lock:
+            if not force and self._scan_cache is not None and (now - self._scan_ts) < 15.0:
+                raw = self._scan_cache
+            else:
+                raw = None
+        if raw is None:
+            raw = self._run_helper('scan', {})
+            with self._lock:
+                self._scan_cache = raw
+                self._scan_ts = float(self._clock())
+
+        now = float(self._clock())
+        ep_to_sid, rid_to_sid = self._managed_endpoint_map()
+        enriched = []
+        total_ccu_hr = 0.0
+        unmanaged_count = 0
+        burning_count = 0
+
+        with self._lock:
+            leases_copy = {k: dict(v) for k, v in self._leases.items()}
+
+        for item in raw.get('runtimes') or []:
+            ep = str(item.get('endpoint') or '').strip()
+            acc = str(item.get('account') or '').strip()
+            rid = str(item.get('runtime_id') or '').strip()
+            accel = str(item.get('accelerator') or 'CPU').upper()
+            sid = ep_to_sid.get(ep) or (rid_to_sid.get(rid) if rid else None)
+            managed = bool(sid)
+            lease_raw = leases_copy.get(ep)
+            adopted = lease_raw is not None
+            ccu_hr = ESTIMATED_CCU_PER_HOUR.get(accel, 2.0)
+            total_ccu_hr += ccu_hr
+            if not managed:
+                unmanaged_count += 1
+            burning_warning = bool((not managed) and (not adopted) and (accel in HIGH_BURN_ACCELS))
+            if burning_warning:
+                burning_count += 1
+            enriched.append({
+                'account': acc,
+                'account_label': _account_label(acc),
+                'endpoint': ep,
+                'runtime_id': rid,
+                'accelerator': accel,
+                'estimated_ccu_per_hour': ccu_hr,
+                'ccu_balance': item.get('ccu_balance'),
+                'managed_by_aetherhub': managed,
+                'service_id': sid,
+                'adopted': adopted,
+                'lease': self._format_lease(lease_raw, now) if lease_raw else None,
+                'burning_warning': burning_warning,
+            })
+
+        return {
+            'ok': True,
+            'checked_at': round(now, 2),
+            'accounts_scanned': list(raw.get('accounts_scanned') or []),
+            'errors': list(raw.get('errors') or []),
+            'total_runtimes': len(enriched),
+            'unmanaged_count': unmanaged_count,
+            'burning_count': burning_count,
+            'estimated_total_ccu_per_hour': round(total_ccu_hr, 2),
+            'runtimes': enriched,
+        }
+
+    def resolve_target_runtime(self, account: str = '', endpoint: str = '', *, force_scan: bool = False) -> dict:
+        norm_acc = _normalize_optional_account(account)
+        clean_ep = _validate_endpoint(endpoint) if str(endpoint or '').strip() else ''
+
+        scan = self.list_runtimes(force=force_scan)
+        runtimes = scan.get('runtimes') or []
+        if not runtimes and not force_scan:
+            scan = self.list_runtimes(force=True)
+            runtimes = scan.get('runtimes') or []
+
+        matches = []
+        for rt in runtimes:
+            if norm_acc and rt['account'] != norm_acc:
+                continue
+            if clean_ep and rt['endpoint'] != clean_ep:
+                continue
+            matches.append(rt)
+
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) == 0:
+            # If user explicitly supplied both account + endpoint and scan had transient error, fail clearly.
+            hint = f'（账号 {norm_acc or "任意"} / endpoint {clean_ep or "任意"}）'
+            raise Attention(f'未找到在线的 Colab 运行时{hint}。请先在浏览器开启 Colab 或确认该 Google 账号已绑定至 AetherHub。')
+
+        # Prefer adopted runtime if exactly one of the matches is adopted and caller didn't specify endpoint
+        if not clean_ep:
+            adopted_matches = [rt for rt in matches if rt.get('adopted')]
+            if len(adopted_matches) == 1:
+                return adopted_matches[0]
+        choices = ', '.join(f"{m['account_label']}:{m['accelerator']}({m['endpoint']})" for m in matches[:6])
+        raise Attention(f'检测到多个在线 Colab 运行时，请指定 account 或 endpoint：{choices}')
+
+    def adopt_runtime(
+        self,
+        *,
+        account: str = '',
+        endpoint: str = '',
+        label: str = '',
+        owner_project: str = '',
+        reserve_minutes: float = 0,
+        idle_release_sec: int | None = None,
+        auto_unassign: bool = True,
+    ) -> dict:
+        rt = self.resolve_target_runtime(account, endpoint, force_scan=True)
+        now = float(self._clock())
+        opts = compute_colab.colab_settings(self.config)
+        default_idle = int(opts.get('idle_release_sec', 3600))
+        if idle_release_sec is None:
+            eff_idle = default_idle
+        else:
+            eff_idle = max(0, min(int(idle_release_sec), 86400))
+
+        reserve_min = max(0.0, min(float(reserve_minutes or 0.0), 720.0))
+        ep = rt['endpoint']
+        acc = rt['account']
+
+        with self._lock:
+            existing = self._leases.get(ep) or {}
+            created_at = float(existing.get('created_at') or now)
+            expires_at = (now + reserve_min * 60.0) if reserve_min > 0 else float(existing.get('expires_at') or 0.0)
+            lease = {
+                'account': acc,
+                'endpoint': ep,
+                'runtime_id': rt.get('runtime_id', ''),
+                'accelerator': rt.get('accelerator', 'GPU'),
+                'label': str(label or existing.get('label') or f"Colab {rt.get('accelerator', 'GPU')}").strip()[:80],
+                'owner_project': str(owner_project or existing.get('owner_project') or '').strip()[:80],
+                'created_at': created_at,
+                'last_activity_at': now,
+                'expires_at': expires_at,
+                'idle_release_sec': eff_idle,
+                'auto_unassign': bool(auto_unassign),
+            }
+            self._leases[ep] = lease
+            self._save_store_locked()
+            formatted = self._format_lease(lease, now)
+
+        # Warm keep-alive immediately so Colab stays awake during the reservation
+        ka = {}
+        try:
+            ka = self._run_helper('keepalive', {'account': acc, 'endpoint': ep})
+            with self._lock:
+                self._last_keepalive_ts[ep] = now
+        except Exception:
+            ka = {'ok': False}
+
+        self.broadcast('state')
+        return {
+            'ok': True,
+            'adopted': True,
+            'runtime': rt,
+            'lease': formatted,
+            'keepalive': ka,
+        }
+
+    def touch_activity(
+        self,
+        endpoint: str,
+        *,
+        extend_minutes: float | None = None,
+        owner_project: str | None = None,
+    ) -> dict | None:
+        clean_ep = str(endpoint or '').strip()
+        if not clean_ep:
+            return None
+        now = float(self._clock())
+        with self._lock:
+            lease = self._leases.get(clean_ep)
+            if not lease:
+                return None
+            lease['last_activity_at'] = now
+            if extend_minutes is not None and float(extend_minutes) > 0:
+                mins = min(float(extend_minutes), 720.0)
+                lease['expires_at'] = now + mins * 60.0
+            if owner_project is not None and str(owner_project).strip():
+                lease['owner_project'] = str(owner_project).strip()[:80]
+            self._save_store_locked()
+            return self._format_lease(lease, now)
+
+    def unassign_runtime(
+        self,
+        *,
+        account: str = '',
+        endpoint: str = '',
+        reason: str = 'manual',
+    ) -> dict:
+        norm_acc = _normalize_optional_account(account)
+        clean_ep = _validate_endpoint(endpoint) if str(endpoint or '').strip() else ''
+
+        # Allow direct unassign using cached lease metadata when endpoint is already leased
+        lease_hit = None
+        if clean_ep:
+            with self._lock:
+                lease_hit = dict(self._leases[clean_ep]) if clean_ep in self._leases else None
+
+        accel = 'GPU'
+        if lease_hit and (not norm_acc or norm_acc == lease_hit.get('account')):
+            target_acc = lease_hit['account']
+            target_ep = clean_ep
+            accel = str(lease_hit.get('accelerator') or 'GPU')
+        elif norm_acc and clean_ep:
+            target_acc = norm_acc
+            target_ep = clean_ep
+        else:
+            rt = self.resolve_target_runtime(norm_acc, clean_ep, force_scan=True)
+            target_acc = rt['account']
+            target_ep = rt['endpoint']
+            accel = str(rt.get('accelerator') or 'GPU')
+
+        res = self._run_helper('unassign', {'account': target_acc, 'endpoint': target_ep})
+        released = bool(res.get('released'))
+
+        # Clean up local lease & managed service entry if released
+        if released:
+            with self._lock:
+                self._leases.pop(target_ep, None)
+                self._last_keepalive_ts.pop(target_ep, None)
+                self._scan_cache = None
+                self._save_store_locked()
+                ccu_hr = ESTIMATED_CCU_PER_HOUR.get(accel.upper(), 2.0)
+                self._record_alert_locked(
+                    'colab_runtime_unassigned',
+                    f'已自动释放 Colab {accel} 运行时（{target_ep}，原因：{reason}，节省约 {ccu_hr} CU/hr）。'
+                    if reason != 'manual'
+                    else f'已手动释放 Colab {accel} 运行时（{target_ep}，停止计费）。',
+                    account=target_acc,
+                    endpoint=target_ep,
+                    accelerator=accel,
+                    reason=reason,
+                )
+            if self.delivery is not None:
+                ep_to_sid, _ = self._managed_endpoint_map()
+                sid = ep_to_sid.get(target_ep)
+                if sid:
+                    try:
+                        self.delivery.dismiss_service(sid)
+                    except Exception:
+                        pass
+            self.broadcast('state')
+
+        return {
+            'ok': bool(res.get('ok')),
+            'released': released,
+            'account': target_acc,
+            'account_label': _account_label(target_acc),
+            'endpoint': target_ep,
+            'accelerator': accel,
+            'reason': reason if released else (res.get('reason') or 'unassign_failed'),
+        }
+
+    def tick_leases(
+        self,
+        *,
+        active_task_endpoints: set[str] | frozenset[str] = frozenset(),
+        min_tick_interval_sec: float = 20.0,
+        keepalive_interval_sec: float = 240.0,
+    ) -> list[dict]:
+        """Enforce countdown reservation expiry, idle auto-unassign, and keep-alive on adopted runtimes."""
+        now = float(self._clock())
+        with self._lock:
+            if not self._leases:
+                return []
+            if min_tick_interval_sec > 0 and (now - self._last_tick_ts) < min_tick_interval_sec:
+                return []
+            self._last_tick_ts = now
+            snapshot = [(ep, dict(lease)) for ep, lease in self._leases.items()]
+
+        actions: list[dict] = []
+        active_set = set(active_task_endpoints or ())
+        for ep, lease in snapshot:
+            acc = lease.get('account', '')
+            if not acc:
+                continue
+            if ep in active_set:
+                # Never reap while a detached cloud task is actively running on this runtime
+                self.touch_activity(ep)
+                last_ka = self._last_keepalive_ts.get(ep, 0.0)
+                if (now - last_ka) >= keepalive_interval_sec:
+                    try:
+                        ka = self._run_helper('keepalive', {'account': acc, 'endpoint': ep})
+                        self._last_keepalive_ts[ep] = now
+                        actions.append({'endpoint': ep, 'action': 'keepalive_active_task', **ka})
+                    except Exception as exc:
+                        actions.append({'endpoint': ep, 'action': 'keepalive_error', 'reason': type(exc).__name__})
+                continue
+
+            expires_at = float(lease.get('expires_at') or 0.0)
+            last_act = float(lease.get('last_activity_at') or lease.get('created_at') or now)
+            idle_sec = int(lease.get('idle_release_sec') or 0)
+            auto_unassign = bool(lease.get('auto_unassign', True))
+
+            if auto_unassign and expires_at > 0 and now >= expires_at:
+                res = self.unassign_runtime(account=acc, endpoint=ep, reason='reservation_expired')
+                actions.append({'endpoint': ep, 'action': 'auto_unassign_reservation_expired', **res})
+                continue
+
+            if auto_unassign and idle_sec > 0 and (now - last_act) >= idle_sec:
+                res = self.unassign_runtime(account=acc, endpoint=ep, reason='idle_timeout')
+                actions.append({'endpoint': ep, 'action': 'auto_unassign_idle_timeout', **res})
+                continue
+
+            # Keep reserved/adopted runtime warm so Colab doesn't drop it before handoff
+            last_ka = self._last_keepalive_ts.get(ep, 0.0)
+            if (now - last_ka) >= keepalive_interval_sec:
+                try:
+                    ka = self._run_helper('keepalive', {'account': acc, 'endpoint': ep})
+                    self._last_keepalive_ts[ep] = now
+                    if ka.get('gone'):
+                        with self._lock:
+                            self._leases.pop(ep, None)
+                            self._save_store_locked()
+                        self.broadcast('state')
+                        actions.append({'endpoint': ep, 'action': 'pruned_gone', **ka})
+                    else:
+                        actions.append({'endpoint': ep, 'action': 'keepalive_reserved', **ka})
+                except Exception as exc:
+                    actions.append({'endpoint': ep, 'action': 'keepalive_error', 'reason': type(exc).__name__})
+        return actions

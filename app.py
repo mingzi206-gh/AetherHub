@@ -17,6 +17,8 @@ from compute import colab as compute_colab
 from compute import local as compute_local
 from compute import radeon_apps as compute_radeon_apps
 from compute.bridge_manager import BridgeManager, get_active_bridge_manager, set_active_bridge_manager
+from compute.cloud_tasks import CloudTaskManager
+from compute.colab_runtimes import ColabRuntimeRegistry
 from compute.radeon_reconciler import RadeonReconciler
 import compute_status
 import engines
@@ -35,6 +37,8 @@ ROOT = Path(__file__).resolve().parent
 HTTP_CLIENT_KEY = web.AppKey('http', ClientSession)
 BRIDGE_MANAGER_KEY = web.AppKey('bridge_manager', BridgeManager)
 RECONCILER_KEY = web.AppKey('reconciler', RadeonReconciler)
+COLAB_REGISTRY_KEY = web.AppKey('colab_registry', ColabRuntimeRegistry)
+CLOUD_TASKS_KEY = web.AppKey('cloud_tasks', CloudTaskManager)
 
 
 def _save_config_file(manager, config):
@@ -229,6 +233,10 @@ def create_app(config=None, jobs=None):
     )
     app[BRIDGE_MANAGER_KEY] = bridge_mgr
     app[RECONCILER_KEY] = reconciler
+    colab_registry = ColabRuntimeRegistry(config, root=manager.root, delivery=delivery, broadcast=broadcast)
+    cloud_tasks = CloudTaskManager(config, root=manager.root, colab_registry=colab_registry, delivery=delivery, broadcast=broadcast)
+    app[COLAB_REGISTRY_KEY] = colab_registry
+    app[CLOUD_TASKS_KEY] = cloud_tasks
 
     async def refresh_local(force=False):
         if force or local_cache['snapshot'] is None or time.monotonic() - local_cache['checked_at'] > 45:
@@ -279,6 +287,10 @@ def create_app(config=None, jobs=None):
                         metrics_snapshot=metrics.snapshot(),
                         health_services=services,
                         delivery=delivery,
+                    )
+                    await asyncio.to_thread(
+                        colab_registry.tick_leases,
+                        active_task_endpoints=cloud_tasks.active_colab_endpoints(),
                     )
                     await refresh_local(force=False)
                     broadcast('health')
@@ -341,7 +353,9 @@ def create_app(config=None, jobs=None):
             'engines': engines.list_engines(),
             'release': delivery.snapshot(),
             'health': health,
-            'alerts': reconciler.alerts_snapshot(),
+            'alerts': (reconciler.alerts_snapshot() + colab_registry.alerts_snapshot())[:25],
+            'colab_leases': colab_registry.leases_snapshot(),
+            'cloud_tasks': cloud_tasks.list_tasks(limit=15),
             'jobs': manager.recent(),
             'latest_job': manager.latest(),
             'catalog': catalog_data,
@@ -421,6 +435,8 @@ def create_app(config=None, jobs=None):
         save_config=_save_config_file,
         metrics=metrics,
         guardian=guardian,
+        colab_registry=colab_registry,
+        cloud_tasks=cloud_tasks,
     )
     register_all_routes(app, ctx)
 
