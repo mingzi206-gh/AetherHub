@@ -88,46 +88,25 @@ docker compose up -d --build
 1. 点击右上角 **+ Deploy Model（部署模型）**，选择模型或粘贴 Hugging Face / 魔搭链接，点击 **立即部署**。
 2. 服务就绪后点击 **Keys & Routing（密钥与路由）** 复制密钥（`sk-ah-...`）与模型 ID，即可接入任意客户端：
 
-**Claude Code**（原生兼容 Anthropic `/v1/messages`）
+**Claude Code**（一行启动，免手抄环境变量）
 ```bash
-export ANTHROPIC_BASE_URL="http://127.0.0.1:18090"
-export ANTHROPIC_AUTH_TOKEN="sk-ah-your-gateway-key"
-export ANTHROPIC_MODEL="your-model-id"
-export ANTHROPIC_SMALL_FAST_MODEL="your-model-id"
-claude
+aetherhub run claude
 ```
 
-**OpenAI Codex CLI**（`~/.codex/config.toml`，原生兼容 `/v1/responses`）
-```toml
-model_provider = "aetherhub"
-model = "your-model-id"
-
-[model_providers.aetherhub]
-name = "AetherHub"
-base_url = "http://127.0.0.1:18090/v1"
-env_key = "AETHERHUB_API_KEY"
-wire_api = "responses"
+**OpenAI Codex CLI**（一行启动，免手改 `config.toml`）
+```bash
+aetherhub run codex
 ```
 
 **Cursor / Cline / Roo Code / Cherry Studio / Open WebUI**
 - **接口类型**：OpenAI Compatible · **Base URL**：`http://127.0.0.1:18090/v1` · **API Key**：`sk-ah-...`
 
-**让 AI Agent 通过 MCP 自动帮你调度免费云卡**
+**一键接入 Antigravity / Claude Code / Codex / Cursor（MCP + Skill）**
 ```bash
-# Claude Code 一行注册
-claude mcp add aetherhub -- aetherhub-mcp --url "http://127.0.0.1:18090"
+# 自动写入 MCP 配置、跨 Agent SKILL.md 以及 Antigravity 原生插件
+aetherhub agent install all
 ```
-```json
-{
-  "mcpServers": {
-    "aetherhub": {
-      "command": "aetherhub-mcp",
-      "args": ["--url", "http://127.0.0.1:18090"]
-    }
-  }
-}
-```
-<sub>支持 Claude Code、Codex CLI、Cursor 与 Meta Muse；付费云卡默认加锁拦截，须经你明确确认才会启用。</sub>
+<sub>支持 Antigravity、Claude Code、Codex CLI、Cursor 与 Meta Muse；首次调用自动拉起后台网关，付费云卡默认加锁拦截。</sub>
 
 ---
 
@@ -179,12 +158,14 @@ claude mcp add aetherhub -- aetherhub-mcp --url "http://127.0.0.1:18090"
 | `aetherhub status` / `aetherhub stop` | 查看运行状态 / 停止后台服务 |
 | `aetherhub doctor` | 一键自检环境、云平台登录态并输出 MCP 配置片段 |
 | `aetherhub auth <modelscope\|radeon\|colab\|kaggle>` | 4 大云平台免 F12 官方登录 |
+| `aetherhub agent install <antigravity\|claude\|codex\|cursor\|all>` | 自动注册本地 MCP、跨 Agent `SKILL.md` 与 Antigravity 插件 |
+| `aetherhub run <claude\|codex> [--model <id>]` | 零配置直连已部署模型启动 Claude Code 或 Codex CLI |
 | `aetherhub pair` / `sync-export` / `sync-import` | 桌面端与无头 Linux / Meta Muse 之间加密同步登录态 |
 
 </details>
 
 <details>
-<summary><b>MCP 工具列表与安全边界（8 个工具）</b></summary>
+<summary><b>MCP 工具列表与安全边界（10 个工具）</b></summary>
 
 | 工具名 | 作用 |
 | :--- | :--- |
@@ -195,6 +176,8 @@ claude mcp add aetherhub -- aetherhub-mcp --url "http://127.0.0.1:18090"
 | `aetherhub_deploy` | 异步提交模型部署（付费节点默认拦截，须用户确认后传 `allow_paid=true`） |
 | `aetherhub_job_status` | 查询部署任务阶段进度与实时日志 |
 | `aetherhub_test_tools` | 执行 2 秒标准 Tool Calling 体检，验证模型是否适合接编程 Agent |
+| `aetherhub_infer` | 直接把文本/代码/总结子任务外包给已部署的云端或本机模型（不暴露密钥） |
+| `aetherhub_auth_flow` | 通过官方免 F12 设备链接或 OAuth 发起登录，绝不在对话中接触明文凭据 |
 | `aetherhub_stop_service` | 停止运行中服务并自动释放云卡停扣费 |
 
 **内置安全护栏**：仅限本机回环地址（`127.0.0.1` / `localhost`）、付费卡默认拦截、全部返回值自动脱敏（不回显密钥与 Cookie）。

@@ -88,46 +88,25 @@ docker compose up -d --build
 1. Click **+ Deploy Model**, pick a preset or paste any Hugging Face / ModelScope link, and click **Deploy Now**.
 2. Once ready, click **Keys & Routing** to copy your API key (`sk-ah-...`) and model ID, then plug it into your favorite tool:
 
-**Claude Code** (native Anthropic `/v1/messages`)
+**Claude Code** (one command — zero env-var copy-paste)
 ```bash
-export ANTHROPIC_BASE_URL="http://127.0.0.1:18090"
-export ANTHROPIC_AUTH_TOKEN="sk-ah-your-gateway-key"
-export ANTHROPIC_MODEL="your-model-id"
-export ANTHROPIC_SMALL_FAST_MODEL="your-model-id"
-claude
+aetherhub run claude
 ```
 
-**OpenAI Codex CLI** (`~/.codex/config.toml`, native `/v1/responses`)
-```toml
-model_provider = "aetherhub"
-model = "your-model-id"
-
-[model_providers.aetherhub]
-name = "AetherHub"
-base_url = "http://127.0.0.1:18090/v1"
-env_key = "AETHERHUB_API_KEY"
-wire_api = "responses"
+**OpenAI Codex CLI** (one command — zero `config.toml` editing)
+```bash
+aetherhub run codex
 ```
 
 **Cursor / Cline / Roo Code / Cherry Studio / Open WebUI**
 - **API Type**: OpenAI Compatible · **Base URL**: `http://127.0.0.1:18090/v1` · **API Key**: `sk-ah-...`
 
-**Let AI Agents Manage Your GPUs Automatically (MCP)**
+**Auto-Connect MCP + Skill to Antigravity / Claude Code / Codex / Cursor**
 ```bash
-# Claude Code one-liner
-claude mcp add aetherhub -- aetherhub-mcp --url "http://127.0.0.1:18090"
+# Registers local MCP server + cross-agent SKILL.md (and Antigravity plugin) in one command
+aetherhub agent install all
 ```
-```json
-{
-  "mcpServers": {
-    "aetherhub": {
-      "command": "aetherhub-mcp",
-      "args": ["--url", "http://127.0.0.1:18090"]
-    }
-  }
-}
-```
-<sub>Works with Claude Code, Codex CLI, Cursor, and Meta Muse. Paid GPUs are blocked by default unless you explicitly confirm.</sub>
+<sub>Works with Antigravity, Claude Code, Codex CLI, Cursor, and Meta Muse. Auto-starts AetherHub on demand; paid GPUs are blocked by default unless you explicitly confirm.</sub>
 
 ---
 
@@ -179,12 +158,14 @@ claude mcp add aetherhub -- aetherhub-mcp --url "http://127.0.0.1:18090"
 | `aetherhub status` / `aetherhub stop` | Check running status / stop background daemon |
 | `aetherhub doctor` | Check environment, cloud auth status, and print ready-to-paste MCP config |
 | `aetherhub auth <modelscope\|radeon\|colab\|kaggle>` | Sign in to cloud GPU providers without browser DevTools |
+| `aetherhub agent install <antigravity\|claude\|codex\|cursor\|all>` | Install local MCP server, cross-agent `SKILL.md`, and Antigravity plugin automatically |
+| `aetherhub run <claude\|codex> [--model <id>]` | Launch Claude Code or Codex CLI against your deployed model with zero manual config |
 | `aetherhub pair` / `sync-export` / `sync-import` | Sync credentials securely between desktop and headless Linux / Meta Muse |
 
 </details>
 
 <details>
-<summary><b>MCP Tools & Safety Guardrails (8 Tools)</b></summary>
+<summary><b>MCP Tools & Safety Guardrails (10 Tools)</b></summary>
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -195,6 +176,8 @@ claude mcp add aetherhub -- aetherhub-mcp --url "http://127.0.0.1:18090"
 | `aetherhub_deploy` | Deploy a model asynchronously *(paid GPUs blocked unless `allow_paid=true`)* |
 | `aetherhub_job_status` | Poll deployment progress and live logs |
 | `aetherhub_test_tools` | Run a 2-second Tool Calling health check before connecting coding agents |
+| `aetherhub_infer` | Offload a text/coding/summarization subtask directly to a live deployed model |
+| `aetherhub_auth_flow` | Run official zero-F12 device-link or OAuth sign-in flows safely without secrets in chat |
 | `aetherhub_stop_service` | Stop a running service and release its cloud GPU to prevent idle billing |
 
 **Built-in safety**: Loopback-only target lock (`127.0.0.1` / `localhost`), paid-GPU confirmation guardrail, and automatic secret redaction on every tool response.

@@ -1801,11 +1801,12 @@ def main(argv=None):
     parser.add_argument(
         'command',
         nargs='?',
-        choices=['up', 'desktop', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import'],
+        choices=['up', 'desktop', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import', 'agent', 'run'],
         default='up',
-        help='子命令：up/desktop（智能启动）、serve（无头网关）、open（浏览器）、doctor（自检）、auth/pair/sync-export/sync-import/login/status/stop',
+        help='Subcommand: up/desktop, serve, open, doctor, auth, pair, sync-export/sync-import, agent, run, status, stop',
     )
-    parser.add_argument('target', nargs='?', default='', help='子命令目标（auth: modelscope/radeon/colab/kaggle；login: modelscope/radeon；sync-import: 文件路径）')
+    parser.add_argument('target', nargs='?', default='', help='Target (auth: modelscope/radeon/colab/kaggle; agent: install/uninstall/status; run: claude/codex)')
+    parser.add_argument('extra', nargs='*', help='Extra positional arguments (e.g. `agent install antigravity` or `run claude -- --help`)')
     parser.add_argument('--home', type=str, default=None, help='数据目录路径（默认：wheel 安装用 ~/.aetherhub，源码/便携包用当前目录）')
     parser.add_argument('--headless', action='store_true', help='仅启动 API 与 /v1 网关，不打开窗口')
     parser.add_argument('--no-open', action='store_true', help='启动服务但不自动打开桌面窗口或浏览器')
@@ -1849,7 +1850,13 @@ def main(argv=None):
     parser.add_argument('--push', type=str, default='', help='pair 模式：将本机凭证推送到指定一次性配对码（PAIR_ID:CODE）')
     parser.add_argument('--pair-id', type=str, default='', help='pair 模式：可选配对会话 ID')
     parser.add_argument('--remote-url', type=str, default='', help='pair 模式：目标 AetherHub 服务地址')
-    args = parser.parse_args(argv)
+    parser.add_argument('--model', type=str, default='', help='run 模式：指定模型 ID 或别名（留空自动选首个在线模型）')
+    parser.add_argument('--fast-model', type=str, default='', help='run claude 模式：指定轻量快速模型 ID')
+    parser.add_argument('--skip-tool-check', action='store_true', help='run 模式：跳过 2 秒 Tool Calling 启动前体检')
+    parser.add_argument('--dry-run', action='store_true', help='run 模式：仅打印脱敏启动参数，不实际拉起进程')
+    args, unknown_extra = parser.parse_known_args(argv)
+    if unknown_extra and args.command != 'run':
+        parser.error(f"unrecognized arguments: {' '.join(unknown_extra)}")
 
     if args.home:
         os.environ['AETHERHUB_HOME'] = str(Path(args.home).expanduser())
@@ -1881,6 +1888,46 @@ def main(argv=None):
         return _cli_sync_export(config, args, data_dir)
     if args.command == 'sync-import':
         return _cli_sync_import(config, args.target, args, data_dir)
+    if args.command == 'agent':
+        import agent_bridge
+        sub = (args.target or 'status').strip().lower()
+        host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else config.get('host', '127.0.0.1')
+        base_url = f"http://{host}:{int(config.get('port', 18090))}"
+        which_target = (args.extra[0] if args.extra else 'all').strip().lower()
+        if sub == 'install':
+            res = agent_bridge.install_agent(which_target, url=base_url)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if sub == 'uninstall':
+            res = agent_bridge.uninstall_agent(which_target)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if sub == 'status':
+            res = agent_bridge.agent_status()
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        print('Usage: aetherhub agent <install|uninstall|status> [antigravity|claude|codex|cursor|skills|all]', file=sys.stderr)
+        return 2
+    if args.command == 'run':
+        import agent_bridge
+        host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else config.get('host', '127.0.0.1')
+        base_url = f"http://{host}:{int(config.get('port', 18090))}"
+        pass_args = list(args.extra or []) + list(unknown_extra or [])
+        if pass_args and pass_args[0] == '--':
+            pass_args = pass_args[1:]
+        try:
+            return agent_bridge.run_coding_agent(
+                args.target,
+                url=base_url,
+                model=args.model,
+                fast_model=args.fast_model,
+                extra_args=pass_args,
+                skip_tool_check=args.skip_tool_check,
+                dry_run=args.dry_run,
+            )
+        except Exception as exc:
+            print(f'[AetherHub] {exc}', file=sys.stderr)
+            return 1
 
     no_linux_display = os.name != 'nt' and sys.platform != 'darwin' and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
     headless = args.headless or args.no_open or args.command == 'serve' or (args.command in {'up', 'desktop'} and no_linux_display)

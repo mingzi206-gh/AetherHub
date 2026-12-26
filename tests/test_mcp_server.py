@@ -81,24 +81,40 @@ class McpIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         async def mock_chat(request):
             body = await request.json()
+            if body.get('tools'):
+                return web.json_response({
+                    'id': 'chatcmpl-mcp',
+                    'object': 'chat.completion',
+                    'model': body.get('model'),
+                    'choices': [{
+                        'index': 0,
+                        'finish_reason': 'tool_calls',
+                        'message': {
+                            'role': 'assistant',
+                            'content': '',
+                            'tool_calls': [{
+                                'id': 'call_1',
+                                'type': 'function',
+                                'function': {'name': 'get_weather', 'arguments': '{"city":"Beijing"}'},
+                            }],
+                        },
+                    }],
+                    'usage': {'prompt_tokens': 20, 'completion_tokens': 8},
+                })
             return web.json_response({
-                'id': 'chatcmpl-mcp',
+                'id': 'chatcmpl-infer',
                 'object': 'chat.completion',
                 'model': body.get('model'),
                 'choices': [{
                     'index': 0,
-                    'finish_reason': 'tool_calls',
+                    'finish_reason': 'stop',
                     'message': {
                         'role': 'assistant',
-                        'content': '',
-                        'tool_calls': [{
-                            'id': 'call_1',
-                            'type': 'function',
-                            'function': {'name': 'get_weather', 'arguments': '{"city":"Beijing"}'},
-                        }],
+                        'content': 'Offloaded summary ok.',
+                        'reasoning_content': 'checked quickly',
                     },
                 }],
-                'usage': {'prompt_tokens': 20, 'completion_tokens': 8},
+                'usage': {'prompt_tokens': 14, 'completion_tokens': 6},
             })
 
         up_app = web.Application()
@@ -207,9 +223,11 @@ class McpIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m['id'] for m in lines], [1, 2, 3, 4])
         self.assertEqual(lines[0]['result']['serverInfo']['name'], 'aetherhub')
         tool_names = [t['name'] for t in lines[2]['result']['tools']]
-        self.assertEqual(len(tool_names), 8)
+        self.assertEqual(len(tool_names), 10)
         self.assertIn('aetherhub_deploy', tool_names)
         self.assertIn('aetherhub_inspect_and_plan', tool_names)
+        self.assertIn('aetherhub_infer', tool_names)
+        self.assertIn('aetherhub_auth_flow', tool_names)
 
         status_text = lines[3]['result']['content'][0]['text']
         self.assertNotIn('mcp-secret-must-never-leak', status_text)
@@ -253,6 +271,55 @@ class McpIntegrationTests(unittest.IsolatedAsyncioTestCase):
         jobs_out, is_err = await self._call_tool('aetherhub_job_status', {'limit': 3})
         self.assertFalse(is_err)
         self.assertIn('jobs', jobs_out)
+
+    async def test_infer_tool_and_auth_flow_with_zero_secret_leakage(self):
+        # Offload inference to live model through local /v1 gateway without exposing gateway key
+        infer_out, is_err = await self._call_tool('aetherhub_infer', {
+            'prompt': 'Summarize the test log.',
+            'system': 'Be concise.',
+            'max_tokens': 256,
+        })
+        self.assertFalse(is_err, msg=f'infer failed: {infer_out}')
+        self.assertEqual(infer_out['content'], 'Offloaded summary ok.')
+        self.assertEqual(infer_out['reasoning'], 'checked quickly')
+        serialized = json.dumps(infer_out)
+        self.assertNotIn('mcp-secret-must-never-leak', serialized)
+        self.assertNotIn('up-secret-key', serialized)
+
+        # Safe CLI guidance for ModelScope / Kaggle (no raw secrets accepted over chat)
+        ms_auth, is_err = await self._call_tool('aetherhub_auth_flow', {'provider': 'modelscope'})
+        self.assertFalse(is_err)
+        self.assertEqual(ms_auth['action'], 'cli_required')
+        self.assertIn('--token-stdin', ms_auth['command'])
+
+        kg_auth, is_err = await self._call_tool('aetherhub_auth_flow', {'provider': 'kaggle'})
+        self.assertFalse(is_err)
+        self.assertEqual(kg_auth['action'], 'cli_required')
+        self.assertIn('aetherhub auth kaggle', kg_auth['command'])
+
+    async def test_client_auto_start_retries_once_on_connection_refused(self):
+        import socket
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            unused_port = s.getsockname()[1]
+
+        spawn_calls = []
+
+        def fake_spawn():
+            spawn_calls.append(True)
+            # Re-point client to our already-running test server after "spawning"
+            auto_client.base_url = f'http://127.0.0.1:{self.port}'
+            return True
+
+        auto_client = mcp_server.AetherHubClient(
+            f'http://127.0.0.1:{unused_port}',
+            timeout=10.0,
+            auto_start=True,
+            spawn_daemon_fn=fake_spawn,
+        )
+        state = await asyncio.to_thread(auto_client.get, '/api/state')
+        self.assertEqual(len(spawn_calls), 1)
+        self.assertEqual(state['app'], 'aetherhub')
 
 
 if __name__ == '__main__':

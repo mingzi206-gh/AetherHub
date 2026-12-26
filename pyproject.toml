@@ -67,6 +67,7 @@ aetherhub-mcp = "mcp_server:main"
 include-package-data = true
 py-modules = [
   "aetherhub_paths",
+  "agent_bridge",
   "app",
   "bootstrap",
   "client_model_ids",
@@ -106,5 +107,5 @@ py-modules = [
 include = ["aetherhub_assets*", "compute*", "engines*", "routes*", "services*", "recipes*"]
 
 [tool.setuptools.package-data]
-aetherhub_assets = ["bundle/*", "bundle/**/*"]
+aetherhub_assets = ["bundle/*", "bundle/**/*", "skill/*", "skill/**/*"]
 recipes = ["*.json", "*.py", "**/*.json", "**/*.py"]

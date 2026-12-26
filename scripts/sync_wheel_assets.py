@@ -54,6 +54,14 @@ def sync(clean_only: bool = False) -> Path:
             )
             copied_files += sum(1 for p in dst_dir.rglob('*') if p.is_file())
 
+    # Also bundle the cross-agent SKILL.md inside bundle/skill/ for uniform asset_path lookup
+    skill_src = ROOT / 'aetherhub_assets' / 'skill' / 'SKILL.md'
+    if skill_src.is_file():
+        skill_dst = BUNDLE / 'skill' / 'SKILL.md'
+        skill_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(skill_src, skill_dst)
+        copied_files += 1
+
     # Safety check: never bundle secrets or local runtime state
     for forbidden in ('private', 'logs', 'config.json', '.env'):
         if (BUNDLE / forbidden).exists():

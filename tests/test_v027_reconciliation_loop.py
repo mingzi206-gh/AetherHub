@@ -1189,13 +1189,27 @@ class McpStatusAdditiveAlertsTests(unittest.IsolatedAsyncioTestCase):
             os.environ['AETHERHUB_PAUSE_STATUS_PROBES'] = self._prev_pause
         self._tmp.cleanup()
 
-    async def test_mcp_keeps_exact_8_tools_and_exposes_additive_alerts_and_unhealthy_services(self):
+    async def test_mcp_keeps_core_tools_and_exposes_additive_alerts_and_unhealthy_services(self):
         list_resp = await asyncio.to_thread(
             self.server.handle_message,
             {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
         )
         tools = list_resp['result']['tools']
-        self.assertEqual(len(tools), 8)
+        tool_names = {t['name'] for t in tools}
+        self.assertEqual(len(tools), 10)
+        for core_tool in (
+            'aetherhub_status',
+            'aetherhub_compute_status',
+            'aetherhub_list_models',
+            'aetherhub_inspect_and_plan',
+            'aetherhub_deploy',
+            'aetherhub_job_status',
+            'aetherhub_stop_service',
+            'aetherhub_test_tools',
+            'aetherhub_infer',
+            'aetherhub_auth_flow',
+        ):
+            self.assertIn(core_tool, tool_names)
 
         # Call aetherhub_status against real /api/state
         status_resp = await asyncio.to_thread(

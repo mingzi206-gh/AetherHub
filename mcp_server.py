@@ -10,20 +10,22 @@ import argparse
 import io
 import json
 import os
+from pathlib import Path
 import re
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 SERVER_NAME = 'aetherhub'
-SERVER_VERSION = '2.1.0'
+SERVER_VERSION = '2.2.0'
 DEFAULT_PROTOCOL_VERSION = '2024-11-05'
 PAID_MACHINES = frozenset({'colab-a100'})
 MANUAL_BOOT_URLS = {
     'modelscope-nvidia': 'https://www.modelscope.cn/my/mynotebook',
     'modelscope-amd': 'https://www.modelscope.cn/my/mynotebook',
-    'radeon': 'https://developer.amd.com.cn/radeon/',
 }
 
 _SENSITIVE_KEY_RE = re.compile(
@@ -64,32 +66,100 @@ def validate_loopback_url(raw_url: str) -> str:
 class AetherHubClient:
     """Thin stdlib HTTP client for AetherHub's loopback control-plane API."""
 
-    def __init__(self, base_url: str = 'http://127.0.0.1:18090', *, timeout: float = 45.0, admin_token: str | None = None):
+    def __init__(
+        self,
+        base_url: str = 'http://127.0.0.1:18090',
+        *,
+        timeout: float = 45.0,
+        admin_token: str | None = None,
+        auto_start: bool = False,
+        spawn_daemon_fn=None,
+    ):
         self.base_url = validate_loopback_url(base_url)
         self.timeout = float(timeout)
+        self.auto_start = bool(auto_start)
+        self._spawn_daemon_fn = spawn_daemon_fn
+        self._spawn_attempted = False
         self._admin_token: str = (
             admin_token if admin_token is not None else os.environ.get('AETHERHUB_ADMIN_TOKEN', '')
         ).strip()
         self._csrf: str = ''
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def _request_json(self, method: str, path: str, body: dict | None = None, *, retry_csrf: bool = True) -> dict:
+    def _default_spawn_daemon(self) -> bool:
+        parsed = urllib.parse.urlparse(self.base_url)
+        host = parsed.hostname or '127.0.0.1'
+        port = parsed.port or 18090
+        desktop_py = Path(__file__).resolve().parent / 'desktop.py'
+        if not desktop_py.is_file():
+            return False
+        cmd = [
+            sys.executable, '-B', '-X', 'utf8', str(desktop_py),
+            'serve', '--daemon', '--host', host, '--port', str(port),
+        ]
+        try:
+            subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15.0,
+                check=False,
+            )
+        except Exception:
+            return False
+        deadline = time.monotonic() + 12.0
+        probe_url = f'{self.base_url}/api/auth/status'
+        while time.monotonic() < deadline:
+            try:
+                with self._opener.open(probe_url, timeout=1.5) as resp:
+                    if 200 <= resp.status < 500:
+                        return True
+            except Exception:
+                time.sleep(0.3)
+        return False
+
+    def _try_auto_start(self) -> bool:
+        if not self.auto_start or self._spawn_attempted:
+            return False
+        self._spawn_attempted = True
+        fn = self._spawn_daemon_fn or self._default_spawn_daemon
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        *,
+        retry_csrf: bool = True,
+        retry_boot: bool = True,
+        bearer_token: str = '',
+        timeout: float | None = None,
+    ) -> dict:
         url = self.base_url + path
         headers = {'Accept': 'application/json'}
-        if self._admin_token:
+        if bearer_token:
+            headers['Authorization'] = f'Bearer {bearer_token}'
+        elif self._admin_token:
             headers['X-AetherHub-Admin-Token'] = self._admin_token
         data = None
         if method != 'GET':
-            if not self._csrf:
-                self._refresh_csrf()
-            headers['Origin'] = self.base_url
-            headers['X-Workbench-Token'] = self._csrf
+            if not bearer_token:
+                if not self._csrf:
+                    self._refresh_csrf()
+                headers['Origin'] = self.base_url
+                headers['X-Workbench-Token'] = self._csrf
             headers['Content-Type'] = 'application/json'
             data = json.dumps(body if body is not None else {}, ensure_ascii=False).encode('utf8')
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        req_timeout = self.timeout if timeout is None else float(timeout)
         try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
+            with self._opener.open(req, timeout=req_timeout) as resp:
                 raw = resp.read().decode('utf8', errors='replace')
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
@@ -98,27 +168,47 @@ class AetherHubClient:
                 err_body = exc.read().decode('utf8', errors='replace')
             except Exception:
                 pass
-            if exc.code == 403 and method != 'GET' and retry_csrf:
+            if exc.code == 403 and method != 'GET' and not bearer_token and retry_csrf:
                 self._csrf = ''
-                return self._request_json(method, path, body, retry_csrf=False)
+                return self._request_json(
+                    method,
+                    path,
+                    body,
+                    retry_csrf=False,
+                    retry_boot=retry_boot,
+                    bearer_token=bearer_token,
+                    timeout=timeout,
+                )
             detail = err_body
             try:
                 parsed = json.loads(err_body)
                 if isinstance(parsed, dict) and parsed.get('error'):
-                    detail = str(parsed['error'])
+                    err_val = parsed['error']
+                    detail = str(err_val.get('message') if isinstance(err_val, dict) else err_val)
             except ValueError:
                 pass
             raise RuntimeError(f'AetherHub API HTTP {exc.code}: {detail[:300]}') from exc
         except urllib.error.URLError as exc:
+            if retry_boot and self._try_auto_start():
+                return self._request_json(
+                    method,
+                    path,
+                    body,
+                    retry_csrf=retry_csrf,
+                    retry_boot=False,
+                    bearer_token=bearer_token,
+                    timeout=timeout,
+                )
             raise RuntimeError(
-                f'无法连接本机 AetherHub（{self.base_url}）。请先启动 AetherHub 桌面端或后台服务。({exc.reason})'
+                f'Cannot reach local AetherHub at {self.base_url}. '
+                f'Start it with `aetherhub serve --daemon` or launch the AetherHub app. ({exc.reason})'
             ) from exc
 
     def _refresh_csrf(self):
         st = self._request_json('GET', '/api/state')
         token = st.get('csrf')
         if not isinstance(token, str) or not token:
-            raise RuntimeError('未能从 AetherHub /api/state 获取 CSRF 令牌。')
+            raise RuntimeError('Failed to obtain CSRF token from AetherHub /api/state.')
         self._csrf = token
 
     def get(self, path: str) -> dict:
@@ -127,21 +217,32 @@ class AetherHubClient:
     def post(self, path: str, body: dict | None = None) -> dict:
         return self._request_json('POST', path, body)
 
+    def post_v1(self, path: str, body: dict, bearer_token: str, *, timeout: float = 120.0) -> dict:
+        return self._request_json('POST', path, body, bearer_token=bearer_token, timeout=timeout)
+
 
 TOOL_DEFINITIONS = [
     {
         'name': 'aetherhub_status',
-        'description': '查询本机 AetherHub 统一网关地址、在线文字/视觉模型列表、路由别名、防爆配置以及正在部署中的任务（绝不回显明文密钥）。',
+        'description': (
+            'Inspect local AetherHub unified gateway URL, live text/vision models, routing aliases, '
+            'context-guard settings, active deployment jobs, and reconciled cloud/bridge health '
+            '(never exposes plaintext keys or cookies).'
+        ),
         'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
         'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'openWorldHint': False},
     },
     {
         'name': 'aetherhub_compute_status',
-        'description': '查询本机 GPU、Ollama、llama.cpp、自有 SSH 机器以及各云平台（魔搭、Radeon Cloud、Kaggle、Colab）的登录态、开机态与剩余配额。',
+        'description': (
+            'Inspect local GPU (CUDA / ROCm / Apple Silicon Metal unified memory), Ollama, llama.cpp, '
+            'self-hosted SSH hosts, and cloud GPU platforms (ModelScope 24G/192G, Radeon Cloud 48G, '
+            'Kaggle Dual T4, Google Colab pool) including auth, runtime, and remaining quotas.'
+        ),
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'refresh': {'type': 'boolean', 'description': '是否强制触发一次云平台状态刷新，默认 false'},
+                'refresh': {'type': 'boolean', 'description': 'Force a live refresh of cloud platform telemetry (default false).'},
             },
             'additionalProperties': False,
         },
@@ -149,12 +250,15 @@ TOOL_DEFINITIONS = [
     },
     {
         'name': 'aetherhub_list_models',
-        'description': '列出 AetherHub 模型库中的精选模型、用户收藏导入模型、本机 Ollama 模型以及图像/视频创作预设。',
+        'description': (
+            'List curated catalog models, imported Hugging Face/ModelScope models, local Ollama models, '
+            'and image/video WebApp presets available in AetherHub.'
+        ),
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'query': {'type': 'string', 'description': '可选关键词过滤（模型名、家族或 ID）'},
-                'include_visual': {'type': 'boolean', 'description': '是否包含图像/视频应用预设，默认 true'},
+                'query': {'type': 'string', 'description': 'Optional case-insensitive keyword filter (ID, name, family).'},
+                'include_visual': {'type': 'boolean', 'description': 'Include image/video WebApp presets (default true).'},
             },
             'additionalProperties': False,
         },
@@ -162,16 +266,19 @@ TOOL_DEFINITIONS = [
     },
     {
         'name': 'aetherhub_inspect_and_plan',
-        'description': '传入目录模型 ID 或任意 Hugging Face / 魔搭仓库链接，解析量化版本并结合当前可用显卡返回最优部署方案与显存估算。',
+        'description': (
+            'Inspect a catalog model ID or any Hugging Face / ModelScope repo URL, parse quantizations '
+            'and mmproj vision projectors, and compute optimal free/local GPU & VRAM deployment plans.'
+        ),
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'repo_or_model': {'type': 'string', 'description': '模型目录 ID（如 muse-glimmer-15-q4）或 HF/魔搭链接'},
-                'context': {'type': 'integer', 'description': '可选目标上下文长度（如 32768 / 65536 / 131072）'},
+                'repo_or_model': {'type': 'string', 'description': 'Catalog model ID (e.g. muse-glimmer-15-q4) or HF/ModelScope repo URL.'},
+                'context': {'type': 'integer', 'description': 'Optional target context length (e.g. 32768, 65536, 131072).'},
                 'mirror': {
                     'type': 'string',
                     'enum': ['auto', 'mirror', 'official'],
-                    'description': '解析远程仓库时的镜像源策略，默认 auto',
+                    'description': 'Metadata route for remote inspection (default auto).',
                 },
             },
             'required': ['repo_or_model'],
@@ -181,12 +288,12 @@ TOOL_DEFINITIONS = [
     },
     {
         'name': 'aetherhub_job_status',
-        'description': '查询指定部署/停机任务（job_id）的实时阶段进度与最近日志，或列出最近任务摘要。',
+        'description': 'Poll stage progress and recent logs for a deployment/stop job_id, or list recent jobs.',
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'job_id': {'type': 'string', 'description': '可选 32 位十六进制任务 ID'},
-                'limit': {'type': 'integer', 'description': '未指定 job_id 时返回的任务条数（1-20），默认 5'},
+                'job_id': {'type': 'string', 'description': 'Optional 32-char hex job ID.'},
+                'limit': {'type': 'integer', 'description': 'Max recent jobs to return when job_id is omitted (1-20, default 5).'},
             },
             'additionalProperties': False,
         },
@@ -194,23 +301,27 @@ TOOL_DEFINITIONS = [
     },
     {
         'name': 'aetherhub_deploy',
-        'description': '提交一次模型部署任务（异步启动，返回 batch_id 与 job_id）。注意：付费 Colab Pro 节点默认受安全护栏拦截，必须先经用户明确确认并传 allow_paid=true。',
+        'description': (
+            'Submit an asynchronous model deployment to a compute node (returns batch_id & job_id). '
+            'Radeon Cloud 48GB automatically queues and retries until a GPU lands. '
+            'Paid Colab Pro nodes (colab-a100) are blocked by default until the user explicitly confirms allow_paid=true.'
+        ),
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'model': {'type': 'string', 'description': '模型 ID（如 qwen4-heresy-q4、muse-glimmer-15-q4、ollama:qwen2.5:7b）'},
+                'model': {'type': 'string', 'description': 'Model ID (e.g. qwen4-heresy-q4, muse-glimmer-15-q4, ollama:qwen2.5:7b).'},
                 'machine': {
                     'type': 'string',
-                    'description': '目标算力节点 ID（如 local-gpu、radeon、modelscope-nvidia、modelscope-amd、kaggle、colab-t4、colab-a100）',
+                    'description': 'Target node ID (local-gpu, radeon, modelscope-nvidia, modelscope-amd, kaggle, colab-t4, colab-a100, or SSH host ID).',
                 },
-                'context': {'type': 'integer', 'description': '可选上下文长度（1024-1048576），接 Agent 建议 >=65536'},
-                'allow_paid': {'type': 'boolean', 'description': '部署到付费节点（如 colab-a100）时须用户确认后设为 true'},
+                'context': {'type': 'integer', 'description': 'Optional context length (1024-1048576); >=65536 recommended for coding agents.'},
+                'allow_paid': {'type': 'boolean', 'description': 'Must be true only after explicit user consent when targeting paid CU nodes (colab-a100).'},
                 'colab_gpu_order': {
                     'type': 'array',
                     'items': {'type': 'string'},
-                    'description': '可选：单次覆盖 Colab 卡型顺序（如 ["A100"] 或 ["T4"]）',
+                    'description': 'Optional per-deploy Colab GPU priority override (e.g. ["A100"] or ["G4", "A100"]).',
                 },
-                'colab_account': {'type': 'string', 'description': '可选：单次指定 Colab 账号槽位或文件名（如 account1 或 token.account1.json）'},
+                'colab_account': {'type': 'string', 'description': 'Optional Colab account slot/filename override (e.g. account1).'},
             },
             'required': ['model', 'machine'],
             'additionalProperties': False,
@@ -219,11 +330,11 @@ TOOL_DEFINITIONS = [
     },
     {
         'name': 'aetherhub_stop_service',
-        'description': '停止指定运行中的模型服务（按 service_id），并按配置自动释放对应云卡停扣费。',
+        'description': 'Stop a running model service by service_id and auto-release its cloud GPU to prevent idle credit/CU usage.',
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'service_id': {'type': 'string', 'description': 'aetherhub_status 返回的服务 id'},
+                'service_id': {'type': 'string', 'description': 'Service ID returned by aetherhub_status.'},
             },
             'required': ['service_id'],
             'additionalProperties': False,
@@ -232,15 +343,78 @@ TOOL_DEFINITIONS = [
     },
     {
         'name': 'aetherhub_test_tools',
-        'description': '对在线文字模型执行一次 2 秒标准 Tool Calling 探针，验证是否适合接入 Claude Code / Codex / OpenClaw。',
+        'description': 'Run a 2-second standard Tool Calling probe against a live text model to verify agent readiness.',
         'inputSchema': {
             'type': 'object',
             'properties': {
-                'service_id': {'type': 'string', 'description': '可选服务 ID；留空时自动测试首个在线文字模型'},
+                'service_id': {'type': 'string', 'description': 'Optional service ID; defaults to the first online text model.'},
             },
             'additionalProperties': False,
         },
         'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'openWorldHint': False},
+    },
+    {
+        'name': 'aetherhub_infer',
+        'description': (
+            'Offload a text/coding/extraction/summarization subtask directly to a live model deployed on '
+            'AetherHub (free cloud GPU or local GPU) through the local /v1 gateway with context-guard protection. '
+            'Gateway credentials are handled internally and never exposed.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'prompt': {'type': 'string', 'description': 'Single user prompt text (use either prompt or messages).'},
+                'messages': {
+                    'type': 'array',
+                    'description': 'Optional multi-turn OpenAI-style messages array [{role, content}].',
+                    'items': {
+                        'type': 'object',
+                        'properties': {
+                            'role': {'type': 'string'},
+                            'content': {'type': 'string'},
+                        },
+                        'required': ['role', 'content'],
+                    },
+                },
+                'system': {'type': 'string', 'description': 'Optional system instruction prepended to the request.'},
+                'model': {'type': 'string', 'description': 'Optional model ID, service_id, or gateway alias; defaults to first ready online model.'},
+                'max_tokens': {'type': 'integer', 'description': 'Maximum output tokens (64-16384, default 2048).'},
+                'temperature': {'type': 'number', 'description': 'Sampling temperature (0.0-2.0, default 0.3).'},
+            },
+            'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': True, 'destructiveHint': False, 'openWorldHint': False},
+    },
+    {
+        'name': 'aetherhub_auth_flow',
+        'description': (
+            'Run official zero-F12 cloud sign-in flows safely without handling raw passwords or cookies in chat. '
+            'Supports start/poll for AMD Radeon Cloud (RCC device link) and start/complete for Google Colab OAuth; '
+            'returns safe stdin CLI steps for ModelScope and Kaggle.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'provider': {
+                    'type': 'string',
+                    'enum': ['radeon', 'colab', 'modelscope', 'kaggle'],
+                    'description': 'Cloud GPU provider to authenticate.',
+                },
+                'action': {
+                    'type': 'string',
+                    'enum': ['start', 'poll', 'complete'],
+                    'description': 'Auth step: start (default), poll (radeon), or complete (colab).',
+                },
+                'transaction_id': {'type': 'string', 'description': 'Transaction ID returned by radeon start (required for radeon poll).'},
+                'flow_id': {'type': 'string', 'description': 'Flow ID returned by colab start (required for colab complete).'},
+                'code': {'type': 'string', 'description': 'One-time Google OAuth authorization code (required for colab complete).'},
+                'label': {'type': 'string', 'description': 'Optional local account alias for colab start (e.g. account1).'},
+                'site': {'type': 'string', 'enum': ['china', 'global'], 'description': 'Radeon Cloud site (default china).'},
+            },
+            'required': ['provider'],
+            'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'openWorldHint': True},
     },
 ]
 
@@ -466,8 +640,9 @@ class AetherHubMcpServer:
                 'blocked_by_guardrail': True,
                 'machine': machine,
                 'reason': (
-                    f'安全护栏已拦截：{machine} 属于按 CCU 计费的付费 GPU 池。'
-                    '请先征得用户明确同意后再传 allow_paid=true 重试，或改用免费节点（如 radeon / modelscope-nvidia / colab-t4 / local-gpu）。'
+                    f'Blocked by paid-GPU guardrail: {machine} bills Colab Compute Units (CU). '
+                    'Ask the user for explicit confirmation before retrying with allow_paid=true, '
+                    'or choose a free node (radeon, modelscope-amd, modelscope-nvidia, kaggle, colab-t4, local-gpu).'
                 ),
             }
 
@@ -489,7 +664,7 @@ class AetherHubMcpServer:
                         'platform': machine,
                         'current_runtime': snap.get('runtime') or 'stopped',
                         'boot_url': MANUAL_BOOT_URLS[machine],
-                        'note': '该平台需要用户在浏览器页面手动点击启动并完成人机验证；AetherHub 后台会自动接管后续部署。',
+                        'note': 'Open the platform console to click Start and pass any verification once; AetherHub will auto-detect readiness and finish deploying.',
                     }
             except Exception:
                 pass
@@ -517,7 +692,7 @@ class AetherHubMcpServer:
             'job_id': job_id,
             'state': row_state,
             'message': row_message,
-            'next_step': f'可用 aetherhub_job_status(job_id="{job_id}") 追踪实时进度。' if job_id else '可用 aetherhub_status 查询在线状态。',
+            'next_step': f'Poll progress with aetherhub_job_status(job_id="{job_id}").' if job_id else 'Inspect readiness with aetherhub_status.',
         }
         if manual_boot_hint:
             out['manual_boot_hint'] = manual_boot_hint
@@ -540,6 +715,163 @@ class AetherHubMcpServer:
         body = {'service_id': service_id} if service_id else {}
         return self.client.post('/api/services/test-tools', body)
 
+    def _tool_infer(self, args: dict) -> dict:
+        raw_prompt = args.get('prompt')
+        raw_messages = args.get('messages')
+        messages: list[dict] = []
+        system = str(args.get('system') or '').strip()
+        if system:
+            messages.append({'role': 'system', 'content': system})
+        if isinstance(raw_messages, list) and raw_messages:
+            for item in raw_messages:
+                if not isinstance(item, dict):
+                    continue
+                role = str(item.get('role') or 'user').strip().lower()
+                if role not in {'system', 'user', 'assistant'}:
+                    role = 'user'
+                content = str(item.get('content') or '')
+                if content:
+                    messages.append({'role': role, 'content': content})
+        elif isinstance(raw_prompt, str) and raw_prompt.strip():
+            messages.append({'role': 'user', 'content': raw_prompt})
+        if not any(m['role'] != 'system' for m in messages):
+            raise ValueError('Either prompt or a non-empty messages array is required.')
+
+        state = self.client.get('/api/state')
+        gw = state.get('gateway') or {}
+        creds = self.client.post('/api/gateway/key', {})
+        gw_key = str(creds.get('api_key') or creds.get('gateway_key') or gw.get('api_key') or '').strip()
+        if not gw_key:
+            raise RuntimeError('AetherHub gateway key is unavailable from /api/gateway/key.')
+
+        live_models = gw.get('models') or []
+        aliases = gw.get('aliases') or {}
+        requested = str(args.get('model') or '').strip()
+        target_model = ''
+        if requested:
+            if requested in aliases:
+                target_model = requested
+            else:
+                for m in live_models:
+                    mid = str(m.get('model') or m.get('id') or '')
+                    sid = str(m.get('service_id') or m.get('id') or '')
+                    if requested in {mid, sid}:
+                        target_model = mid or requested
+                        break
+                if not target_model:
+                    target_model = requested
+        else:
+            ready_first = next((m for m in live_models if m.get('healthy') is not False and m.get('ready') is not False), None)
+            chosen = ready_first or (live_models[0] if live_models else None)
+            chosen_mid = str((chosen or {}).get('model') or (chosen or {}).get('id') or '')
+            if not chosen_mid:
+                raise RuntimeError('No online text model is deployed yet. Use aetherhub_deploy first.')
+            target_model = chosen_mid
+
+        max_tokens = max(64, min(int(args.get('max_tokens') or 2048), 16384))
+        temperature = max(0.0, min(float(args.get('temperature') if args.get('temperature') is not None else 0.3), 2.0))
+        resp = self.client.post_v1(
+            '/v1/chat/completions',
+            {
+                'model': target_model,
+                'messages': messages,
+                'stream': False,
+                'max_tokens': max_tokens,
+                'temperature': temperature,
+            },
+            bearer_token=gw_key,
+            timeout=120.0,
+        )
+        choices = resp.get('choices') or []
+        first = choices[0] if choices and isinstance(choices[0], dict) else {}
+        msg = first.get('message') if isinstance(first.get('message'), dict) else {}
+        out: dict = {
+            'model': resp.get('model') or target_model,
+            'content': str(msg.get('content') or ''),
+            'finish_reason': first.get('finish_reason'),
+            'usage': resp.get('usage') or {},
+        }
+        reasoning = msg.get('reasoning_content') or msg.get('reasoning')
+        if isinstance(reasoning, str) and reasoning.strip():
+            out['reasoning'] = reasoning
+        return out
+
+    def _tool_auth_flow(self, args: dict) -> dict:
+        provider = str(args.get('provider') or '').strip().lower()
+        action = str(args.get('action') or 'start').strip().lower()
+        if provider == 'radeon':
+            if action == 'start':
+                site = str(args.get('site') or 'china').strip().lower()
+                if site not in {'china', 'global'}:
+                    site = 'china'
+                res = self.client.post('/api/compute/radeon/rcc/start', {'site': site})
+                return {
+                    'provider': 'radeon',
+                    'action': 'start',
+                    'transaction_id': res.get('transaction_id'),
+                    'verification_url': res.get('verification_url'),
+                    'interval': res.get('interval'),
+                    'next_step': 'Ask the user to open verification_url in any browser and approve, then call aetherhub_auth_flow(provider="radeon", action="poll", transaction_id=...).',
+                }
+            if action == 'poll':
+                tx = str(args.get('transaction_id') or '').strip()
+                if not tx:
+                    raise ValueError('transaction_id is required when polling radeon auth.')
+                res = self.client.post('/api/compute/radeon/rcc/poll', {'transaction_id': tx})
+                return {
+                    'provider': 'radeon',
+                    'action': 'poll',
+                    'status': res.get('status'),
+                    'authenticated': bool(res.get('authenticated')),
+                    'message': res.get('message') or '',
+                }
+            raise ValueError('radeon auth_flow only supports action="start" or action="poll".')
+
+        if provider == 'colab':
+            if action == 'start':
+                label = str(args.get('label') or 'account1').strip()
+                res = self.client.post('/api/compute/colab/oauth/start', {'label': label})
+                return {
+                    'provider': 'colab',
+                    'action': 'start',
+                    'flow_id': res.get('flow_id'),
+                    'label': res.get('label'),
+                    'auth_url': res.get('auth_url'),
+                    'next_step': 'Ask the user to open auth_url, approve Google OAuth, and paste the one-time authorization code, then call aetherhub_auth_flow(provider="colab", action="complete", flow_id=..., code=...).',
+                }
+            if action == 'complete':
+                flow_id = str(args.get('flow_id') or '').strip()
+                code = str(args.get('code') or '').strip()
+                if not flow_id or not code:
+                    raise ValueError('flow_id and code are required when completing colab auth.')
+                res = self.client.post('/api/compute/colab/oauth/complete', {'flow_id': flow_id, 'code': code})
+                return {
+                    'provider': 'colab',
+                    'action': 'complete',
+                    'authenticated': bool(res.get('ok', True)),
+                    'label': res.get('label'),
+                }
+            raise ValueError('colab auth_flow only supports action="start" or action="complete".')
+
+        if provider == 'modelscope':
+            return {
+                'provider': 'modelscope',
+                'action': 'cli_required',
+                'token_page_url': 'https://modelscope.cn/my/access/token',
+                'command': 'echo "<TOKEN>" | aetherhub auth modelscope --token-stdin',
+                'note': 'For security, never paste ModelScope Access Tokens into chat. Run the stdin command directly in your terminal (covers both NVIDIA 24G and AMD 192G with automatic session refresh).',
+            }
+
+        if provider == 'kaggle':
+            return {
+                'provider': 'kaggle',
+                'action': 'cli_required',
+                'command': 'aetherhub auth kaggle --start',
+                'note': 'Run the official two-step Kaggle OAuth CLI (or pass --key-file kaggle.json) in your terminal so credentials never enter chat.',
+            }
+
+        raise ValueError(f'Unsupported auth_flow provider: {provider!r}')
+
     def dispatch_tool(self, name: str, arguments: dict | None) -> tuple[dict, bool]:
         args = arguments if isinstance(arguments, dict) else {}
         handlers = {
@@ -551,6 +883,8 @@ class AetherHubMcpServer:
             'aetherhub_deploy': self._tool_deploy,
             'aetherhub_stop_service': self._tool_stop_service,
             'aetherhub_test_tools': self._tool_test_tools,
+            'aetherhub_infer': self._tool_infer,
+            'aetherhub_auth_flow': self._tool_auth_flow,
         }
         fn = handlers.get(name)
         if fn is None:
@@ -585,9 +919,11 @@ class AetherHubMcpServer:
                     'capabilities': {'tools': {'listChanged': False}},
                     'serverInfo': {'name': SERVER_NAME, 'version': SERVER_VERSION},
                     'instructions': (
-                        'AetherHub local GPU/cloud compute orchestrator MCP. '
-                        'Check aetherhub_status and aetherhub_compute_status before deploying; '
-                        'never pass allow_paid=true without explicit user consent.'
+                        'AetherHub local & cloud GPU compute orchestrator MCP. '
+                        'Always check aetherhub_status and aetherhub_compute_status before deploying; '
+                        'prefer local or free cloud GPUs (ModelScope 192G/24G, Radeon 48G auto-queueing, '
+                        'Kaggle Dual T4, Colab free T4); never pass allow_paid=true without explicit user consent; '
+                        'use aetherhub_infer to offload subtasks to live deployed models and aetherhub_stop_service when done.'
                     ),
                 },
             }
@@ -649,8 +985,14 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get('AETHERHUB_URL', 'http://127.0.0.1:18090'),
         help='Loopback AetherHub URL (default: http://127.0.0.1:18090)',
     )
+    parser.add_argument(
+        '--no-auto-start',
+        action='store_true',
+        help='Do not automatically launch `aetherhub serve --daemon` when local AetherHub is stopped.',
+    )
     args = parser.parse_args(argv)
-    client = AetherHubClient(args.url)
+    auto_start = (not args.no_auto_start) and (os.environ.get('AETHERHUB_MCP_AUTO_START', '1') != '0')
+    client = AetherHubClient(args.url, auto_start=auto_start)
     server = AetherHubMcpServer(client)
     serve_stdio(server)
     return 0
