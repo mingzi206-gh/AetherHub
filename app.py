@@ -25,6 +25,7 @@ import aetherhub_paths
 from compute import colab as compute_colab
 from compute import local as compute_local
 from compute import radeon_apps as compute_radeon_apps
+from compute import update_check as compute_update_check
 from compute.auth_concierge import AuthConciergeManager
 from compute.bridge_manager import BridgeManager, get_active_bridge_manager, set_active_bridge_manager
 from compute.cloud_tasks import ACTIVE_STAGES as CLOUD_TASK_ACTIVE_STAGES, CloudTaskManager
@@ -718,6 +719,11 @@ def create_app(config=None, jobs=None):
                 await asyncio.to_thread(bridge_mgr.reconcile_bridges, delivery.services_snapshot())
             except Exception:
                 pass
+            compute_update_check.start_background_update_check(
+                manager.root,
+                config=config,
+                on_complete=lambda _res: broadcast('state'),
+            )
         task = asyncio.create_task(refresh_loop(app))
         yield
         task.cancel()
@@ -752,6 +758,7 @@ def create_app(config=None, jobs=None):
             'app': 'aetherhub',
             'brand': 'AetherHub',
             'app_version': aetherhub_paths.APP_VERSION,
+            'update': compute_update_check.cached_update_status(manager.root, config=config),
             'data_root': str(manager.root),
             'version': 4,
             'installation': hashlib.sha256(str(manager.root.resolve()).casefold().encode()).hexdigest()[:20],
@@ -866,10 +873,25 @@ def create_app(config=None, jobs=None):
             return web.Response(text='AetherHub frontend not built yet. Run `npm run build` in frontend/.', status=503)
         return web.FileResponse(index)
 
+    async def update_status(request):
+        refresh = str(request.query.get('refresh', '')).strip().lower() in {'1', 'true', 'yes'}
+        if refresh:
+            info = await asyncio.to_thread(
+                compute_update_check.check_for_updates,
+                manager.root,
+                config=config,
+                force=True,
+            )
+            broadcast('state')
+        else:
+            info = compute_update_check.cached_update_status(manager.root, config=config)
+        return web.json_response(info)
+
     app.router.add_get('/api/auth/status', auth_status)
     app.router.add_post('/api/auth/login', auth_login)
     app.router.add_post('/api/internal/shutdown', internal_shutdown)
     app.router.add_get('/api/state', state)
+    app.router.add_get('/api/update/status', update_status)
     app.router.add_get('/api/events', events)
 
     ctx = AppContext(

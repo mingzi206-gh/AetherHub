@@ -8,6 +8,7 @@ import {
   CpuIcon,
   GlobeIcon,
   Layers01Icon,
+  LinkSquare01Icon,
   Menu01Icon,
   Message01Icon,
   MonitorIcon,
@@ -15,13 +16,14 @@ import {
   Package01Icon,
   PlusSignIcon,
   PowerIcon,
+  RefreshIcon,
   SidebarLeftIcon,
   Sun01Icon,
   Tick02Icon,
   WifiOff01Icon,
 } from '@hugeicons/core-free-icons';
-import type { AppState, DeployedService, PlatformStatus, ViewId } from './types';
-import { apiRequest, copyToClipboard, setCsrfToken } from './lib/api';
+import type { AppState, DeployedService, PlatformStatus, UpdateStatus, ViewId } from './types';
+import { apiRequest, copyToClipboard, openExternalUrl, setCsrfToken } from './lib/api';
 import { useI18n } from './lib/i18n';
 import { applyTheme, getThemeMode, onSystemThemeChange, setThemeMode, type ThemeMode } from './lib/theme';
 import { ServicesView } from './components/ServicesView';
@@ -85,6 +87,10 @@ export default function App() {
   const [chatService, setChatService] = useState<DeployedService | null>(null);
   const [chatTarget, setChatTarget] = useState<{ serviceId?: string; threadId?: string }>({});
   const [chatMounted, setChatMounted] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [copiedUpgradeCmd, setCopiedUpgradeCmd] = useState(false);
+  const [liveUpdateInfo, setLiveUpdateInfo] = useState<UpdateStatus | null>(null);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'error' } | null>(null);
   const [navOpen, setNavOpen] = useState(false);
   const [navCollapsed, setNavCollapsed] = useState(() => {
@@ -232,6 +238,8 @@ export default function App() {
       if (e.key !== 'Escape') return;
       if (navOpen) {
         setNavOpen(false);
+      } else if (updateModalOpen) {
+        setUpdateModalOpen(false);
       } else if (connModal.open) {
         setConnModal((prev) => ({ ...prev, open: false }));
       } else if (chatService) {
@@ -242,7 +250,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [connModal.open, chatService, view, deployReturnView, navOpen]);
+  }, [connModal.open, chatService, view, deployReturnView, navOpen, updateModalOpen]);
 
   const openDeploy = (modelId?: string, mode: 'library' | 'link' | 'local' = 'library') => {
     if (view !== 'deploy') {
@@ -272,6 +280,59 @@ export default function App() {
       await fetchState();
     } catch (err) {
       notify(err instanceof Error ? err.message : tx('Shutdown request failed', '停机请求失败'), 'error');
+    }
+  };
+
+  const updateInfo = liveUpdateInfo ?? state?.update ?? null;
+  const displayVersion = updateInfo?.current_version || state?.app_version || '0.4.1';
+
+  const handleCheckUpdateNow = async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const res = await apiRequest<UpdateStatus>('/api/update/status?refresh=1');
+      setLiveUpdateInfo(res);
+      if (res.disabled) {
+        notify(tx('Update checks are disabled via configuration', '已配置关闭版本检查'));
+      } else if (res.error && !res.latest_version) {
+        notify(tx(`Update check failed: ${res.error}`, `检查更新失败：${res.error}`), 'error');
+      } else if (res.update_available) {
+        notify(tx(`New version v${res.latest_version} available`, `发现新版本 v${res.latest_version}`));
+      } else {
+        notify(tx(`AetherHub v${res.current_version} is up to date`, `当前 v${res.current_version} 已是最新版本`));
+      }
+      void fetchState();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : tx('Update check failed', '检查更新失败'), 'error');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const copyUpgradeCommand = async () => {
+    const cmd = updateInfo?.upgrade_command || '';
+    if (!cmd) return;
+    if (await copyToClipboard(cmd)) {
+      setCopiedUpgradeCmd(true);
+      notify(tx('Copied upgrade command', '已复制升级命令'));
+      setTimeout(() => setCopiedUpgradeCmd(false), 1500);
+    }
+  };
+
+  const installModeLabel = (mode?: string) => {
+    switch (mode) {
+      case 'uv_tool':
+        return 'uv tool';
+      case 'uvx':
+        return 'uvx';
+      case 'pip':
+        return 'pip';
+      case 'git_checkout':
+        return tx('Source checkout (Git)', '源码目录 (Git)');
+      case 'portable_zip':
+        return tx('Portable package', '便携压缩包');
+      default:
+        return mode || '—';
     }
   };
 
@@ -365,6 +426,49 @@ export default function App() {
           </button>
         </div>
       </div>
+
+      {navCollapsed ? (
+        <div className="flex justify-center">
+          <button
+            type="button"
+            onClick={() => setUpdateModalOpen(true)}
+            className="btn btn-quiet relative size-8 !p-0 font-mono text-[10px] text-ink-3 hover:text-ink"
+            title={
+              updateInfo?.update_available
+                ? tx(`Update available: v${updateInfo.latest_version}`, `发现新版本：v${updateInfo.latest_version}`)
+                : tx(`AetherHub v${displayVersion} · Check for updates`, `AetherHub v${displayVersion} · 版本与更新`)
+            }
+          >
+            v{displayVersion.split('.').slice(0, 2).join('.')}
+            {updateInfo?.update_available && (
+              <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-ok" />
+            )}
+          </button>
+        </div>
+      ) : (
+        <div className="px-1">
+          <button
+            type="button"
+            onClick={() => setUpdateModalOpen(true)}
+            className="flex w-full items-center justify-between rounded-[var(--radius-ctl)] px-2 py-1.5 text-[12px] text-ink-3 transition-colors hover:bg-surface-2 hover:text-ink"
+            title={
+              updateInfo?.update_available
+                ? tx(`New version v${updateInfo.latest_version} available`, `发现新版本 v${updateInfo.latest_version}`)
+                : tx('Version & updates', '版本与更新')
+            }
+          >
+            <span className="font-mono text-[11.5px] opacity-85">v{displayVersion}</span>
+            {updateInfo?.update_available ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-ok-soft px-1.5 py-0.5 text-[11px] font-medium text-ok">
+                <span className="h-1.5 w-1.5 rounded-full bg-ok" />
+                {tx(`v${updateInfo.latest_version}`, `新 v${updateInfo.latest_version}`)}
+              </span>
+            ) : (
+              <span className="text-[11px] text-ink-4">{tx('Updates', '检查更新')}</span>
+            )}
+          </button>
+        </div>
+      )}
 
       {canShutdownAll && (
         <button
@@ -673,6 +777,141 @@ export default function App() {
           onNotify={notify}
         />
       </ErrorBoundary>
+
+      {/* Version & Updates Modal */}
+      {updateModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={tx('AetherHub Updates', 'AetherHub 版本与更新')}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        >
+          <div className="scrim absolute inset-0" onClick={() => setUpdateModalOpen(false)} />
+          <div className="surface-card relative z-10 w-full max-w-[460px] space-y-4 p-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-[16px] font-semibold text-ink">
+                  {tx('AetherHub Updates', 'AetherHub 版本与更新')}
+                </h2>
+                <p className="mt-0.5 text-[12.5px] text-ink-3">
+                  {tx('Non-intrusive check (24h cached). Never restarts active GPUs automatically.', '24 小时缓存无感检查，绝不在后台偷偷重启正在运行的显卡。')}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-quiet size-8 shrink-0 !p-0 text-ink-3 hover:text-ink"
+                onClick={() => setUpdateModalOpen(false)}
+                aria-label={tx('Close', '关闭')}
+              >
+                <HugeiconsIcon icon={Cancel01Icon} size={18} />
+              </button>
+            </div>
+
+            <div className="rounded-[var(--radius-ctl)] border border-line bg-surface-2/60 p-3.5 text-[13px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-ink-3">{tx('Current version', '当前版本')}</span>
+                <span className="font-mono font-medium text-ink">v{displayVersion}</span>
+              </div>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <span className="text-ink-3">{tx('Latest release', '最新版本')}</span>
+                {updateInfo?.disabled ? (
+                  <span className="chip chip-neutral">{tx('Check disabled', '已关闭检查')}</span>
+                ) : updateInfo?.latest_version ? (
+                  <span className="inline-flex items-center gap-1.5 font-mono font-medium">
+                    <span className={updateInfo.update_available ? 'text-ok' : 'text-ink'}>
+                      v{updateInfo.latest_version}
+                    </span>
+                    {updateInfo.update_available ? (
+                      <span className="rounded-full bg-ok-soft px-1.5 py-0.5 font-sans text-[11px] text-ok">
+                        {tx('Available', '可更新')}
+                      </span>
+                    ) : (
+                      <span className="rounded-full bg-surface px-1.5 py-0.5 font-sans text-[11px] text-ink-3">
+                        {tx('Up to date', '已是最新')}
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  <span className="text-[12px] text-ink-4">{tx('Not checked yet', '尚未检查')}</span>
+                )}
+              </div>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <span className="text-ink-3">{tx('Install mode', '安装方式')}</span>
+                <span className="text-ink-2">{installModeLabel(updateInfo?.install_mode)}</span>
+              </div>
+            </div>
+
+            {updateInfo?.error && !updateInfo?.latest_version && (
+              <div className="rounded-[var(--radius-ctl)] border border-err-line bg-err-soft px-3 py-2 text-[12.5px] text-err">
+                {tx(`Last check failed (${updateInfo.error}). Offline mode works normally.`, `上次检查失败（${updateInfo.error}），离线使用不受影响。`)}
+              </div>
+            )}
+
+            {updateInfo?.upgrade_command ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[12px] text-ink-3">
+                  <span>{tx('Upgrade command', '升级命令')}</span>
+                  {updateInfo.can_auto_upgrade && (
+                    <span className="font-mono text-[11px] text-ink-4">aetherhub upgrade</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 rounded-[var(--radius-ctl)] border border-line bg-paper px-3 py-2">
+                  <code className="min-w-0 flex-1 overflow-x-auto font-mono text-[12.5px] text-ink">
+                    {updateInfo.upgrade_command}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void copyUpgradeCommand()}
+                    className="btn btn-quiet size-7 shrink-0 !p-0"
+                    title={tx('Copy command', '复制命令')}
+                  >
+                    <HugeiconsIcon icon={copiedUpgradeCmd ? Tick02Icon : Copy01Icon} className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <p className="text-[12px] text-ink-4">
+                  {tx(
+                    'Tip: stop active models first, then run the command and restart AetherHub.',
+                    '提示：升级前建议先停止运行中的模型服务，执行完后重启 AetherHub 生效。',
+                  )}
+                </p>
+              </div>
+            ) : (
+              <div className="rounded-[var(--radius-ctl)] border border-line bg-surface-2/40 px-3 py-2.5 text-[12.5px] text-ink-3">
+                {tx(
+                  'Portable ZIP install: download the new release from GitHub Releases and extract it while keeping your existing private/ folder and config.json.',
+                  '便携包安装：前往 GitHub Releases 下载新版本压缩包，保留原有的 private/ 目录与 config.json 即可无损升级。',
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void handleCheckUpdateNow()}
+                disabled={checkingUpdate}
+                className="btn btn-quiet"
+              >
+                <HugeiconsIcon icon={RefreshIcon} className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                {checkingUpdate ? tx('Checking…', '正在检查…') : tx('Check Now', '立即检查')}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  openExternalUrl(
+                    updateInfo?.release_url ||
+                      updateInfo?.releases_page ||
+                      'https://github.com/mingzi206-gh/AetherHub/releases',
+                  )
+                }
+                className="btn btn-primary"
+              >
+                {tx('GitHub Releases', '查看 Release')}
+                <HugeiconsIcon icon={LinkSquare01Icon} className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Minimal Floating Toast */}
       {toast && (

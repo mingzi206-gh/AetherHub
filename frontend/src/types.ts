@@ -300,9 +300,27 @@ export interface GatewaySettings {
   loop_guard_enabled: boolean;
 }
 
+export interface UpdateStatus {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  releases_page: string;
+  install_mode: 'uv_tool' | 'uvx' | 'pip' | 'git_checkout' | 'portable_zip' | string;
+  upgrade_command: string;
+  can_auto_upgrade: boolean;
+  upgrade_note: string;
+  source: string;
+  checked_at: number;
+  disabled: boolean;
+  error: string;
+}
+
 export interface AppState {
   app: string;
   brand: string;
+  app_version?: string;
+  update?: UpdateStatus;
   version: number;
   csrf: string;
   gateway: {

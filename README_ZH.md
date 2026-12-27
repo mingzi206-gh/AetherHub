@@ -166,7 +166,8 @@ aetherhub agent install all
 | `aetherhub` / `aetherhub up` | 智能启动（Windows 桌面窗；macOS / Linux 浏览器或无头服务） |
 | `aetherhub serve [--daemon] [--port 18090]` | 启动无头网关与 API 服务 |
 | `aetherhub status` / `aetherhub stop` | 查看运行状态 / 停止后台服务 |
-| `aetherhub doctor` | 一键自检环境、云平台登录态并输出 MCP 配置片段 |
+| `aetherhub doctor` | 一键自检环境、云平台登录态、版本更新提示并输出 MCP 配置片段 |
+| `aetherhub upgrade [--check] [--force] [--json]` | 检查新版本或显式安全升级（`uv tool` / `pip`），有运行中任务时自动拒绝（除非 `--force`） |
 | `aetherhub auth <modelscope\|radeon\|colab\|kaggle>` | 4 大云平台免 F12 官方登录 |
 | `aetherhub agent install <antigravity\|claude\|codex\|cursor\|all>` | 自动注册本地 MCP、跨 Agent `SKILL.md` 与 Antigravity 插件 |
 | `aetherhub run <claude\|codex> [--model <id>]` | 零配置直连已部署模型启动 Claude Code 或 Codex CLI |

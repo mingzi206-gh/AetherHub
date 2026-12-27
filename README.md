@@ -166,7 +166,8 @@ aetherhub agent install all
 | `aetherhub` / `aetherhub up` | Start AetherHub (desktop window on Windows, web/headless on macOS & Linux) |
 | `aetherhub serve [--daemon] [--port 18090]` | Run headless gateway & API server |
 | `aetherhub status` / `aetherhub stop` | Check running status / stop background daemon |
-| `aetherhub doctor` | Check environment, cloud auth status, and print ready-to-paste MCP config |
+| `aetherhub doctor` | Check environment, cloud auth status, version update notice, and print ready-to-paste MCP config |
+| `aetherhub upgrade [--check] [--force] [--json]` | Check for newer releases or safely upgrade (`uv tool` / `pip`), refusing mid-workload unless `--force` |
 | `aetherhub auth <modelscope\|radeon\|colab\|kaggle>` | Sign in to cloud GPU providers without browser DevTools |
 | `aetherhub agent install <antigravity\|claude\|codex\|cursor\|all>` | Install local MCP server, cross-agent `SKILL.md`, and Antigravity plugin automatically |
 | `aetherhub run <claude\|codex> [--model <id>]` | Launch Claude Code or Codex CLI against your deployed model with zero manual config |

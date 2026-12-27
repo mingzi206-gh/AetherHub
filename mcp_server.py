@@ -874,7 +874,18 @@ class AetherHubMcpServer:
                         if field in info:
                             item[field] = info[field]
                     unhealthy_services[sid] = item
+        update_raw = state.get('update') if isinstance(state.get('update'), dict) else {}
+        update_compact = {
+            'current_version': update_raw.get('current_version') or state.get('app_version') or '',
+            'latest_version': update_raw.get('latest_version') or '',
+            'update_available': bool(update_raw.get('update_available')),
+            'install_mode': update_raw.get('install_mode') or '',
+            'upgrade_command': update_raw.get('upgrade_command') or '',
+            'release_url': update_raw.get('release_url') or '',
+        }
         return {
+            'app_version': state.get('app_version') or update_compact['current_version'],
+            'update': update_compact,
             'gateway_base_url': gw.get('base_url'),
             'active_count': gw.get('active_count', 0),
             'healthy_count': gw.get('healthy_count', 0),

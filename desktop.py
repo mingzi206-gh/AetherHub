@@ -1860,7 +1860,7 @@ def _cli_login(config, provider, *, cookie_stdin=False, cookie_file='', data_dir
 
 def _cli_doctor(config, data_dir, *, as_json=False):
     import shutil
-    from compute import radeon_rcc
+    from compute import radeon_rcc, update_check as compute_update_check
     from compute.modelscope import secret_store
 
     asset_dir = aetherhub_paths.asset_root(ROOT)
@@ -1908,9 +1908,12 @@ def _cli_doctor(config, data_dir, *, as_json=False):
     except ImportError:
         has_desktop_gui = False
 
+    update_info = compute_update_check.cached_update_status(data_path, config=config)
+
     report = {
         'ok': bool((web_root / 'index.html').is_file() and manifest_file.is_file() and writable),
         'version': aetherhub_paths.APP_VERSION,
+        'update': update_info,
         'python': sys.version.split()[0],
         'platform': sys.platform,
         'install_mode': 'wheel/site-packages' if aetherhub_paths.is_site_packages_install(ROOT) else 'repo/portable',
@@ -1949,6 +1952,12 @@ def _cli_doctor(config, data_dir, *, as_json=False):
     print(f"  Assets : {report['asset_root']} (web={'OK' if report['web_ui_ready'] else 'MISSING'}, catalog={'OK' if report['catalog_ready'] else 'MISSING'})")
     print(f"  Data   : {report['data_root']} ({'writable' if writable else 'NOT WRITABLE'})")
     print(f"  Server : {report['server']['url']} ({'RUNNING' if server_running else 'stopped'}) | Gateway: {report['server']['gateway']}")
+    if update_info.get('update_available'):
+        print(f"  Update : v{update_info['latest_version']} available (current v{report['version']}). {update_info.get('upgrade_note') or ''}")
+    elif update_info.get('latest_version'):
+        print(f"  Update : up to date (v{report['version']}, install={update_info.get('install_mode')})")
+    else:
+        print(f"  Update : v{report['version']} (install={update_info.get('install_mode')}; run 'aetherhub upgrade --check' to query latest)")
     print(f"  Desktop: {'native pywebview available' if has_desktop_gui else 'browser/headless mode (install aetherhub[desktop] for native shell)'}")
     print('  Auth   :')
     print(f"    - Radeon Cloud : {report['auth']['radeon']}  (recommended headless: aetherhub auth radeon)")
@@ -2570,6 +2579,72 @@ def _cli_acquire(config, args, data_dir, *, raw_argv=None):
     return 0 if res.get('ok') else 1
 
 
+def _collect_active_workloads(config) -> list[str]:
+    """Best-effort query of running local server to avoid interrupting live GPUs/tasks during upgrade."""
+    host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else config.get('host', '127.0.0.1')
+    port = int(config.get('port', 18090))
+    headers = {}
+    admin_token = str(config.get('admin_token') or os.environ.get('AETHERHUB_ADMIN_TOKEN') or '').strip()
+    if admin_token:
+        headers['Authorization'] = f'Bearer {admin_token}'
+    try:
+        s = requests.Session()
+        s.trust_env = False
+        r = s.get(f'http://{host}:{port}/api/state', headers=headers, timeout=2.0)
+        if not r.ok:
+            return []
+        state = r.json()
+    except Exception:
+        return []
+
+    if not isinstance(state, dict):
+        return []
+
+    active: list[str] = []
+    rel = state.get('release') if isinstance(state.get('release'), dict) else {}
+    for svc in rel.get('services') or []:
+        if isinstance(svc, dict) and svc.get('status') in {'ready', 'running', 'starting', 'reloading'}:
+            label = svc.get('title') or svc.get('id') or 'model'
+            machine = svc.get('machine') or ''
+            active.append(f'service:{label} ({machine})' if machine else f'service:{label}')
+    for batch in (rel.get('batches') or [])[:6]:
+        for row in (batch.get('rows') or []) if isinstance(batch, dict) else []:
+            if isinstance(row, dict) and row.get('state') in {'queued', 'running', 'withdrawing'}:
+                active.append(f"deployment:{row.get('title') or row.get('model') or 'pending'}")
+    for job in (state.get('jobs') or [])[:10]:
+        if isinstance(job, dict) and job.get('state') in {'queued', 'running'}:
+            active.append(f"job:{job.get('action') or job.get('id') or 'running'}")
+    for task in (state.get('cloud_tasks') or [])[:15]:
+        if isinstance(task, dict) and task.get('stage') in {'queued', 'booting', 'downloading', 'running'}:
+            active.append(f"cloud_task:{task.get('task_id') or task.get('label') or 'running'}")
+    return list(dict.fromkeys(active))
+
+
+def _cli_upgrade(config, args, data_dir):
+    from compute import update_check as compute_update_check
+
+    check_only = bool(getattr(args, 'check', False) or (args.target or '').strip().lower() == 'check')
+    force = bool(getattr(args, 'force', False))
+    active_work = [] if check_only else _collect_active_workloads(config)
+    res = compute_update_check.run_explicit_upgrade(
+        data_dir,
+        config=config,
+        check_only=check_only,
+        force=force,
+        active_work=active_work,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(res.get('message') or '')
+        if res.get('status') == 'manual_required' and res.get('command'):
+            print(f"  Command : {res['command']}")
+        upd = res.get('update') if isinstance(res.get('update'), dict) else {}
+        if upd.get('update_available') and upd.get('release_url'):
+            print(f"  Release : {upd['release_url']}")
+    return 0 if res.get('ok') else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='aetherhub',
@@ -2579,9 +2654,9 @@ def main(argv=None):
     parser.add_argument(
         'command',
         nargs='?',
-        choices=['up', 'desktop', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import', 'agent', 'run', 'colab', 'task', 'acquire'],
+        choices=['up', 'desktop', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import', 'agent', 'run', 'colab', 'task', 'acquire', 'upgrade'],
         default='up',
-        help='Subcommand: up/desktop, serve, open, doctor, auth, pair, sync-export/sync-import, agent, run, colab, task, acquire, status, stop',
+        help='Subcommand: up/desktop, serve, open, doctor, auth, pair, sync-export/sync-import, agent, run, colab, task, acquire, upgrade, status, stop',
     )
     parser.add_argument('target', nargs='?', default='', help='Target (auth: modelscope/radeon/colab/kaggle; agent: install/uninstall/status; run: claude/codex; colab: list/adopt/lease/unassign; task: submit/status/list/cancel)')
     parser.add_argument('extra', nargs='*', help='Extra positional arguments (e.g. `agent install antigravity` or `run claude -- --help`)')
@@ -2660,6 +2735,9 @@ def main(argv=None):
     parser.add_argument('--no-prefer-warm', action='store_true', help='acquire 模式：关闭优先复用已有热机')
     parser.add_argument('--cdp-url', type=str, default='', help='acquire 模式：可选本机回环 Chrome/Edge CDP 调试地址（127.0.0.1/localhost）')
     parser.add_argument('--ignore-churn-guard', action='store_true', help='acquire 模式：忽略 25 分钟防高频抢放冷却期')
+    # Explicit upgrade options
+    parser.add_argument('--check', action='store_true', help='upgrade 模式：仅联网检查最新版本与升级指引，不执行升级')
+    parser.add_argument('--force', action='store_true', help='upgrade 模式：即使存在运行中的模型/任务或已是最新版仍强制执行升级')
     args, unknown_extra = parser.parse_known_args(argv)
     if unknown_extra and args.command != 'run':
         parser.error(f"unrecognized arguments: {' '.join(unknown_extra)}")
@@ -2696,6 +2774,8 @@ def main(argv=None):
         return _cli_sync_import(config, args.target, args, data_dir)
     if args.command == 'acquire':
         return _cli_acquire(config, args, data_dir, raw_argv=argv)
+    if args.command == 'upgrade':
+        return _cli_upgrade(config, args, data_dir)
     if args.command == 'agent':
         import agent_bridge
         sub = (args.target or 'status').strip().lower()
