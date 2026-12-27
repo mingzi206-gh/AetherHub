@@ -498,21 +498,8 @@ export default function App() {
                 <HugeiconsIcon icon={Menu01Icon} className="h-5 w-5" />
               </button>
               <div className="min-w-0">
-              {view === 'deploy' && (
-                <button
-                  type="button"
-                  onClick={() => setView(deployReturnView === 'deploy' ? 'services' : deployReturnView)}
-                  className="btn btn-quiet mb-2 -ml-2"
-                >
-                  <HugeiconsIcon icon={ArrowLeft01Icon} className="h-3.5 w-3.5" />
-                  {tx(
-                    `Back to ${viewMeta[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}`,
-                    `返回${viewMeta[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}`,
-                  )}
-                </button>
-              )}
-                <h1 className="page-title">{viewMeta[view].title}</h1>
-                <p className="page-sub mt-1 hidden max-w-[720px] sm:block">{viewMeta[view].subtitle}</p>
+                <h1 className="page-title">{viewMeta[view === 'deploy' ? (deployReturnView === 'deploy' ? 'services' : deployReturnView) : view].title}</h1>
+                <p className="page-sub mt-1 hidden max-w-[720px] sm:block">{viewMeta[view === 'deploy' ? (deployReturnView === 'deploy' ? 'services' : deployReturnView) : view].subtitle}</p>
               </div>
             </div>
 
@@ -622,7 +609,7 @@ export default function App() {
             className="scrim absolute inset-0"
             onClick={() => setView(deployReturnView === 'deploy' ? 'services' : deployReturnView)}
           />
-          <div className="surface-card relative z-10 flex w-full max-w-[1160px] flex-col p-4 sm:p-5 lg:max-h-[90dvh] lg:overflow-hidden">
+          <div className="surface-card relative z-10 flex w-full max-w-[1160px] flex-col p-4 sm:p-5 lg:h-[min(760px,90dvh)] lg:overflow-hidden">
             <div className="mb-4 flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <h2 className="page-title">{viewMeta.deploy.title}</h2>
@@ -637,7 +624,7 @@ export default function App() {
                 <HugeiconsIcon icon={Cancel01Icon} size={20} />
               </button>
             </div>
-            <div className="min-h-0 flex-1">
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <DeployWorkspace
               initialModel={deployInitialModel}
               initialSourceMode={deployInitialMode}

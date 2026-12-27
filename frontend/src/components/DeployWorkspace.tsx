@@ -1248,7 +1248,7 @@ export function DeployWorkspace({
   };
 
   return (
-    <div className="mx-auto flex h-full max-w-[1120px] flex-col">
+    <div className="mx-auto flex min-h-0 w-full max-w-[1120px] flex-1 flex-col">
       {/* Multi-item Tab Bar (ONLY rendered when user adds 2+ parallel deployments) */}
       {rows.length > 1 && (
         <div className="mb-4 flex flex-wrap items-center gap-1.5">
@@ -2074,7 +2074,7 @@ export function DeployWorkspace({
       </div>
 
       {/* Clean Sticky Bottom Action Bar */}
-      <div className="surface-card mt-4 flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+      <div className="surface-card mt-4 flex shrink-0 flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div className="flex min-w-0 items-center gap-2 text-[13px]">
           <HugeiconsIcon icon={Layers01Icon} className="h-4 w-4 shrink-0 text-ink-3" />
           {submitBlocker ? (
