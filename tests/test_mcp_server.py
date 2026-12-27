@@ -288,15 +288,32 @@ class McpIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('mcp-secret-must-never-leak', serialized)
         self.assertNotIn('up-secret-key', serialized)
 
-        # Safe CLI guidance for ModelScope / Kaggle (no raw secrets accepted over chat)
-        ms_auth, is_err = await self._call_tool('aetherhub_auth_flow', {'provider': 'modelscope'})
+        # Auth Concierge discovery + guided zero-chat-secret flows across providers
+        disc_out, is_err = await self._call_tool('aetherhub_auth_flow', {'action': 'discover'})
         self.assertFalse(is_err)
-        self.assertEqual(ms_auth['action'], 'cli_required')
-        self.assertIn('--token-stdin', ms_auth['command'])
+        self.assertEqual(disc_out['action'], 'discover')
+        self.assertIn('providers', disc_out)
+        self.assertEqual(set(disc_out['providers'].keys()), {'radeon', 'colab', 'kaggle', 'modelscope'})
 
-        kg_auth, is_err = await self._call_tool('aetherhub_auth_flow', {'provider': 'kaggle'})
+        ms_auth, is_err = await self._call_tool('aetherhub_auth_flow', {
+            'provider': 'modelscope',
+            'open_browser': False,
+            'force': True,
+        })
         self.assertFalse(is_err)
-        self.assertEqual(kg_auth['action'], 'cli_required')
+        self.assertIn(ms_auth['action'], {'start', 'cli_required'})
+        self.assertIn('--token-stdin', ms_auth['command'])
+        if ms_auth['mode'] == 'local_vault':
+            self.assertIn('/auth/vault?session=', ms_auth['vault_url'])
+
+        kg_auth, is_err = await self._call_tool('aetherhub_auth_flow', {
+            'provider': 'kaggle',
+            'mode': 'remote_code',
+            'open_browser': False,
+            'force': True,
+        })
+        self.assertFalse(is_err)
+        self.assertIn(kg_auth['action'], {'start', 'cli_required'})
         self.assertIn('aetherhub auth kaggle', kg_auth['command'])
 
     async def test_client_auto_start_retries_once_on_connection_refused(self):

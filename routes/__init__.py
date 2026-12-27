@@ -22,6 +22,7 @@ class AppContext:
     guardian: Any = None
     colab_registry: Any = None
     cloud_tasks: Any = None
+    auth_concierge: Any = None
 
 
 def register_all_routes(app, ctx: AppContext):

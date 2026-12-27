@@ -407,6 +407,107 @@ def register(app, ctx):
         res = await asyncio.to_thread(remote_browser_auth.stop_remote_auth_session, ctx.config, root=ctx.root)
         return web.json_response(res)
 
+    def _concierge():
+        if ctx.auth_concierge is None:
+            raise Attention('认证引导服务未初始化。')
+        return ctx.auth_concierge
+
+    async def auth_discover(request):
+        auto_ref = request.query.get('auto_refresh') == '1'
+        res = await asyncio.to_thread(_concierge().discover, auto_refresh_modelscope=auto_ref)
+        return web.json_response(res)
+
+    async def auth_concierge_start(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise Attention('请求格式无效。')
+        open_raw = body.get('open_browser')
+        open_opt = None if open_raw is None else bool(open_raw)
+        port = int(ctx.config.get('port') or 18090)
+        base_url = f'http://127.0.0.1:{port}'
+        res = await asyncio.to_thread(
+            _concierge().start,
+            str(body.get('provider') or 'all'),
+            mode=str(body.get('mode') or 'auto'),
+            open_browser=open_opt,
+            label=str(body.get('label') or 'account1'),
+            site=str(body.get('site') or 'china'),
+            server_base_url=base_url,
+            force=bool(body.get('force', False)),
+        )
+        if res.get('authenticated'):
+            ctx.compute.invalidate()
+            ctx.broadcast('state')
+        return web.json_response(res)
+
+    async def auth_concierge_poll(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise Attention('请求格式无效。')
+        fid = str(body.get('flow_id') or body.get('transaction_id') or '').strip()
+        res = await asyncio.to_thread(
+            _concierge().poll,
+            fid,
+            provider=str(body.get('provider') or ''),
+        )
+        if res.get('authenticated'):
+            ctx.compute.invalidate()
+            ctx.broadcast('state')
+        return web.json_response(res)
+
+    async def auth_concierge_complete(request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise Attention('请求格式无效。')
+        res = await asyncio.to_thread(
+            _concierge().complete,
+            str(body.get('flow_id') or ''),
+            str(body.get('code') or ''),
+            provider=str(body.get('provider') or ''),
+        )
+        if res.get('authenticated'):
+            ctx.compute.invalidate()
+            ctx.broadcast('state')
+        return web.json_response(res)
+
+    async def auth_vault_page(request):
+        sid = str(request.query.get('session') or '').strip()
+        try:
+            page_html = await asyncio.to_thread(_concierge().get_vault_page, sid)
+        except Attention as err:
+            return web.Response(text=str(err), status=410, content_type='text/plain')
+        return web.Response(text=page_html, content_type='text/html')
+
+    async def auth_vault_submit(request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise Attention('提交格式无效。')
+        res = await asyncio.to_thread(
+            _concierge().submit_vault_secret,
+            session_id=str(body.get('session') or ''),
+            csrf_token=str(body.get('csrf_token') or ''),
+            token=str(body.get('token') or ''),
+            username=str(body.get('username') or ''),
+        )
+        return web.json_response(res)
+
+    async def auth_vault_desktop_login(request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise Attention('请求格式无效。')
+        res = await asyncio.to_thread(
+            _concierge().trigger_vault_desktop_login,
+            session_id=str(body.get('session') or ''),
+            csrf_token=str(body.get('csrf_token') or ''),
+        )
+        return web.json_response(res)
+
     app.router.add_post('/api/compute/colab/settings', colab_settings_save)
     app.router.add_post('/api/compute/colab/oauth/start', colab_oauth_start)
     app.router.add_post('/api/compute/colab/oauth/complete', colab_oauth_complete)
@@ -415,6 +516,13 @@ def register(app, ctx):
     app.router.add_post('/api/compute/radeon/rcc/start', radeon_rcc_start)
     app.router.add_post('/api/compute/radeon/rcc/poll', radeon_rcc_poll)
     app.router.add_post('/api/compute/radeon/rcc/logout', radeon_rcc_logout)
+    app.router.add_get('/api/compute/auth/discover', auth_discover)
+    app.router.add_post('/api/compute/auth/concierge/start', auth_concierge_start)
+    app.router.add_post('/api/compute/auth/concierge/poll', auth_concierge_poll)
+    app.router.add_post('/api/compute/auth/concierge/complete', auth_concierge_complete)
+    app.router.add_get('/auth/vault', auth_vault_page)
+    app.router.add_post('/auth/vault/submit', auth_vault_submit)
+    app.router.add_post('/auth/vault/desktop-login', auth_vault_desktop_login)
     app.router.add_post('/api/compute/auth/pair/start', auth_pair_start)
     app.router.add_post('/api/compute/auth/pair/push', auth_pair_push)
     app.router.add_post('/api/compute/auth/sync-export', auth_sync_export)

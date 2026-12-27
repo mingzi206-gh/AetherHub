@@ -365,8 +365,13 @@ def _bridge_ssl_ca_env() -> None:
         os.environ['REQUESTS_CA_BUNDLE'] = ssl_ca
 
 
-def start_kaggle_headless_oauth(config, *, root=ROOT) -> dict[str, Any]:
-    """Non-interactive Step 1 for Kaggle official OAuth (returns clickable auth URL without blocking on input())."""
+def start_kaggle_headless_oauth(
+    config,
+    *,
+    root=ROOT,
+    redirect_uri: str = '',
+) -> dict[str, Any]:
+    """Non-interactive Step 1 for Kaggle official OAuth (supports optional localhost loopback redirect)."""
     _bridge_ssl_ca_env()
     try:
         from kaggle.api.kaggle_api_extended import KaggleApi, KaggleOAuth  # type: ignore
@@ -379,11 +384,11 @@ def start_kaggle_headless_oauth(config, *, root=ROOT) -> dict[str, Any]:
     api = KaggleApi()
     with api.build_kaggle_client() as kaggle_client:
         http_client = kaggle_client.http_client()
-        redirect_uri = http_client.get_oauth_default_redirect_url()
+        eff_redirect = str(redirect_uri or '').strip() or http_client.get_oauth_default_redirect_url()
         oauth_state = KaggleOAuth.OAuthState()
         auth_url = http_client.build_start_oauth_url(
             client_id=KaggleOAuth.OAUTH_CLIENT_ID,
-            redirect_uri=redirect_uri,
+            redirect_uri=eff_redirect,
             scope=scopes,
             state=oauth_state.state,
             code_challenge=oauth_state.code_challenge,
@@ -394,6 +399,7 @@ def start_kaggle_headless_oauth(config, *, root=ROOT) -> dict[str, Any]:
         'state': oauth_state.state,
         'code_verifier': oauth_state.code_verifier,
         'code_challenge': oauth_state.code_challenge,
+        'redirect_uri': eff_redirect,
         'scopes': scopes,
         'created_at': int(time.time()),
     })
@@ -401,6 +407,8 @@ def start_kaggle_headless_oauth(config, *, root=ROOT) -> dict[str, Any]:
     return {
         'status': 'authorization_required',
         'provider': 'kaggle',
+        'state': oauth_state.state,
+        'redirect_uri': eff_redirect,
         'auth_url': auth_url,
         'message': '请在浏览器打开 Kaggle 授权链接并确认，复制页面给出的 verification code 后运行 `aetherhub auth kaggle --code <验证码>`。',
     }

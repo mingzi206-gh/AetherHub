@@ -28,6 +28,11 @@ ESTIMATED_CCU_PER_HOUR: dict[str, float] = {
     'CPU': 0.1,
 }
 HIGH_BURN_ACCELS = frozenset({'G4', 'H100', 'A100', 'L4', 'V100'})
+CHURN_WINDOW_SEC = 1800.0        # 30-minute sliding window for anti-churn detection
+CHURN_ELEVATED_COUNT = 2         # 2 assign/unassign events in 30m -> warn & prefer warm reuse
+CHURN_COOLDOWN_COUNT = 3         # >=3 events in 30m -> Colab T4-jail risk, trigger cooldown
+CHURN_COOLDOWN_SEC = 1500.0      # 25-minute cooldown before allowing fresh churn on same account
+CHURN_RETENTION_SEC = 7200.0     # Keep 2 hours of churn history in ledger
 
 
 def _chmod_private(path: Path) -> None:
@@ -179,13 +184,97 @@ class ColabRuntimeRegistry:
         self._clock = clock_fn or time.time
         self._lock = threading.RLock()
         self._store_path = self.root / 'private' / 'colab-runtime-leases.json'
+        self._churn_path = self.root / 'private' / 'colab-churn-ledger.json'
         self._leases: dict[str, dict] = {}
+        self._churn_events: list[dict] = []
         self._alerts: list[dict] = []
         self._scan_cache: dict | None = None
         self._scan_ts: float = 0.0
         self._last_tick_ts: float = 0.0
         self._last_keepalive_ts: dict[str, float] = {}
         self._load_store()
+        self._load_churn_ledger()
+
+    def _load_churn_ledger(self) -> None:
+        if not self._churn_path.is_file():
+            return
+        try:
+            data = json.loads(self._churn_path.read_text(encoding='utf8'))
+            raw = data.get('events') if isinstance(data, dict) else None
+            if isinstance(raw, list):
+                self._churn_events = [
+                    dict(e) for e in raw
+                    if isinstance(e, dict) and e.get('account') and isinstance(e.get('ts'), (int, float))
+                ]
+        except Exception:
+            self._churn_events = []
+
+    def _save_churn_locked(self) -> None:
+        now = float(self._clock())
+        self._churn_events = [
+            e for e in self._churn_events
+            if (now - float(e.get('ts') or 0.0)) <= CHURN_RETENTION_SEC
+        ][-200:]
+        self._churn_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(self._churn_path, {'version': 1, 'events': self._churn_events})
+        _chmod_private(self._churn_path)
+
+    def record_churn_event(self, account: str, event: str, accelerator: str = 'GPU') -> dict:
+        """Record an assign/unassign lifecycle event for Colab T4-jail anti-churn tracking."""
+        acc = _normalize_optional_account(account) or str(account or '').strip()
+        if not acc:
+            return {'account': '', 'risk': 'normal', 'cycles_30m': 0}
+        now = float(self._clock())
+        with self._lock:
+            self._churn_events.append({
+                'account': acc,
+                'event': str(event or 'unassign').strip().lower(),
+                'accelerator': str(accelerator or 'GPU').upper(),
+                'ts': round(now, 2),
+            })
+            self._save_churn_locked()
+            return self.account_churn_status(acc, now=now)
+
+    def account_churn_status(self, account: str, *, now: float | None = None) -> dict:
+        """Evaluate 30-minute assign/unassign churn density to guard against Colab T4 downgrade jail."""
+        acc = _normalize_optional_account(account) or str(account or '').strip()
+        cur = float(self._clock()) if now is None else float(now)
+        with self._lock:
+            recent = sorted(
+                (
+                    e for e in self._churn_events
+                    if e.get('account') == acc and (cur - float(e.get('ts') or 0.0)) <= CHURN_WINDOW_SEC
+                ),
+                key=lambda e: float(e.get('ts') or 0.0),
+                reverse=True,
+            )
+        count = len(recent)
+        if count >= CHURN_COOLDOWN_COUNT:
+            anchor_ts = float(recent[CHURN_COOLDOWN_COUNT - 1]['ts'])
+            cooldown_rem = max(0.0, CHURN_COOLDOWN_SEC - (cur - anchor_ts))
+            risk = 'cooldown' if cooldown_rem > 0 else 'elevated'
+        elif count >= CHURN_ELEVATED_COUNT:
+            cooldown_rem = 0.0
+            risk = 'elevated'
+        else:
+            cooldown_rem = 0.0
+            risk = 'normal'
+        return {
+            'account': acc,
+            'account_label': _account_label(acc),
+            'cycles_30m': count,
+            'risk': risk,
+            'cooldown_remaining_sec': round(cooldown_rem, 1),
+            'warning': (
+                f'账号 {_account_label(acc)} 近 30 分钟内已触发 {count} 次启停，处于防降级冷却期（剩余 {int(cooldown_rem // 60)} 分 {int(cooldown_rem % 60)} 秒），请优先复用热机或切换其他账号。'
+                if risk == 'cooldown'
+                else (
+                    f'账号 {_account_label(acc)} 近 30 分钟内已启停 {count} 次，建议保留当前热机并使用滑动空闲租约，避免触发 Colab T4 小黑屋。'
+                    if risk == 'elevated'
+                    else ''
+                )
+            ),
+        }
 
     def _load_store(self) -> None:
         if not self._store_path.is_file():
@@ -226,7 +315,7 @@ class ColabRuntimeRegistry:
             return self._runner_fn(mode, payload)
         venv_py, replica_root = compute_colab._replica_venv_python(self.config, root=ROOT)
         if not venv_py:
-            raise Attention('未检测到 Colab 运行环境（缺少 colab-cli）。')
+            raise Attention('未检测到 Google Colab 运行环境（需要 Python 3.12+ 并安装 `google-colab-cli`，可执行 `pip install "aetherhub[colab]"`）。')
         if mode == 'scan':
             opts = compute_colab.colab_settings(self.config)
             cmd = [
@@ -277,9 +366,11 @@ class ColabRuntimeRegistry:
 
     def _format_lease(self, lease: dict, now: float) -> dict:
         expires_at = float(lease.get('expires_at') or 0.0)
+        hard_ttl_at = float(lease.get('hard_ttl_at') or 0.0)
         last_act = float(lease.get('last_activity_at') or lease.get('created_at') or now)
         idle_sec = int(lease.get('idle_release_sec') or 0)
         remaining_sec = max(0.0, expires_at - now) if expires_at > 0 else None
+        hard_remaining = max(0.0, hard_ttl_at - now) if hard_ttl_at > 0 else None
         idle_remaining = max(0.0, idle_sec - max(0.0, now - last_act)) if idle_sec > 0 else None
         return {
             'account': lease.get('account', ''),
@@ -288,10 +379,13 @@ class ColabRuntimeRegistry:
             'accelerator': lease.get('accelerator', 'GPU'),
             'label': lease.get('label', ''),
             'owner_project': lease.get('owner_project', ''),
+            'lease_policy': lease.get('lease_policy') or ('sliding_warm' if (hard_ttl_at > 0 or idle_sec > 0) else 'fixed'),
             'created_at': round(float(lease.get('created_at') or now), 2),
             'last_activity_at': round(last_act, 2),
             'expires_at': round(expires_at, 2) if expires_at > 0 else None,
             'remaining_sec': round(remaining_sec, 1) if remaining_sec is not None else None,
+            'hard_ttl_at': round(hard_ttl_at, 2) if hard_ttl_at > 0 else None,
+            'hard_remaining_sec': round(hard_remaining, 1) if hard_remaining is not None else None,
             'idle_release_sec': idle_sec,
             'idle_remaining_sec': round(idle_remaining, 1) if idle_remaining is not None else None,
             'auto_unassign': bool(lease.get('auto_unassign', True)),
@@ -356,10 +450,16 @@ class ColabRuntimeRegistry:
                 'burning_warning': burning_warning,
             })
 
+        accounts_scanned = list(raw.get('accounts_scanned') or [])
+        churn_by_account = {
+            acc: self.account_churn_status(acc, now=now)
+            for acc in accounts_scanned
+        }
         return {
             'ok': True,
             'checked_at': round(now, 2),
-            'accounts_scanned': list(raw.get('accounts_scanned') or []),
+            'accounts_scanned': accounts_scanned,
+            'account_churn': churn_by_account,
             'errors': list(raw.get('errors') or []),
             'total_runtimes': len(enriched),
             'unmanaged_count': unmanaged_count,
@@ -410,13 +510,17 @@ class ColabRuntimeRegistry:
         owner_project: str = '',
         reserve_minutes: float = 0,
         idle_release_sec: int | None = None,
+        sliding_idle_minutes: float | None = None,
+        hard_ttl_minutes: float | None = None,
         auto_unassign: bool = True,
     ) -> dict:
         rt = self.resolve_target_runtime(account, endpoint, force_scan=True)
         now = float(self._clock())
         opts = compute_colab.colab_settings(self.config)
         default_idle = int(opts.get('idle_release_sec', 3600))
-        if idle_release_sec is None:
+        if sliding_idle_minutes is not None and float(sliding_idle_minutes) >= 0:
+            eff_idle = max(0, min(int(round(float(sliding_idle_minutes) * 60.0)), 86400))
+        elif idle_release_sec is None:
             eff_idle = default_idle
         else:
             eff_idle = max(0, min(int(idle_release_sec), 86400))
@@ -429,6 +533,12 @@ class ColabRuntimeRegistry:
             existing = self._leases.get(ep) or {}
             created_at = float(existing.get('created_at') or now)
             expires_at = (now + reserve_min * 60.0) if reserve_min > 0 else float(existing.get('expires_at') or 0.0)
+            if hard_ttl_minutes is not None:
+                hard_min = max(0.0, min(float(hard_ttl_minutes), 720.0))
+                hard_ttl_at = (now + hard_min * 60.0) if hard_min > 0 else 0.0
+            else:
+                hard_ttl_at = float(existing.get('hard_ttl_at') or 0.0)
+            lease_policy = 'sliding_warm' if (sliding_idle_minutes is not None or hard_ttl_at > 0) else str(existing.get('lease_policy') or 'standard')
             lease = {
                 'account': acc,
                 'endpoint': ep,
@@ -436,15 +546,18 @@ class ColabRuntimeRegistry:
                 'accelerator': rt.get('accelerator', 'GPU'),
                 'label': str(label or existing.get('label') or f"Colab {rt.get('accelerator', 'GPU')}").strip()[:80],
                 'owner_project': str(owner_project or existing.get('owner_project') or '').strip()[:80],
+                'lease_policy': lease_policy,
                 'created_at': created_at,
                 'last_activity_at': now,
                 'expires_at': expires_at,
+                'hard_ttl_at': hard_ttl_at,
                 'idle_release_sec': eff_idle,
                 'auto_unassign': bool(auto_unassign),
             }
             self._leases[ep] = lease
             self._save_store_locked()
             formatted = self._format_lease(lease, now)
+            churn = self.account_churn_status(acc, now=now)
 
         # Warm keep-alive immediately so Colab stays awake during the reservation
         ka = {}
@@ -461,6 +574,7 @@ class ColabRuntimeRegistry:
             'adopted': True,
             'runtime': rt,
             'lease': formatted,
+            'churn': churn,
             'keepalive': ka,
         }
 
@@ -469,6 +583,7 @@ class ColabRuntimeRegistry:
         endpoint: str,
         *,
         extend_minutes: float | None = None,
+        extend_hard_minutes: float | None = None,
         owner_project: str | None = None,
     ) -> dict | None:
         clean_ep = str(endpoint or '').strip()
@@ -483,6 +598,9 @@ class ColabRuntimeRegistry:
             if extend_minutes is not None and float(extend_minutes) > 0:
                 mins = min(float(extend_minutes), 720.0)
                 lease['expires_at'] = now + mins * 60.0
+            if extend_hard_minutes is not None and float(extend_hard_minutes) > 0:
+                h_mins = min(float(extend_hard_minutes), 720.0)
+                lease['hard_ttl_at'] = now + h_mins * 60.0
             if owner_project is not None and str(owner_project).strip():
                 lease['owner_project'] = str(owner_project).strip()[:80]
             self._save_store_locked()
@@ -522,7 +640,9 @@ class ColabRuntimeRegistry:
         released = bool(res.get('released'))
 
         # Clean up local lease & managed service entry if released
+        churn_info = None
         if released:
+            churn_info = self.record_churn_event(target_acc, 'unassign', accel)
             with self._lock:
                 self._leases.pop(target_ep, None)
                 self._last_keepalive_ts.pop(target_ep, None)
@@ -557,6 +677,7 @@ class ColabRuntimeRegistry:
             'endpoint': target_ep,
             'accelerator': accel,
             'reason': reason if released else (res.get('reason') or 'unassign_failed'),
+            'churn': churn_info,
         }
 
     def tick_leases(
@@ -582,8 +703,17 @@ class ColabRuntimeRegistry:
             acc = lease.get('account', '')
             if not acc:
                 continue
+            auto_unassign = bool(lease.get('auto_unassign', True))
+            hard_ttl_at = float(lease.get('hard_ttl_at') or 0.0)
+
+            # Absolute dead-man's switch: hard TTL ALWAYS enforces teardown even if a remote job hung!
+            if auto_unassign and hard_ttl_at > 0 and now >= hard_ttl_at:
+                res = self.unassign_runtime(account=acc, endpoint=ep, reason='hard_ttl_expired')
+                actions.append({'endpoint': ep, 'action': 'auto_unassign_hard_ttl_expired', **res})
+                continue
+
             if ep in active_set:
-                # Never reap while a detached cloud task is actively running on this runtime
+                # Sliding warm lease: reset idle clock while a detached cloud task is actively running
                 self.touch_activity(ep)
                 last_ka = self._last_keepalive_ts.get(ep, 0.0)
                 if (now - last_ka) >= keepalive_interval_sec:
@@ -598,7 +728,6 @@ class ColabRuntimeRegistry:
             expires_at = float(lease.get('expires_at') or 0.0)
             last_act = float(lease.get('last_activity_at') or lease.get('created_at') or now)
             idle_sec = int(lease.get('idle_release_sec') or 0)
-            auto_unassign = bool(lease.get('auto_unassign', True))
 
             if auto_unassign and expires_at > 0 and now >= expires_at:
                 res = self.unassign_runtime(account=acc, endpoint=ep, reason='reservation_expired')

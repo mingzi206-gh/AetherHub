@@ -28,6 +28,10 @@ dependencies = [
   "Pillow>=11,<14",
   "websocket-client>=1.8,<2",
   "psutil>=6,<8",
+  "kaggle>=2.2.5,<3",
+  "google-colab-cli>=0.7.5; python_version >= '3.12'",
+  "google-auth>=2.25; python_version >= '3.12'",
+  "google-auth-oauthlib>=1.2; python_version >= '3.12'",
 ]
 
 [project.optional-dependencies]

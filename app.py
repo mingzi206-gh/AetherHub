@@ -16,6 +16,7 @@ import aetherhub_paths
 from compute import colab as compute_colab
 from compute import local as compute_local
 from compute import radeon_apps as compute_radeon_apps
+from compute.auth_concierge import AuthConciergeManager
 from compute.bridge_manager import BridgeManager, get_active_bridge_manager, set_active_bridge_manager
 from compute.cloud_tasks import CloudTaskManager
 from compute.colab_runtimes import ColabRuntimeRegistry
@@ -39,6 +40,7 @@ BRIDGE_MANAGER_KEY = web.AppKey('bridge_manager', BridgeManager)
 RECONCILER_KEY = web.AppKey('reconciler', RadeonReconciler)
 COLAB_REGISTRY_KEY = web.AppKey('colab_registry', ColabRuntimeRegistry)
 CLOUD_TASKS_KEY = web.AppKey('cloud_tasks', CloudTaskManager)
+AUTH_CONCIERGE_KEY = web.AppKey('auth_concierge', AuthConciergeManager)
 
 
 def _save_config_file(manager, config):
@@ -168,14 +170,25 @@ def create_app(config=None, jobs=None):
             raise web.HTTPForbidden()
 
         is_v1 = request.path.startswith('/v1/')
+        is_vault_route = request.path in {'/auth/vault', '/auth/vault/submit', '/auth/vault/desktop-login'}
         is_auth_route = request.path in {'/api/auth/login', '/api/auth/status', '/api/compute/auth/pair/push'}
-        if admin_token and not is_v1 and not is_auth_route and request.path != '/favicon.svg' and not request.path.startswith(('/assets/', '/static/')):
+        if is_vault_route:
+            # Localhost zero-leak vault: strictly loopback host/peer; requires one-time session + CSRF inside handler
+            peer = str(request.remote or '').strip()
+            is_local_peer = peer in {'127.0.0.1', '::1', ''}
+            if req_hostname not in {'127.0.0.1', 'localhost', '[::1]'} or (not loopback_only and not is_local_peer and not _admin_authorized(request)):
+                raise web.HTTPForbidden()
+            if request.method not in {'GET', 'HEAD', 'OPTIONS'}:
+                origin = request.headers.get('Origin')
+                if origin and origin not in allowed_origins:
+                    raise web.HTTPForbidden()
+        if admin_token and not is_v1 and not is_auth_route and not is_vault_route and request.path != '/favicon.svg' and not request.path.startswith(('/assets/', '/static/')):
             if not _admin_authorized(request):
                 if request.path == '/' and request.method == 'GET':
                     return web.Response(text=_REMOTE_AUTH_HTML, content_type='text/html', status=401)
                 return web.json_response({'error': '需要管理员访问口令（AETHERHUB_ADMIN_TOKEN）。', 'auth_required': True}, status=401)
 
-        if request.method not in {'GET', 'HEAD', 'OPTIONS'} and not is_v1 and not is_auth_route:
+        if request.method not in {'GET', 'HEAD', 'OPTIONS'} and not is_v1 and not is_auth_route and not is_vault_route:
             if not _origin_matches_request(request):
                 raise web.HTTPForbidden()
             if not secrets.compare_digest(request.headers.get('X-Workbench-Token', ''), token):
@@ -183,7 +196,7 @@ def create_app(config=None, jobs=None):
         try:
             response = await handler(request)
             response.headers['X-Content-Type-Options'] = 'nosniff'
-            if request.path.startswith(('/api/', '/v1/')):
+            if request.path.startswith(('/api/', '/v1/', '/auth/vault')):
                 response.headers['Cache-Control'] = 'no-store'
             elif request.path.startswith('/assets/'):
                 response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
@@ -235,8 +248,15 @@ def create_app(config=None, jobs=None):
     app[RECONCILER_KEY] = reconciler
     colab_registry = ColabRuntimeRegistry(config, root=manager.root, delivery=delivery, broadcast=broadcast)
     cloud_tasks = CloudTaskManager(config, root=manager.root, colab_registry=colab_registry, delivery=delivery, broadcast=broadcast)
+
+    def _on_concierge_auth(_provider: str) -> None:
+        compute.invalidate()
+        broadcast('state')
+
+    auth_concierge = AuthConciergeManager(config, root=manager.root, on_authenticated=_on_concierge_auth)
     app[COLAB_REGISTRY_KEY] = colab_registry
     app[CLOUD_TASKS_KEY] = cloud_tasks
+    app[AUTH_CONCIERGE_KEY] = auth_concierge
 
     async def refresh_local(force=False):
         if force or local_cache['snapshot'] is None or time.monotonic() - local_cache['checked_at'] > 45:
@@ -316,6 +336,7 @@ def create_app(config=None, jobs=None):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await compute.close()
+        auth_concierge.shutdown()
         await app[HTTP_CLIENT_KEY].close()
         reconciler.shutdown(wait=False)
         if get_active_bridge_manager() is bridge_mgr:
@@ -437,6 +458,7 @@ def create_app(config=None, jobs=None):
         guardian=guardian,
         colab_registry=colab_registry,
         cloud_tasks=cloud_tasks,
+        auth_concierge=auth_concierge,
     )
     register_all_routes(app, ctx)
 

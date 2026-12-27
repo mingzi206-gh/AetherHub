@@ -388,30 +388,46 @@ TOOL_DEFINITIONS = [
     {
         'name': 'aetherhub_auth_flow',
         'description': (
-            'Run official zero-F12 cloud sign-in flows safely without handling raw passwords or cookies in chat. '
-            'Supports start/poll for AMD Radeon Cloud (RCC device link) and start/complete for Google Colab OAuth; '
-            'returns safe stdin CLI steps for ModelScope and Kaggle.'
+            'Zero-friction Agent-assisted cloud GPU sign-in concierge across all 4 free cloud platforms '
+            '(AMD Radeon Cloud 48G, Google Colab 15G/Pro+, Kaggle 30G, ModelScope 192G/24G) with zero secrets in chat. '
+            'Use action="discover" to auto-detect existing local credentials and see which free GPUs are missing; '
+            'use action="start" (with open_browser=true on desktop) to launch zero-copy-paste RFC 8252 loopback OAuth '
+            '(Colab & Kaggle), official RCC device link (Radeon), or the 127.0.0.1 dual-lane local secret vault '
+            '(ModelScope auto-submit token / 1-click desktop QR window), then action="poll" until authenticated. '
+            'Gracefully degrades to remote_code/CLI in headless SSH or Meta Muse sandboxes.'
         ),
         'inputSchema': {
             'type': 'object',
             'properties': {
                 'provider': {
                     'type': 'string',
-                    'enum': ['radeon', 'colab', 'modelscope', 'kaggle'],
-                    'description': 'Cloud GPU provider to authenticate.',
+                    'enum': ['all', 'radeon', 'colab', 'modelscope', 'kaggle'],
+                    'description': 'Cloud GPU provider to authenticate, or "all" for onboarding discovery (default "all" when action="discover").',
                 },
                 'action': {
                     'type': 'string',
-                    'enum': ['start', 'poll', 'complete'],
-                    'description': 'Auth step: start (default), poll (radeon), or complete (colab).',
+                    'enum': ['discover', 'start', 'poll', 'complete'],
+                    'description': 'discover: inspect ready/missing providers; start: launch guided login; poll: check completion; complete: headless remote OAuth code exchange.',
                 },
-                'transaction_id': {'type': 'string', 'description': 'Transaction ID returned by radeon start (required for radeon poll).'},
-                'flow_id': {'type': 'string', 'description': 'Flow ID returned by colab start (required for colab complete).'},
-                'code': {'type': 'string', 'description': 'One-time Google OAuth authorization code (required for colab complete).'},
+                'open_browser': {
+                    'type': 'boolean',
+                    'description': 'Automatically open the approval or localhost vault URL in the user browser when a local display is available (default true).',
+                },
+                'mode': {
+                    'type': 'string',
+                    'enum': ['auto', 'loopback', 'remote_code', 'local_vault'],
+                    'description': 'Auth transport mode (default "auto": loopback/local_vault on desktop, remote_code/CLI when headless).',
+                },
+                'force': {
+                    'type': 'boolean',
+                    'description': 'Re-authenticate even if credentials already exist (default false).',
+                },
+                'flow_id': {'type': 'string', 'description': 'Flow ID returned by start (used for poll or complete).'},
+                'transaction_id': {'type': 'string', 'description': 'Legacy alias for flow_id when polling radeon auth.'},
+                'code': {'type': 'string', 'description': 'One-time OAuth authorization code (only needed for headless action="complete").'},
                 'label': {'type': 'string', 'description': 'Optional local account alias for colab start (e.g. account1).'},
                 'site': {'type': 'string', 'enum': ['china', 'global'], 'description': 'Radeon Cloud site (default china).'},
             },
-            'required': ['provider'],
             'additionalProperties': False,
         },
         'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'openWorldHint': True},
@@ -438,6 +454,8 @@ TOOL_DEFINITIONS = [
                 'owner_project': {'type': 'string', 'description': 'Optional project name holding the reservation (e.g. liyu-shootout).'},
                 'reserve_minutes': {'type': 'number', 'description': 'Countdown lease minutes before automatic unassign if idle/unclaimed (e.g. 30).'},
                 'idle_release_sec': {'type': 'integer', 'description': 'Idle seconds before automatic unassign (defaults to colab_settings.idle_release_sec; 0 disables idle reaper).'},
+                'sliding_idle_minutes': {'type': 'number', 'description': 'Warm Lease v2 sliding idle window in minutes (resets on every active task/pull, e.g. 20 for QA & fast re-roll).'},
+                'hard_ttl_minutes': {'type': 'number', 'description': 'Absolute dead-man switch ceiling in minutes (forces unassign even if a job hangs, e.g. 105).'},
                 'auto_unassign': {'type': 'boolean', 'description': 'Auto-destroy runtime when reservation expires or idle timeout hits (default true).'},
                 'reason': {'type': 'string', 'description': 'Optional reason note when unassigning.'},
             },
@@ -459,10 +477,10 @@ TOOL_DEFINITIONS = [
             'properties': {
                 'action': {
                     'type': 'string',
-                    'enum': ['submit', 'status', 'list', 'cancel'],
-                    'description': 'submit: start detached task; status: poll progress & log tail; list: recent tasks; cancel: stop running task.',
+                    'enum': ['submit', 'status', 'pull', 'list', 'cancel'],
+                    'description': 'submit: start detached task; status: poll progress/artifacts/log tail; pull: incrementally download completed artifacts; list: recent tasks; cancel: stop running task.',
                 },
-                'task_id': {'type': 'string', 'description': 'Task ID returned by submit (required for status/cancel).'},
+                'task_id': {'type': 'string', 'description': 'Task ID returned by submit (required for status/pull/cancel).'},
                 'target': {'type': 'string', 'description': 'Execution target for submit: "colab" (default) or "ssh:<alias>".'},
                 'command': {'type': 'string', 'description': 'Shell command to run detached (bash -lc).'},
                 'script': {'type': 'string', 'description': 'Python script source to run detached.'},
@@ -484,7 +502,18 @@ TOOL_DEFINITIONS = [
                 'endpoint': {'type': 'string', 'description': 'Optional Colab runtime endpoint ID.'},
                 'label': {'type': 'string', 'description': 'Short human-readable task label.'},
                 'use_drive_cache': {'type': 'boolean', 'description': 'Reuse/save downloads in Google Drive cache if mounted (default true).'},
+                'inject_tokens': {
+                    'type': 'array',
+                    'items': {'type': 'string', 'enum': ['hf', 'modelscope']},
+                    'description': 'Server-side secret injection from AetherHub Hub Token vault (e.g. ["hf"]); never passes tokens through chat.',
+                },
+                'artifact_dir': {'type': 'string', 'description': 'Remote directory to monitor for completed output artifacts (e.g. /content/out).'},
+                'artifact_glob': {'type': 'string', 'description': 'Optional glob pattern for artifacts (e.g. "*.mp4", default "*").'},
+                'local_pull_dir': {'type': 'string', 'description': 'Optional local destination folder for incremental artifact pull.'},
+                'dest_dir': {'type': 'string', 'description': 'Local destination folder override when action="pull".'},
                 'reserve_minutes_after': {'type': 'number', 'description': 'Hold Colab runtime for N minutes after task finishes before auto-unassign (e.g. 30 for handoff).'},
+                'sliding_idle_minutes': {'type': 'number', 'description': 'Optional Warm Lease v2 sliding idle window in minutes (e.g. 20).'},
+                'hard_ttl_minutes': {'type': 'number', 'description': 'Optional Warm Lease v2 absolute dead-man switch ceiling in minutes (e.g. 105).'},
                 'tail_lines': {'type': 'integer', 'description': 'Log tail lines for status (default 40, max 120).'},
                 'limit': {'type': 'integer', 'description': 'Max tasks returned by list (default 20).'},
             },
@@ -731,12 +760,35 @@ class AetherHubMcpServer:
         if isinstance(args.get('colab_account'), str) and args['colab_account'].strip():
             row['colab_account'] = args['colab_account'].strip()
 
+        provider_map = {
+            'radeon': 'radeon',
+            'modelscope-amd': 'modelscope',
+            'modelscope-nvidia': 'modelscope',
+            'kaggle': 'kaggle',
+            'colab-t4': 'colab',
+            'colab-a100': 'colab',
+        }
         manual_boot_hint = None
-        if machine in MANUAL_BOOT_URLS:
+        if machine in provider_map:
             try:
                 comp = self.client.get('/api/compute/status')
                 snap = (comp.get('platforms') or {}).get(machine) or {}
-                if snap.get('runtime') not in {'running', 'starting'}:
+                login_state = str(snap.get('login') or '').strip().lower()
+                if login_state in {'unconfigured', 'expired'}:
+                    auth_prov = provider_map[machine]
+                    return {
+                        'submitted': False,
+                        'auth_required': True,
+                        'provider': auth_prov,
+                        'machine': machine,
+                        'login_state': login_state,
+                        'reason': f'Target cloud provider "{auth_prov}" ({machine}) is currently {login_state}.',
+                        'next_step': (
+                            f'Call aetherhub_auth_flow(provider="{auth_prov}", action="start", open_browser=true) '
+                            'to guide the user through 1-click sign-in, poll until authenticated, then retry aetherhub_deploy.'
+                        ),
+                    }
+                if machine in MANUAL_BOOT_URLS and snap.get('runtime') not in {'running', 'starting'}:
                     manual_boot_hint = {
                         'platform': machine,
                         'current_runtime': snap.get('runtime') or 'stopped',
@@ -875,79 +927,50 @@ class AetherHubMcpServer:
 
     def _tool_auth_flow(self, args: dict) -> dict:
         provider = str(args.get('provider') or '').strip().lower()
-        action = str(args.get('action') or 'start').strip().lower()
-        if provider == 'radeon':
-            if action == 'start':
-                site = str(args.get('site') or 'china').strip().lower()
-                if site not in {'china', 'global'}:
-                    site = 'china'
-                res = self.client.post('/api/compute/radeon/rcc/start', {'site': site})
-                return {
-                    'provider': 'radeon',
-                    'action': 'start',
-                    'transaction_id': res.get('transaction_id'),
-                    'verification_url': res.get('verification_url'),
-                    'interval': res.get('interval'),
-                    'next_step': 'Ask the user to open verification_url in any browser and approve, then call aetherhub_auth_flow(provider="radeon", action="poll", transaction_id=...).',
-                }
-            if action == 'poll':
-                tx = str(args.get('transaction_id') or '').strip()
-                if not tx:
-                    raise ValueError('transaction_id is required when polling radeon auth.')
-                res = self.client.post('/api/compute/radeon/rcc/poll', {'transaction_id': tx})
-                return {
-                    'provider': 'radeon',
-                    'action': 'poll',
-                    'status': res.get('status'),
-                    'authenticated': bool(res.get('authenticated')),
-                    'message': res.get('message') or '',
-                }
-            raise ValueError('radeon auth_flow only supports action="start" or action="poll".')
+        raw_action = str(args.get('action') or '').strip().lower()
+        if not raw_action:
+            action = 'discover' if provider in {'', 'all'} else 'start'
+        else:
+            action = raw_action
 
-        if provider == 'colab':
-            if action == 'start':
-                label = str(args.get('label') or 'account1').strip()
-                res = self.client.post('/api/compute/colab/oauth/start', {'label': label})
-                return {
-                    'provider': 'colab',
-                    'action': 'start',
-                    'flow_id': res.get('flow_id'),
-                    'label': res.get('label'),
-                    'auth_url': res.get('auth_url'),
-                    'next_step': 'Ask the user to open auth_url, approve Google OAuth, and paste the one-time authorization code, then call aetherhub_auth_flow(provider="colab", action="complete", flow_id=..., code=...).',
-                }
-            if action == 'complete':
-                flow_id = str(args.get('flow_id') or '').strip()
-                code = str(args.get('code') or '').strip()
-                if not flow_id or not code:
-                    raise ValueError('flow_id and code are required when completing colab auth.')
-                res = self.client.post('/api/compute/colab/oauth/complete', {'flow_id': flow_id, 'code': code})
-                return {
-                    'provider': 'colab',
-                    'action': 'complete',
-                    'authenticated': bool(res.get('ok', True)),
-                    'label': res.get('label'),
-                }
-            raise ValueError('colab auth_flow only supports action="start" or action="complete".')
+        if action == 'discover' or (action == 'start' and provider in {'', 'all'}):
+            return self.client.get('/api/compute/auth/discover?auto_refresh=1')
 
-        if provider == 'modelscope':
-            return {
-                'provider': 'modelscope',
-                'action': 'cli_required',
-                'token_page_url': 'https://modelscope.cn/my/access/token',
-                'command': 'echo "<TOKEN>" | aetherhub auth modelscope --token-stdin',
-                'note': 'For security, never paste ModelScope Access Tokens into chat. Run the stdin command directly in your terminal (covers both NVIDIA 24G and AMD 192G with automatic session refresh).',
+        if provider not in {'radeon', 'colab', 'modelscope', 'kaggle'}:
+            raise ValueError(f'Unsupported auth_flow provider: {provider!r}')
+
+        if action == 'start':
+            payload: dict = {
+                'provider': provider,
+                'mode': str(args.get('mode') or 'auto').strip().lower(),
+                'label': str(args.get('label') or 'account1').strip(),
+                'site': str(args.get('site') or 'china').strip().lower(),
+                'force': bool(args.get('force', False)),
             }
+            if 'open_browser' in args and args.get('open_browser') is not None:
+                payload['open_browser'] = bool(args.get('open_browser'))
+            return self.client.post('/api/compute/auth/concierge/start', payload)
 
-        if provider == 'kaggle':
-            return {
-                'provider': 'kaggle',
-                'action': 'cli_required',
-                'command': 'aetherhub auth kaggle --start',
-                'note': 'Run the official two-step Kaggle OAuth CLI (or pass --key-file kaggle.json) in your terminal so credentials never enter chat.',
-            }
+        if action == 'poll':
+            fid = str(args.get('flow_id') or args.get('transaction_id') or '').strip()
+            if not fid:
+                raise ValueError('flow_id (or transaction_id for radeon) is required when polling auth.')
+            return self.client.post(
+                '/api/compute/auth/concierge/poll',
+                {'provider': provider, 'flow_id': fid, 'transaction_id': fid},
+            )
 
-        raise ValueError(f'Unsupported auth_flow provider: {provider!r}')
+        if action == 'complete':
+            fid = str(args.get('flow_id') or '').strip()
+            code = str(args.get('code') or '').strip()
+            if not fid or not code:
+                raise ValueError('flow_id and code are required when completing remote OAuth.')
+            return self.client.post(
+                '/api/compute/auth/concierge/complete',
+                {'provider': provider, 'flow_id': fid, 'code': code},
+            )
+
+        raise ValueError(f'Unsupported auth_flow action: {action!r}')
 
     def _tool_colab_runtimes(self, args: dict) -> dict:
         action = str(args.get('action') or 'list').strip().lower()
@@ -965,6 +988,10 @@ class AetherHubMcpServer:
             }
             if args.get('idle_release_sec') is not None:
                 body['idle_release_sec'] = int(args['idle_release_sec'])
+            if args.get('sliding_idle_minutes') is not None:
+                body['sliding_idle_minutes'] = float(args['sliding_idle_minutes'])
+            if args.get('hard_ttl_minutes') is not None:
+                body['hard_ttl_minutes'] = float(args['hard_ttl_minutes'])
             return self.client.post('/api/colab/runtimes/adopt', body)
         if action == 'unassign':
             return self.client.post('/api/colab/runtimes/unassign', {
@@ -993,6 +1020,18 @@ class AetherHubMcpServer:
             }
             if isinstance(args.get('downloads'), list):
                 body['downloads'] = args['downloads']
+            if isinstance(args.get('inject_tokens'), list):
+                body['inject_tokens'] = args['inject_tokens']
+            if args.get('artifact_dir'):
+                body['artifact_dir'] = str(args['artifact_dir'])
+            if args.get('artifact_glob'):
+                body['artifact_glob'] = str(args['artifact_glob'])
+            if args.get('local_pull_dir'):
+                body['local_pull_dir'] = str(args['local_pull_dir'])
+            if args.get('sliding_idle_minutes') is not None:
+                body['sliding_idle_minutes'] = float(args['sliding_idle_minutes'])
+            if args.get('hard_ttl_minutes') is not None:
+                body['hard_ttl_minutes'] = float(args['hard_ttl_minutes'])
             return self.client.post('/api/cloud/tasks', body)
         if action == 'status':
             task_id = str(args.get('task_id') or '').strip()
@@ -1000,12 +1039,22 @@ class AetherHubMcpServer:
                 raise ValueError('task_id is required when action="status".')
             tail = max(1, min(int(args.get('tail_lines') or 40), 120))
             return self.client.get(f'/api/cloud/tasks/{urllib.parse.quote(task_id, safe="")}?tail={tail}')
+        if action == 'pull':
+            task_id = str(args.get('task_id') or '').strip()
+            if not task_id:
+                raise ValueError('task_id is required when action="pull".')
+            body_pull = {}
+            if args.get('dest_dir'):
+                body_pull['dest_dir'] = str(args['dest_dir'])
+            elif args.get('local_pull_dir'):
+                body_pull['dest_dir'] = str(args['local_pull_dir'])
+            return self.client.post(f'/api/cloud/tasks/{urllib.parse.quote(task_id, safe="")}/pull', body_pull)
         if action == 'cancel':
             task_id = str(args.get('task_id') or '').strip()
             if not task_id:
                 raise ValueError('task_id is required when action="cancel".')
             return self.client.post(f'/api/cloud/tasks/{urllib.parse.quote(task_id, safe="")}/cancel', {})
-        raise ValueError(f'Unsupported cloud_task action: {action!r}. Use submit, status, list, or cancel.')
+        raise ValueError(f'Unsupported cloud_task action: {action!r}. Use submit, status, pull, list, or cancel.')
 
     def dispatch_tool(self, name: str, arguments: dict | None) -> tuple[dict, bool]:
         args = arguments if isinstance(arguments, dict) else {}

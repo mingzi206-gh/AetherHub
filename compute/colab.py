@@ -112,15 +112,40 @@ import json, sys
 from importlib import resources
 from colab_cli.auth import InstalledAppFlow, PUBLIC_SCOPES, REMOTE_REDIRECT_URI
 
+req = {}
+try:
+    raw = sys.stdin.read().strip()
+    if raw:
+        req = json.loads(raw)
+except Exception:
+    req = {}
+
 cfg_res = resources.files('colab_cli').joinpath('oauth_config.json')
 if not cfg_res.is_file():
     raise RuntimeError('colab_cli 内置 OAuth 配置缺失')
 client_config = json.loads(cfg_res.read_text(encoding='utf8'))
 scopes = list(dict.fromkeys([*PUBLIC_SCOPES, 'https://www.googleapis.com/auth/drive.file']))
 flow = InstalledAppFlow.from_client_config(client_config, scopes=scopes)
-flow.redirect_uri = REMOTE_REDIRECT_URI
-auth_url, _ = flow.authorization_url(access_type='offline', prompt='consent', token_usage='remote')
-print(json.dumps({'auth_url': auth_url, 'code_verifier': getattr(flow, 'code_verifier', '') or ''}))
+custom_redirect = str(req.get('redirect_uri') or '').strip()
+custom_state = str(req.get('state') or '').strip()
+if custom_redirect:
+    flow.redirect_uri = custom_redirect
+    kwargs = {'access_type': 'offline', 'prompt': 'consent'}
+    if custom_state:
+        kwargs['state'] = custom_state
+    auth_url, state = flow.authorization_url(**kwargs)
+else:
+    flow.redirect_uri = REMOTE_REDIRECT_URI
+    kwargs = {'access_type': 'offline', 'prompt': 'consent', 'token_usage': 'remote'}
+    if custom_state:
+        kwargs['state'] = custom_state
+    auth_url, state = flow.authorization_url(**kwargs)
+print(json.dumps({
+    'auth_url': auth_url,
+    'state': state or custom_state,
+    'redirect_uri': flow.redirect_uri,
+    'code_verifier': getattr(flow, 'code_verifier', '') or '',
+}))
 """
 
 _OAUTH_COMPLETE_SNIPPET = r"""
@@ -134,6 +159,7 @@ wb_root = payload['wb_root']
 token_name = payload['account']
 auth_code = payload['code']
 code_verifier = payload.get('code_verifier') or ''
+custom_redirect = str(payload.get('redirect_uri') or '').strip()
 
 sys.path.insert(0, wb_root)
 from compute.colab_runtime import resolve_colab_helpers
@@ -144,7 +170,7 @@ cfg_res = resources.files('colab_cli').joinpath('oauth_config.json')
 client_config = json.loads(cfg_res.read_text(encoding='utf8'))
 scopes = list(dict.fromkeys([*PUBLIC_SCOPES, 'https://www.googleapis.com/auth/drive.file']))
 flow = InstalledAppFlow.from_client_config(client_config, scopes=scopes)
-flow.redirect_uri = REMOTE_REDIRECT_URI
+flow.redirect_uri = custom_redirect or REMOTE_REDIRECT_URI
 if code_verifier:
     flow.code_verifier = code_verifier
 proxies = dict(getattr(settings, 'PROXIES', None) or {})
@@ -190,15 +216,24 @@ def _prune_oauth_flows(now=None):
         _OAUTH_FLOWS.pop(fid, None)
 
 
-def start_colab_oauth(config, raw_label: str, *, root=ROOT) -> dict:
+def start_colab_oauth(
+    config,
+    raw_label: str,
+    *,
+    root=ROOT,
+    redirect_uri: str = '',
+    state: str = '',
+) -> dict:
     """Create a browser OAuth authorization link for adding or re-authorizing a Google Colab account."""
     account_file, label = normalize_colab_account(raw_label)
     venv_py, _ = _replica_venv_python(config, root=root)
     if not venv_py:
-        raise Attention('未检测到 colab-replica 运行环境，无法发起 Google OAuth 授权。')
+        raise Attention('未检测到 Google Colab 运行环境（需要 Python 3.12+ 并安装 google-colab-cli，可执行 `pip install "aetherhub[colab]"` 或用 Python 3.12+ 运行 `uvx aetherhub`）。')
+    start_req = {'redirect_uri': str(redirect_uri or '').strip(), 'state': str(state or '').strip()}
     try:
         proc = subprocess.run(
             [venv_py, '-B', '-X', 'utf8', '-c', _OAUTH_START_SNIPPET],
+            input=json.dumps(start_req),
             capture_output=True,
             text=True,
             timeout=20,
@@ -220,9 +255,18 @@ def start_colab_oauth(config, raw_label: str, *, root=ROOT) -> dict:
             'account': account_file,
             'label': label,
             'code_verifier': str(data.get('code_verifier') or ''),
+            'redirect_uri': str(data.get('redirect_uri') or ''),
+            'state': str(data.get('state') or state or ''),
             'created_at': time.monotonic(),
         }
-    return {'flow_id': flow_id, 'account': account_file, 'label': label, 'auth_url': auth_url}
+    return {
+        'flow_id': flow_id,
+        'account': account_file,
+        'label': label,
+        'auth_url': auth_url,
+        'state': str(data.get('state') or state or ''),
+        'redirect_uri': str(data.get('redirect_uri') or ''),
+    }
 
 
 def complete_colab_oauth(config, flow_id: str, auth_code: str, *, root=ROOT) -> dict:
@@ -237,13 +281,14 @@ def complete_colab_oauth(config, flow_id: str, auth_code: str, *, root=ROOT) -> 
         raise Attention('本次授权会话已过期，请重新点击「生成授权链接」。')
     venv_py, replica_root = _replica_venv_python(config, root=root)
     if not venv_py:
-        raise Attention('未检测到 colab-replica 运行环境。')
+        raise Attention('未检测到 Google Colab 运行环境（缺少 google-colab-cli）。')
     req_payload = {
         'replica_root': str(replica_root),
         'wb_root': str(Path(root).resolve()),
         'account': entry['account'],
         'code': clean_code,
         'code_verifier': entry['code_verifier'],
+        'redirect_uri': entry.get('redirect_uri') or '',
     }
     try:
         proc = subprocess.run(
@@ -274,7 +319,7 @@ def delete_colab_account(config, account_file: str, *, root=ROOT) -> dict:
         raise Attention('无效的 Colab 账号文件名。')
     venv_py, replica_root = _replica_venv_python(config, root=root)
     if not venv_py:
-        raise Attention('未检测到 colab-replica 运行环境。')
+        raise Attention('未检测到 Google Colab 运行环境（缺少 google-colab-cli）。')
     proc = subprocess.run(
         [venv_py, '-B', '-X', 'utf8', '-c', _DELETE_ACCOUNT_SNIPPET, str(replica_root), str(Path(root).resolve()), clean],
         capture_output=True,

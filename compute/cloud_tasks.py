@@ -29,10 +29,12 @@ _FLAGS = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
 TASK_ID_RE = re.compile(r'^[a-z0-9_-]{4,40}$')
 SAFE_FILENAME_RE = re.compile(r'^[a-zA-Z0-9._-]{1,180}$')
 ACTIVE_STAGES = frozenset({'submitted', 'starting', 'downloading', 'running'})
+ALLOWED_INJECT_TOKENS = frozenset({'hf', 'modelscope'})
 
 # Self-contained stdlib-only remote runner executed detached on Colab or Linux SSH GPU hosts.
 REMOTE_TASK_RUNNER_PY = r'''#!/usr/bin/env python3
-"""AetherHub detached remote task runner (aria2c prefetch + 10s heartbeat + atomic status.json)."""
+"""AetherHub detached remote task runner (aria2c prefetch + hardware telemetry + atomic artifacts + 10s heartbeat)."""
+import fnmatch
 import hashlib
 import json
 import os
@@ -48,12 +50,14 @@ import urllib.request
 TASK_DIR = Path(__file__).resolve().parent
 PAYLOAD_PATH = TASK_DIR / 'payload.json'
 STATUS_PATH = TASK_DIR / 'status.json'
+PROGRESS_PATH = TASK_DIR / 'progress.json'
 LOG_PATH = TASK_DIR / 'task.log'
 PID_PATH = TASK_DIR / 'task.pid'
 DRIVE_CACHE_ROOT = Path('/content/drive/MyDrive/AetherHubCache/downloads')
 
 _STATUS_LOCK = threading.Lock()
 _STOP_HB = threading.Event()
+_ARTIFACT_CFG = {'dir': '', 'glob': '*'}
 _STATE = {
     'task_id': '',
     'stage': 'starting',
@@ -66,11 +70,111 @@ _STATE = {
     'exit_code': None,
     'log_bytes': 0,
     'downloads': [],
+    'hardware': {},
+    'progress': None,
+    'artifacts': [],
     'error': '',
 }
 
 
-def _write_status(**updates):
+def _probe_hardware():
+    gpu_name = ''
+    vram_gb = 0
+    ram_gb = 0
+    try:
+        meminfo = Path('/proc/meminfo')
+        if meminfo.is_file():
+            for ln in meminfo.read_text(encoding='utf8', errors='ignore').splitlines():
+                if ln.startswith('MemTotal:'):
+                    kb = int(ln.split()[1])
+                    ram_gb = max(1, int(round(kb / (1024 * 1024))))
+                    break
+    except Exception:
+        pass
+    try:
+        if shutil.which('nvidia-smi'):
+            out = subprocess.check_output(
+                ['nvidia-smi', '--query-gpu=name,memory.total', '--format=csv,noheader,nounits'],
+                text=True,
+                timeout=8,
+            ).strip().splitlines()
+            if out:
+                parts = [p.strip() for p in out[0].split(',')]
+                gpu_name = parts[0] if parts else ''
+                total_mb = sum(int(float(ln.split(',')[1].strip())) for ln in out if ',' in ln)
+                vram_gb = max(0, int(round(total_mb / 1024.0)))
+    except Exception:
+        pass
+    if vram_gb >= 75:
+        tier = 'bf16_full'
+    elif vram_gb >= 36:
+        tier = 'bf16_offload'
+    elif vram_gb >= 20:
+        tier = 'fp8_layerwise'
+    else:
+        tier = 'low_vram'
+    return {
+        'gpu_name': gpu_name,
+        'vram_gb': vram_gb,
+        'ram_gb': ram_gb,
+        'precision_tier': tier,
+    }
+
+
+def _scan_artifacts(*, final_pass=False):
+    art_dir_raw = str(_ARTIFACT_CFG.get('dir') or '').strip()
+    if not art_dir_raw:
+        return []
+    art_dir = Path(art_dir_raw).expanduser()
+    if not art_dir.is_dir():
+        return []
+    pattern = str(_ARTIFACT_CFG.get('glob') or '*').strip() or '*'
+    now = time.time()
+    out = []
+    try:
+        for p in sorted(art_dir.rglob('*')):
+            if not p.is_file():
+                continue
+            name = p.name
+            if name.startswith('.') or name.endswith(('.part', '.tmp', '.incomplete')):
+                continue
+            rel = p.relative_to(art_dir).as_posix()
+            if not (fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(rel, pattern)):
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_size <= 0:
+                continue
+            # Skip actively written files during live run unless on final pass
+            if not final_pass and (now - st.st_mtime) < 2.0:
+                continue
+            out.append({
+                'rel_path': rel,
+                'remote_path': str(p),
+                'size_bytes': int(st.st_size),
+                'mtime': round(float(st.st_mtime), 2),
+                'ready': True,
+            })
+            if len(out) >= 200:
+                break
+    except Exception:
+        pass
+    return out
+
+
+def _read_progress():
+    if not PROGRESS_PATH.is_file():
+        return None
+    try:
+        data = json.loads(PROGRESS_PATH.read_text(encoding='utf8'))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_status(*, final_pass=False, **updates):
     with _STATUS_LOCK:
         now = time.time()
         _STATE.update(updates)
@@ -80,6 +184,11 @@ def _write_status(**updates):
             _STATE['log_bytes'] = LOG_PATH.stat().st_size if LOG_PATH.is_file() else 0
         except OSError:
             pass
+        prog = _read_progress()
+        if prog is not None:
+            _STATE['progress'] = prog
+        if _ARTIFACT_CFG.get('dir'):
+            _STATE['artifacts'] = _scan_artifacts(final_pass=final_pass)
         tmp = STATUS_PATH.with_suffix('.json.tmp')
         tmp.write_text(json.dumps(_STATE, ensure_ascii=False, indent=2), encoding='utf8')
         tmp.replace(STATUS_PATH)
@@ -262,16 +371,40 @@ def _run_downloads(downloads, workdir, use_drive_cache):
 
 def main():
     payload = json.loads(PAYLOAD_PATH.read_text(encoding='utf8'))
+    # Scrub sensitive env & download auth headers from payload.json immediately after loading into memory
+    try:
+        sanitized = dict(payload)
+        if isinstance(sanitized.get('env'), dict):
+            sanitized['env'] = {k: '[REDACTED]' for k in sanitized['env'].keys()}
+        if isinstance(sanitized.get('downloads'), list):
+            sanitized['downloads'] = [
+                {k: v for k, v in d.items() if k != 'headers'} if isinstance(d, dict) else d
+                for d in sanitized['downloads']
+            ]
+        PAYLOAD_PATH.write_text(json.dumps(sanitized, ensure_ascii=False), encoding='utf8')
+    except OSError:
+        pass
+
     task_id = str(payload.get('task_id') or TASK_DIR.name)
     _STATE['task_id'] = task_id
+    workdir = Path(str(payload.get('workdir') or '/content')).expanduser()
+    workdir.mkdir(parents=True, exist_ok=True)
+    art_dir_raw = str(payload.get('artifact_dir') or '').strip()
+    if art_dir_raw:
+        art_p = Path(art_dir_raw)
+        if not art_p.is_absolute():
+            art_p = workdir / art_p
+        art_p.mkdir(parents=True, exist_ok=True)
+        _ARTIFACT_CFG['dir'] = str(art_p)
+        _ARTIFACT_CFG['glob'] = str(payload.get('artifact_glob') or '*').strip() or '*'
+
+    hw = _probe_hardware()
     PID_PATH.write_text(str(os.getpid()), encoding='utf8')
-    _write_status(stage='starting', pid=os.getpid())
+    _write_status(stage='starting', pid=os.getpid(), hardware=hw)
 
     hb = threading.Thread(target=_heartbeat_loop, daemon=True)
     hb.start()
     try:
-        workdir = Path(str(payload.get('workdir') or '/content')).expanduser()
-        workdir.mkdir(parents=True, exist_ok=True)
         downloads = payload.get('downloads') or []
         use_drive_cache = bool(payload.get('use_drive_cache', True))
         if downloads:
@@ -281,6 +414,13 @@ def main():
         script = str(payload.get('script') or '')
         env = dict(os.environ)
         env['PYTHONUNBUFFERED'] = '1'
+        env['AETHERHUB_GPU_NAME'] = str(hw.get('gpu_name') or '')
+        env['AETHERHUB_VRAM_GB'] = str(hw.get('vram_gb') or 0)
+        env['AETHERHUB_RAM_GB'] = str(hw.get('ram_gb') or 0)
+        env['AETHERHUB_PRECISION_TIER'] = str(hw.get('precision_tier') or 'low_vram')
+        env['AETHERHUB_PROGRESS_FILE'] = str(PROGRESS_PATH)
+        if _ARTIFACT_CFG.get('dir'):
+            env['AETHERHUB_ARTIFACT_DIR'] = _ARTIFACT_CFG['dir']
         for ek, ev in (payload.get('env') or {}).items():
             env[str(ek)] = str(ev)
 
@@ -289,7 +429,7 @@ def main():
             script_path = TASK_DIR / 'user_script.py'
             script_path.write_text(script, encoding='utf8')
             _write_status(stage='running')
-            _log(f'Running Python script in {workdir}')
+            _log(f'Running Python script in {workdir} (tier={hw["precision_tier"]}, vram={hw["vram_gb"]}GB)')
             with LOG_PATH.open('ab') as log_fh:
                 proc = subprocess.Popen(
                     [sys.executable, '-u', str(script_path)],
@@ -303,7 +443,7 @@ def main():
                 exit_code = proc.wait()
         elif command:
             _write_status(stage='running')
-            _log(f'Running command in {workdir}: {command[:200]}')
+            _log(f'Running command in {workdir} (tier={hw["precision_tier"]}, vram={hw["vram_gb"]}GB): {command[:200]}')
             shell_cmd = ['bash', '-lc', command] if shutil.which('bash') else [command]
             use_shell = not shutil.which('bash')
             with LOG_PATH.open('ab') as log_fh:
@@ -324,10 +464,18 @@ def main():
         stage = 'completed' if exit_code == 0 else 'failed'
         err_msg = '' if exit_code == 0 else f'Process exited with status {exit_code}'
         _log(f'Task finished: stage={stage}, exit_code={exit_code}')
-        _write_status(stage=stage, exit_code=exit_code, child_pid=None, finished_at=round(time.time(), 2), error=err_msg)
+        _write_status(
+            final_pass=True,
+            stage=stage,
+            exit_code=exit_code,
+            child_pid=None,
+            finished_at=round(time.time(), 2),
+            error=err_msg,
+        )
     except Exception as exc:
         _log(f'Task error: {type(exc).__name__}: {exc}')
         _write_status(
+            final_pass=True,
             stage='failed',
             exit_code=1,
             child_pid=None,
@@ -456,6 +604,34 @@ with sess:
             'total_log_lines': len(lines),
             'alive': alive,
         }, ensure_ascii=False))
+
+    elif op == 'fetch_file':
+        from pathlib import Path
+        remote_path = str(req.get('remote_path') or '').strip()
+        local_dest = Path(str(req.get('local_dest') or '').strip())
+        rel = remote_path.lstrip('/')
+        local_dest.parent.mkdir(parents=True, exist_ok=True)
+        part = local_dest.with_name(local_dest.name + '.part')
+        # Stream raw binary directly over Colab Jupyter /files/ endpoint (no base64 RAM bloat)
+        r = sess.get(f'{p_url}/files/{rel}', params=params, headers=hdrs, stream=True, timeout=(15, 180))
+        if r.status_code == 200:
+            written = 0
+            with part.open('wb') as fh:
+                for chunk in r.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        fh.write(chunk)
+                        written += len(chunk)
+            part.replace(local_dest)
+            print(json.dumps({'ok': True, 'bytes': written, 'local_dest': str(local_dest)}))
+        else:
+            # Fallback to /api/contents/ if /files/ is unavailable
+            r2 = sess.get(f'{p_url}/api/contents/{rel}', params={**params, 'format': 'base64'}, headers=hdrs, timeout=60)
+            r2.raise_for_status()
+            data = r2.json()
+            raw = base64.b64decode(str(data.get('content') or '').encode('ascii'))
+            part.write_bytes(raw)
+            part.replace(local_dest)
+            print(json.dumps({'ok': True, 'bytes': len(raw), 'local_dest': str(local_dest)}))
 
     elif op == 'cancel':
         pid = int(req.get('pid') or 0)
@@ -586,7 +762,7 @@ class CloudTaskManager:
             return self._colab_io_fn(op, account, endpoint, req)
         venv_py, replica_root = compute_colab._replica_venv_python(self.config, root=ROOT)
         if not venv_py:
-            raise Attention('未检测到 Colab 运行环境（缺少 colab-cli）。')
+            raise Attention('未检测到 Google Colab 运行环境（需要 Python 3.12+ 并安装 `google-colab-cli`）。')
         req_b64 = base64.b64encode(json.dumps(req, ensure_ascii=False).encode('utf8')).decode('ascii')
         proc = subprocess.run(
             [
@@ -654,6 +830,14 @@ class CloudTaskManager:
             'heartbeat_age_sec': round(hb_age, 1),
             'log_bytes': int(rec.get('log_bytes') or 0),
             'downloads': rec.get('downloads') or [],
+            'hardware': rec.get('hardware') or {},
+            'progress': rec.get('progress'),
+            'artifact_dir': rec.get('artifact_dir', ''),
+            'artifact_glob': rec.get('artifact_glob', '*'),
+            'local_pull_dir': rec.get('local_pull_dir', ''),
+            'artifacts': rec.get('artifacts') or [],
+            'pulled_artifacts': rec.get('pulled_artifacts') or {},
+            'injected_tokens': rec.get('injected_tokens') or [],
             'error': rec.get('error', ''),
             'reserve_minutes_after': float(rec.get('reserve_minutes_after') or 0.0),
         }
@@ -664,6 +848,47 @@ class CloudTaskManager:
         with self._lock:
             ordered = sorted(self._tasks.values(), key=lambda t: float(t.get('created_at') or 0), reverse=True)
             return [self._public_task(t, now) for t in ordered[:cap]]
+
+    def _resolve_injected_tokens(self, inject_tokens: list[str] | None) -> tuple[dict[str, str], list[str], str]:
+        """Load whitelisted Hub tokens server-side so plaintext secrets never pass through LLM chat."""
+        if not inject_tokens:
+            return {}, [], ''
+        wanted: list[str] = []
+        for raw in inject_tokens:
+            name = str(raw or '').strip().lower()
+            if not name:
+                continue
+            if name not in ALLOWED_INJECT_TOKENS:
+                raise Attention(f'不支持的密钥注入类型：{name!r}（仅支持 hf、modelscope）。')
+            if name not in wanted:
+                wanted.append(name)
+        env_inject: dict[str, str] = {}
+        injected_names: list[str] = []
+        hf_tok = ''
+        try:
+            import runtime_versions
+            hub_toks = runtime_versions.load_hub_tokens(self.config) or {}
+        except Exception:
+            hub_toks = {}
+
+        if 'hf' in wanted:
+            hf_tok = str(hub_toks.get('hf_token') or os.environ.get('HF_TOKEN') or '').strip()
+            if hf_tok:
+                env_inject['HF_TOKEN'] = hf_tok
+                env_inject['HUGGING_FACE_HUB_TOKEN'] = hf_tok
+                injected_names.append('hf')
+        if 'modelscope' in wanted:
+            from compute import modelscope as compute_ms
+            ms_tok = str(
+                hub_toks.get('modelscope_token')
+                or compute_ms.load_modelscope_access_token(self.config, root=self.root)
+                or ''
+            ).strip()
+            if ms_tok:
+                env_inject['MODELSCOPE_API_TOKEN'] = ms_tok
+                env_inject['MODELSCOPE_SDK_TOKEN'] = ms_tok
+                injected_names.append('modelscope')
+        return env_inject, injected_names, hf_tok
 
     def submit_task(
         self,
@@ -678,7 +903,13 @@ class CloudTaskManager:
         label: str = '',
         use_drive_cache: bool = True,
         env: dict | None = None,
+        inject_tokens: list[str] | None = None,
+        artifact_dir: str = '',
+        artifact_glob: str = '*',
+        local_pull_dir: str = '',
         reserve_minutes_after: float = 0.0,
+        sliding_idle_minutes: float | None = None,
+        hard_ttl_minutes: float | None = None,
     ) -> dict:
         clean_cmd = str(command or '').strip()
         clean_script = str(script or '')
@@ -690,6 +921,24 @@ class CloudTaskManager:
         task_id = f"t_{time.strftime('%H%M%S')}_{secrets.token_hex(4)}"
         now = float(self._clock())
         clean_env = {str(k): str(v) for k, v in (env or {}).items() if str(k).strip()} if isinstance(env, dict) else {}
+        secret_env, injected_names, hf_tok = self._resolve_injected_tokens(inject_tokens)
+        for sk, sv in secret_env.items():
+            clean_env.setdefault(sk, sv)
+        # Auto-attach HF Authorization header for huggingface.co downloads when hf token is injected
+        if hf_tok and clean_downloads:
+            for item in clean_downloads:
+                host = (urlsplit(item['url']).hostname or '').lower()
+                if host == 'huggingface.co' or host.endswith('.huggingface.co'):
+                    hdrs = dict(item.get('headers') or {})
+                    if not any(k.lower() == 'authorization' for k in hdrs):
+                        hdrs['Authorization'] = f'Bearer {hf_tok}'
+                        item['headers'] = hdrs
+
+        clean_art_dir = str(artifact_dir or '').strip()
+        if clean_art_dir and '..' in Path(clean_art_dir).parts:
+            raise Attention('artifact_dir 不允许包含上级目录遍历。')
+        clean_art_glob = str(artifact_glob or '*').strip() or '*'
+        clean_pull_dir = str(local_pull_dir or '').strip()
         reserve_after = max(0.0, min(float(reserve_minutes_after or 0.0), 720.0))
 
         payload = {
@@ -699,6 +948,8 @@ class CloudTaskManager:
             'downloads': clean_downloads,
             'workdir': workdir.strip() or ('/content' if clean_target == 'colab' else '~/aetherhub-work'),
             'use_drive_cache': bool(use_drive_cache),
+            'artifact_dir': clean_art_dir,
+            'artifact_glob': clean_art_glob,
             'env': clean_env,
         }
         # Strip custom download headers before storing in local ledger
@@ -725,14 +976,16 @@ class CloudTaskManager:
                     'runner_py': REMOTE_TASK_RUNNER_PY,
                 },
             )
-            # Keep existing lease warm or auto-adopt if reserve_minutes_after > 0
-            if reserve_after > 0:
+            # Keep existing lease warm or auto-adopt with Warm Lease v2 settings
+            if reserve_after > 0 or sliding_idle_minutes is not None or hard_ttl_minutes is not None:
                 try:
                     self.colab_registry.adopt_runtime(
                         account=acc,
                         endpoint=ep,
                         label=label or f'Task {task_id}',
                         reserve_minutes=reserve_after,
+                        sliding_idle_minutes=sliding_idle_minutes,
+                        hard_ttl_minutes=hard_ttl_minutes,
                         auto_unassign=True,
                     )
                 except Exception:
@@ -762,6 +1015,14 @@ class CloudTaskManager:
                 'finished_at': None,
                 'log_bytes': 0,
                 'downloads': public_downloads,
+                'hardware': {},
+                'progress': None,
+                'artifact_dir': clean_art_dir,
+                'artifact_glob': clean_art_glob,
+                'local_pull_dir': clean_pull_dir,
+                'artifacts': [],
+                'pulled_artifacts': {},
+                'injected_tokens': injected_names,
                 'error': '',
                 'reserve_minutes_after': reserve_after,
             }
@@ -805,6 +1066,14 @@ class CloudTaskManager:
                 'finished_at': None,
                 'log_bytes': 0,
                 'downloads': public_downloads,
+                'hardware': {},
+                'progress': None,
+                'artifact_dir': clean_art_dir,
+                'artifact_glob': clean_art_glob,
+                'local_pull_dir': clean_pull_dir,
+                'artifacts': [],
+                'pulled_artifacts': {},
+                'injected_tokens': injected_names,
                 'error': '',
                 'reserve_minutes_after': 0.0,
             }
@@ -874,7 +1143,11 @@ class CloudTaskManager:
 
             prev_stage = rec.get('stage')
             if st:
-                for k in ('stage', 'pid', 'child_pid', 'exit_code', 'started_at', 'updated_at', 'heartbeat_at', 'finished_at', 'log_bytes', 'downloads', 'error'):
+                for k in (
+                    'stage', 'pid', 'child_pid', 'exit_code', 'started_at', 'updated_at',
+                    'heartbeat_at', 'finished_at', 'log_bytes', 'downloads', 'hardware',
+                    'progress', 'artifacts', 'error',
+                ):
                     if k in st and st[k] is not None:
                         rec[k] = st[k]
             if log_tail:
@@ -905,6 +1178,113 @@ class CloudTaskManager:
             'alive': alive,
             'total_log_lines': total_log_lines,
             'log_tail': log_tail,
+        }
+
+    def pull_artifacts(self, task_id: str, *, dest_dir: str = '', refresh: bool = True) -> dict:
+        """Incrementally pull newly completed remote artifacts into dest_dir (survives disconnects/handoffs)."""
+        clean_id = str(task_id or '').strip()
+        if not TASK_ID_RE.fullmatch(clean_id):
+            raise Attention('无效的 task_id。')
+        if refresh:
+            self.poll_task(clean_id, tail_lines=10, refresh=True)
+        with self._lock:
+            rec = dict(self._tasks[clean_id]) if clean_id in self._tasks else None
+        if rec is None:
+            raise Attention(f'未找到后台任务：{clean_id}')
+
+        target_dir_raw = str(dest_dir or rec.get('local_pull_dir') or '').strip()
+        if not target_dir_raw:
+            target_dir = self.root / 'private' / 'task-artifacts' / clean_id
+        else:
+            target_dir = Path(target_dir_raw).expanduser()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_root = target_dir.resolve()
+
+        artifacts = list(rec.get('artifacts') or [])
+        pulled_map = dict(rec.get('pulled_artifacts') or {})
+        newly_pulled: list[dict] = []
+        skipped = 0
+        errors: list[dict] = []
+
+        for item in artifacts:
+            if not isinstance(item, dict) or not item.get('ready', True):
+                continue
+            rel = str(item.get('rel_path') or '').strip().replace('\\', '/').lstrip('/')
+            remote_path = str(item.get('remote_path') or '').strip()
+            expected_size = int(item.get('size_bytes') or 0)
+            if not rel or not remote_path or '..' in Path(rel).parts:
+                continue
+            local_path = (target_root / rel).resolve()
+            try:
+                local_path.relative_to(target_root)
+            except ValueError:
+                continue
+
+            prev = pulled_map.get(rel)
+            if (
+                local_path.is_file()
+                and expected_size > 0
+                and local_path.stat().st_size == expected_size
+                and isinstance(prev, dict)
+                and int(prev.get('size_bytes') or 0) == expected_size
+            ):
+                skipped += 1
+                continue
+
+            try:
+                if rec.get('target_kind') == 'colab':
+                    res = self._colab_io(
+                        'fetch_file',
+                        rec['account'],
+                        rec['endpoint'],
+                        {'remote_path': remote_path, 'local_dest': str(local_path)},
+                    )
+                    got_bytes = int(res.get('bytes') or (local_path.stat().st_size if local_path.is_file() else 0))
+                elif rec.get('target_kind') == 'ssh':
+                    code = (
+                        'import base64, pathlib\n'
+                        f'p = pathlib.Path({repr(remote_path)})\n'
+                        'print(base64.b64encode(p.read_bytes()).decode("ascii"))\n'
+                    )
+                    b64_out = (self._ssh_exec(rec['ssh_alias'], code, timeout=90) or '').strip()
+                    raw_bytes = base64.b64decode(b64_out.encode('ascii'))
+                    local_path.parent.mkdir(parents=True, exist_ok=True)
+                    part = local_path.with_name(local_path.name + '.part')
+                    part.write_bytes(raw_bytes)
+                    part.replace(local_path)
+                    got_bytes = len(raw_bytes)
+                else:
+                    continue
+                entry = {
+                    'rel_path': rel,
+                    'local_path': str(local_path),
+                    'size_bytes': got_bytes,
+                    'pulled_at': round(float(self._clock()), 2),
+                }
+                pulled_map[rel] = entry
+                newly_pulled.append(entry)
+            except Exception as exc:
+                errors.append({'rel_path': rel, 'error': str(exc)[:180]})
+
+        with self._lock:
+            if clean_id in self._tasks:
+                self._tasks[clean_id]['pulled_artifacts'] = pulled_map
+                if target_dir_raw:
+                    self._tasks[clean_id]['local_pull_dir'] = str(target_root)
+                self._save_store_locked()
+        if newly_pulled and rec.get('target_kind') == 'colab' and self.colab_registry is not None and rec.get('endpoint'):
+            self.colab_registry.touch_activity(rec['endpoint'])
+
+        return {
+            'ok': len(errors) == 0,
+            'task_id': clean_id,
+            'dest_dir': str(target_root),
+            'total_remote_artifacts': len(artifacts),
+            'pulled_now': newly_pulled,
+            'pulled_now_count': len(newly_pulled),
+            'skipped_existing': skipped,
+            'total_pulled': len(pulled_map),
+            'errors': errors,
         }
 
     def cancel_task(self, task_id: str) -> dict:

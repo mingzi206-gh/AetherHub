@@ -7,6 +7,8 @@ import re
 import secrets
 import time
 
+import requests
+
 from gateway import Attention, Stopped, atomic_json, session
 import model_catalog as catalog
 
@@ -37,14 +39,17 @@ def kaggle_api(config):
     ssl_ca = os.environ.get('SSL_CERT_FILE', '').strip()
     if ssl_ca and Path(ssl_ca).is_file() and not os.environ.get('REQUESTS_CA_BUNDLE'):
         os.environ['REQUESTS_CA_BUNDLE'] = ssl_ca
+    try:
+        from kaggle.api.kaggle_api_extended import KaggleApi
+    except ImportError:
+        raise Attention('当前环境未安装 kaggle SDK，请执行 `pip install "aetherhub[kaggle]"` 或升级至最新版 `uvx aetherhub`。') from None
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         try:
-            from kaggle.api.kaggle_api_extended import KaggleApi
             api = KaggleApi()
             api.authenticate()
             return api
         except (Exception, SystemExit):
-            raise Attention('Kaggle 尚未登录。请在本机执行 kaggle auth login，完成后再次准备。') from None
+            raise Attention('Kaggle 尚未登录。请通过 Agent 引导登录（aetherhub_auth_flow）或执行 `aetherhub auth kaggle --start` 完成后重试。') from None
 
 
 def kernel_state(value):

@@ -1391,9 +1391,14 @@ def _cli_doctor(config, data_dir, *, as_json=False):
 
 
 def _cli_auth(config, target, args, data_dir):
-    from compute import auth_sync, modelscope as compute_ms, radeon_rcc, remote_browser_auth
+    from compute import auth_concierge, auth_sync, modelscope as compute_ms, radeon_rcc, remote_browser_auth
 
     provider = (target or '').strip().lower()
+
+    if provider in {'', 'discover', 'all'}:
+        res = auth_concierge.discover_providers(config, root=data_dir, auto_refresh_modelscope=True)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
 
     # ModelScope official AccessToken login (PRIMARY path: zero browser, zero slider, zero tunnel, auto-refresh!)
     if provider == 'modelscope' and not any((
@@ -1906,6 +1911,8 @@ def main(argv=None):
     parser.add_argument('--dry-run', action='store_true', help='run 模式：仅打印脱敏启动参数，不实际拉起进程')
     parser.add_argument('--endpoint', type=str, default='', help='colab/task 模式：指定 Colab 运行时 endpoint ID')
     parser.add_argument('--reserve-minutes', type=float, default=0.0, help='colab/task 模式：留座倒计时（分钟），超时未续接自动释放停扣费')
+    parser.add_argument('--sliding-idle', type=float, default=-1.0, help='colab/task 模式：Warm Lease v2 滑动空闲窗口（分钟，例如 20）')
+    parser.add_argument('--hard-ttl', type=float, default=-1.0, help='colab/task 模式：Warm Lease v2 绝对硬上限死人开关（分钟，例如 105）')
     parser.add_argument('--idle-release', type=int, default=-1, help='colab 模式：空闲自动释放秒数（默认沿用全局配置，0 关闭）')
     parser.add_argument('--project', type=str, default='', help='colab 模式：登记留座归属项目名（如 liyu-shootout）')
     parser.add_argument('--label', type=str, default='', help='colab/task 模式：自定义显示备注')
@@ -1914,6 +1921,10 @@ def main(argv=None):
     parser.add_argument('--cmd', type=str, default='', help='task submit 模式：后台脱壳执行的 shell 命令')
     parser.add_argument('--script-file', type=str, default='', help='task submit 模式：上传并后台执行的本地 Python 脚本路径')
     parser.add_argument('--download', action='append', default=[], help='task submit 模式：通过 aria2c -x16 -s16 预下载的 URL（可重复传参）')
+    parser.add_argument('--inject-tokens', type=str, default='', help='task submit 模式：服务端安全注入 Hub 令牌（逗号分隔，如 hf,modelscope）')
+    parser.add_argument('--artifact-dir', type=str, default='', help='task submit 模式：监控并上报已完成产物的远端目录')
+    parser.add_argument('--artifact-glob', type=str, default='*', help='task submit 模式：产物通配符（如 *.mp4）')
+    parser.add_argument('--pull-dir', type=str, default='', help='task submit/pull 模式：增量回传产物的本机目标目录')
     parser.add_argument('--workdir', type=str, default='', help='task submit 模式：远端工作目录（Colab 默认 /content）')
     parser.add_argument('--no-drive-cache', action='store_true', help='task submit 模式：禁用 Google Drive 下载缓存')
     parser.add_argument('--tail', type=int, default=40, help='task status 模式：拉取最新日志行数（默认 40）')
@@ -2008,6 +2019,10 @@ def main(argv=None):
                 call_args['endpoint'] = args.endpoint
             if args.reserve_minutes > 0:
                 call_args['reserve_minutes'] = args.reserve_minutes
+            if args.sliding_idle >= 0:
+                call_args['sliding_idle_minutes'] = args.sliding_idle
+            if args.hard_ttl >= 0:
+                call_args['hard_ttl_minutes'] = args.hard_ttl
             if args.idle_release >= 0:
                 call_args['idle_release_sec'] = args.idle_release
             if args.project:
@@ -2051,19 +2066,33 @@ def main(argv=None):
                 'use_drive_cache': not args.no_drive_cache,
                 'reserve_minutes_after': args.reserve_minutes,
             })
+            if args.inject_tokens:
+                call_args['inject_tokens'] = [x.strip() for x in args.inject_tokens.split(',') if x.strip()]
+            if args.artifact_dir:
+                call_args['artifact_dir'] = args.artifact_dir
+            if args.artifact_glob and args.artifact_glob != '*':
+                call_args['artifact_glob'] = args.artifact_glob
+            if args.pull_dir:
+                call_args['local_pull_dir'] = args.pull_dir
+            if args.sliding_idle >= 0:
+                call_args['sliding_idle_minutes'] = args.sliding_idle
+            if args.hard_ttl >= 0:
+                call_args['hard_ttl_minutes'] = args.hard_ttl
             if '--account' in (argv if argv is not None else sys.argv[1:]):
                 call_args['account'] = args.account
             if args.endpoint:
                 call_args['endpoint'] = args.endpoint
-        elif sub in {'status', 'cancel'}:
+        elif sub in {'status', 'pull', 'cancel'}:
             tid = args.extra[0] if args.extra else ''
             call_args['task_id'] = tid
             if sub == 'status':
                 call_args['tail_lines'] = args.tail
+            elif sub == 'pull' and args.pull_dir:
+                call_args['dest_dir'] = args.pull_dir
         elif sub == 'list':
             pass
         else:
-            print('Usage: aetherhub task <submit|status|list|cancel> [--cmd "..."] [--download <url>] [--reserve-minutes <min>] [task_id]', file=sys.stderr)
+            print('Usage: aetherhub task <submit|status|pull|list|cancel> [--cmd "..."] [--inject-tokens hf] [--artifact-dir /content/out] [--pull-dir ./out] [task_id]', file=sys.stderr)
             return 2
         res, is_err = srv.dispatch_tool('aetherhub_cloud_task', call_args)
         print(json.dumps(res, ensure_ascii=False, indent=2))

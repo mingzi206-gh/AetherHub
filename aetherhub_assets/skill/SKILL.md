@@ -16,6 +16,12 @@ Use AetherHub to inspect your compute pool, deploy open-weight models on free cl
 
 ## Core Operating Rules
 
+0. **Zero-Friction Onboarding right after install (Agent Auth Concierge)**:
+   - Right after installing AetherHub (`aetherhub agent install ...`) or whenever `aetherhub_compute_status` shows 0 authenticated cloud GPU providers, proactively call `aetherhub_auth_flow(action="discover")` first to auto-reuse any existing local credentials and list missing free cloud pools (`radeon` 48G, `colab` 15G, `kaggle` 30G, `modelscope` 192G+24G).
+   - Offer to sign in for the user one provider at a time via `aetherhub_auth_flow(provider=..., action="start", open_browser=true)` and poll via `action="poll"` until authenticated:
+     - **Radeon 48G**: Opens official AMD device-link page -> user clicks Approve once -> `poll` finishes automatically.
+     - **Colab 15G/Pro+ & Kaggle 30G**: On desktop, opens official RFC 8252 `http://localhost` loopback OAuth -> user clicks Allow once (zero code copy-paste!) -> `poll` finishes automatically. On headless/Muse, degrades cleanly to `auth_url` + `action="complete"`.
+     - **ModelScope 192G/24G**: On desktop, opens the strictly-loopback `127.0.0.1` setup vault page (auto-submits pasted Access Token for permanent auto-refresh, OR 1-click Desktop QR login window) -> `poll` finishes automatically.
 1. **Always inspect before deploying**:
    - Call `aetherhub_status` to check already-running models, active deployments, and gateway health. Reuse a warm, compatible service when one is already online.
    - Call `aetherhub_compute_status` (pass `refresh=true` if stale) to see local GPU/Apple Silicon Metal memory, Ollama models, SSH hosts, and cloud login/quota/pool status.
@@ -28,18 +34,19 @@ Use AetherHub to inspect your compute pool, deploy open-weight models on free cl
 4. **Radeon Cloud 48GB is hands-free**:
    - Do not ask the user to manually spam or babysit Radeon Cloud launches. Submitting `aetherhub_deploy(model=..., machine="radeon")` automatically joins AMD's official queue and keeps requeueing in the background until a 48GB GPU lands or the user cancels.
 5. **Never ask for raw passwords, cookies, or API tokens in chat**:
-   - Use `aetherhub_auth_flow` for official zero-F12 device-link / OAuth sign-in (`radeon`, `colab`).
-   - For `modelscope` or `kaggle`, instruct the user to run the official stdin/CLI command in their terminal (`echo "<TOKEN>" | aetherhub auth modelscope --token-stdin` or `aetherhub auth kaggle --start`) so secrets never enter chat transcripts.
+   - Always use `aetherhub_auth_flow` (`discover` / `start` / `poll`) across all 4 providers (`radeon`, `colab`, `kaggle`, `modelscope`) so credentials go straight from the user's browser to `127.0.0.1` or official OAuth endpoints and never touch chat transcripts.
+   - In headless SSH / Meta Muse sandboxes where no local browser can open, use the safe remote OAuth link (`action="complete"`), encrypted `aetherhub pair`, or stdin CLI (`echo "<TOKEN>" | aetherhub auth modelscope --token-stdin` / `aetherhub auth kaggle --start`).
 6. **Track jobs & stop cloud GPUs when finished**:
    - Poll `aetherhub_job_status(job_id=...)` to monitor download/startup progress. If `manual_boot_hint` is returned (e.g., ModelScope console needs a one-time Start click), share the `boot_url` with the user and continue polling once they confirm.
    - For offloaded batch subtasks (summarization, extraction, private code analysis, creative drafts), call `aetherhub_infer` directly against a live deployed model.
    - Always call `aetherhub_stop_service(service_id=...)` when a temporary cloud GPU job finishes so credits/CU are never wasted.
-7. **Run heavy scripts & downloads detached — never hit 30s silent disconnects**:
-   - For custom scripts, video/image pipelines (e.g., Wan 2.2), or large model/shard downloads on Colab or SSH GPUs, always use `aetherhub_cloud_task(action="submit", ...)` instead of synchronous foreground `colab exec`.
-   - Preflight `downloads` automatically use `aria2c -x16 -s16` with resume and Google Drive cache (when mounted), write a 10s heartbeat `status.json`, and return compact log tails via `aetherhub_cloud_task(action="status", task_id=...)`.
-8. **Adopt browser-opened Colab GPUs & stop idle CU burn**:
-   - Call `aetherhub_colab_runtimes(action="list")` to see ALL live runtimes across bound Google accounts (including browser-opened A100/G4/H100 not launched by AetherHub) and spot high-burn idle GPUs.
-   - Use `action="adopt"` or `action="lease"` with `reserve_minutes` (e.g., `30`, plus `owner_project`) to hold a GPU for cross-project handoff with automatic expiry/idle unassign, or `action="unassign"` to immediately destroy an unused runtime and stop CU billing.
+7. **Run heavy scripts & batch downloads detached — never hit 30s silent disconnects**:
+   - For custom scripts, video/image pipelines (e.g., Wan 2.2 / ComfyUI), or large model/shard downloads on Colab or SSH GPUs, always use `aetherhub_cloud_task(action="submit", ...)` instead of synchronous foreground `colab exec`.
+   - Pass `inject_tokens=["hf"]` to inject `HF_TOKEN` server-side from AetherHub's encrypted vault (never put raw tokens in chat), `artifact_dir` + `artifact_glob` to track finished outputs atomically, and call `aetherhub_cloud_task(action="pull", task_id=..., dest_dir=...)` to incrementally pull finished files even after restarts or `/handoff`.
+   - Remote scripts automatically receive `AETHERHUB_GPU_NAME`, `AETHERHUB_VRAM_GB`, `AETHERHUB_RAM_GB`, `AETHERHUB_PRECISION_TIER` (`bf16_full` / `bf16_offload` / `fp8_layerwise` / `low_vram`), and `AETHERHUB_PROGRESS_FILE`.
+8. **Adopt browser-opened Colab GPUs with Warm Lease v2 & anti-churn protection**:
+   - Call `aetherhub_colab_runtimes(action="list")` to see ALL live runtimes across bound Google accounts (including browser-opened A100/G4/H100/L4), flag idle high-burn GPUs, and check per-account `account_churn` risk (`elevated` / `cooldown`) to avoid triggering Colab T4 downgrade jail.
+   - Use `action="adopt"` or `action="lease"` with `sliding_idle_minutes` (e.g., `20` for post-batch QA & fast warm re-rolls) + `hard_ttl_minutes` (e.g., `105` absolute dead-man's switch ceiling) + `owner_project`, or `action="unassign"` to immediately destroy an unused runtime and stop CU billing.
 
 ## Quick CLI Reference
 
