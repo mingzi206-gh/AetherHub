@@ -490,7 +490,11 @@ class C13ModelArtifactsStorageAndSafetyTests(unittest.TestCase):
         def fake_stat(p, *a, **kw):
             st = real_stat(p, *a, **kw)
             fake_dev = 101 if Path(p).resolve() == src.resolve() else 202
-            return Mock(st_dev=fake_dev, st_size=st.st_size)
+            return os.stat_result((
+                st.st_mode, st.st_ino, fake_dev, st.st_nlink,
+                st.st_uid, st.st_gid, st.st_size,
+                st.st_atime, st.st_mtime, st.st_ctime,
+            ))
 
         events = []
         # 1) Sufficient free space -> atomic .tmp -> os.replace populates Drive CAS

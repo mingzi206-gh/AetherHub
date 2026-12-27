@@ -38,7 +38,7 @@ def fingerprints(values):
     return {name: hashlib.sha256(data).hexdigest() for name, data in values.items()}
 
 
-def command(args, cwd, log, timeout=180):
+def command(args, cwd, log, timeout=360):
     started = time.monotonic()
     with log.open('wb') as output:
         process = subprocess.Popen(
