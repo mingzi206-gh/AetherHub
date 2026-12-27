@@ -1,19 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import {
-  ArrowLeft,
-  ArrowRight,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  FolderOpen,
-  Layers,
-  Link2,
-  Loader2,
-  Plus,
-  Rocket,
-  Sparkles,
-  X,
-} from 'lucide-react';
+import { HugeiconsIcon } from '@hugeicons/react';
+import { ArrowDown01Icon, ArrowLeft01Icon, ArrowRight01Icon, Cancel01Icon, FolderOpenIcon, Layers01Icon, Link02Icon, Loading03Icon, PlusSignIcon, RocketIcon, SparklesIcon, Tick02Icon } from '@hugeicons/core-free-icons';
 import type { DeployPlanItem, DeployPlanResponse, HfInspectResponse } from '../types';
 import { apiRequest } from '../lib/api';
 import { useI18n } from '../lib/i18n';
@@ -62,6 +49,7 @@ export function DeployWorkspace({
   const [savingColabInline, setSavingColabInline] = useState(false);
   const [pickingLocal, setPickingLocal] = useState<'main' | 'mmproj' | null>(null);
   const [importingLocalRow, setImportingLocalRow] = useState(false);
+  const [step, setStep] = useState(1);
 
   const validModels = useMemo(
     () => state.catalog.models.filter((m) => !m.deployment_issue),
@@ -1173,6 +1161,14 @@ export function DeployWorkspace({
     !spec.isImage &&
     !spec.isWebApp &&
     (row.sourceMode === 'library' || row.sourceMode === 'local' || Boolean(row.inspected));
+  const stepIds = showContextStep ? [1, 2, 3] : [1, 3];
+  const curStep = !showContextStep && step === 2 ? 1 : Math.min(step, 3);
+  const stepIdx = Math.max(0, stepIds.indexOf(curStep));
+  const stepLabels: Record<number, string> = {
+    1: tx('Model Source', '模型来源'),
+    2: tx('Context Length', '上下文长度'),
+    3: tx('Compute Node', '算力节点'),
+  };
   const isPlanActive = Boolean(
     row.plan?.best &&
       row.machine === row.plan.best.machine &&
@@ -1242,8 +1238,8 @@ export function DeployWorkspace({
   const selectedModelInfo = row.sourceMode === 'library' ? validModels.find((m) => m.id === row.model) : undefined;
   const planSummaryNote = row.plan?.best
     ? tx(
-        `Recommended · ${row.plan.best.quant}${row.plan.best.vram_estimate.exact_kv ? ' · Exact KV' : ''}`,
-        `已套用推荐 · ${row.plan.best.quant}${row.plan.best.vram_estimate.exact_kv ? ' · 精确KV' : ''}`,
+        `Recommended · ${row.plan.best.quant}${row.plan.best.vram_estimate.exact_kv ? '· Exact KV' : ''}`,
+        `已套用推荐 · ${row.plan.best.quant}${row.plan.best.vram_estimate.exact_kv ? '· 精确KV' : ''}`,
       )
     : '';
 
@@ -1270,10 +1266,10 @@ export function DeployWorkspace({
             return (
               <div
                 key={r.key}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-medium transition ${
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[14px] font-medium transition ${
                   active
-                    ? 'border-[#111113] bg-[#111113] text-white'
-                    : 'border-[#E2E5EA] bg-white text-[#4A4E5A] hover:border-[#111113] hover:text-[#111113]'
+                    ? 'border-ink solid'
+                    : 'border-line bg-surface text-ink-2 hover:border-ink hover:text-ink'
                 }`}
               >
                 <button
@@ -1289,10 +1285,10 @@ export function DeployWorkspace({
                     setRows((p) => p.filter((_, idx2) => idx2 !== i));
                     setActiveIdx((prev) => Math.max(0, prev >= i ? prev - 1 : prev));
                   }}
-                  className={`rounded p-0.5 ${active ? 'hover:bg-white/20' : 'hover:bg-rose-50 hover:text-rose-600'}`}
+                  className={`rounded p-0.5 ${active ? 'hover:bg-surface/20' : 'hover:bg-err-soft hover:text-err'}`}
                   aria-label={tx(`Remove item #${i + 1}`, `移除部署项 #${i + 1}`)}
                 >
-                  <X className="h-3 w-3" />
+                  <HugeiconsIcon icon={Cancel01Icon} className="h-3 w-3" />
                 </button>
               </div>
             );
@@ -1309,23 +1305,64 @@ export function DeployWorkspace({
                 });
                 if (fresh.model) void requestPlanForModel(fresh.key, fresh.model, true);
               }}
-              className="inline-flex items-center gap-1 rounded-lg border border-dashed border-[#CFD4DC] bg-white px-2.5 py-1 text-[12px] font-medium text-[#555966] transition hover:border-[#111113] hover:text-[#111113]"
+              className="inline-flex items-center gap-1 rounded-lg border border-dashed border-line-2 bg-surface px-2.5 py-1 text-[14px] font-medium text-ink-3 transition hover:border-ink hover:text-ink"
             >
-              <Plus className="h-3.5 w-3.5" />
+              <HugeiconsIcon icon={PlusSignIcon} className="h-3.5 w-3.5" />
               {tx('Add Item', '再加一项')}
             </button>
           )}
         </div>
       )}
 
-      {/* Main Two-Column Desktop Canvas */}
-      <div className="grid flex-1 grid-cols-1 items-start gap-5 lg:grid-cols-12">
-        {/* LEFT COLUMN (6/12): Model Source + Context & VRAM Composition */}
-        <div className="space-y-4 lg:col-span-6">
-          <section className="rounded-2xl border border-[#E6E8EC] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] space-y-3.5">
+      {/* Step rail */}
+      <div className="mb-4 flex flex-wrap items-center gap-1.5" role="tablist">
+        {stepIds.map((id, i) => {
+          const active = curStep === id;
+          const done = i < stepIdx;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              onClick={() => setStep(id)}
+              aria-selected={active}
+              aria-current={active ? 'step' : undefined}
+              className={`inline-flex items-center gap-2 rounded-lg py-1.5 pl-1.5 pr-3 text-[14px] font-medium transition ${
+                active ? 'bg-surface-3 text-ink' : 'text-ink-3 hover:bg-surface-2 hover:text-ink'
+              }`}
+            >
+              <span
+                className={`grid size-5 shrink-0 place-items-center rounded-full font-mono text-[14px] ${
+                  active ? 'bg-ink text-paper' : done ? 'bg-surface-3 text-ink-2' : 'bg-surface-2 text-ink-4'
+                }`}
+              >
+                {id}
+              </span>
+              {stepLabels[id]}
+            </button>
+          );
+        })}
+        <span className="ml-auto hidden font-mono text-[14px] text-ink-4 sm:block">
+          {stepIdx + 1}/{stepIds.length}
+        </span>
+      </div>
+
+      <div
+        className={`grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-hidden lg:items-stretch ${
+          curStep === 3 ? 'lg:grid-cols-12' : 'lg:grid-cols-1'
+        }`}
+      >
+        {/* LEFT COLUMN: Model Source + Context & VRAM Composition */}
+        <div
+          className={`space-y-4 lg:min-h-0 lg:overflow-y-auto lg:pr-1.5 ${
+            curStep === 3 ? 'lg:col-span-6' : 'mx-auto w-full max-w-[760px]'
+          } ${curStep === 3 ? 'hidden' : ''}`}
+        >
+          {curStep === 1 && (
+          <section className="surface-card space-y-3.5 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[12.5px] font-semibold text-[#111113]">{tx('1. Model Source', '1. 模型来源')}</span>
-              <div className="inline-flex rounded-lg border border-[#E2E5EA] bg-[#FAFAFA] p-0.5 text-[11.5px]">
+              <span className="text-[14px] font-semibold text-ink">{tx('1. Model Source', '1. 模型来源')}</span>
+              <div className="inline-flex rounded-lg border border-line bg-surface-2 p-0.5 text-[14px]">
                 <button
                   type="button"
                   onClick={() =>
@@ -1346,10 +1383,10 @@ export function DeployWorkspace({
                       return next;
                     })
                   }
-                  className={`rounded-md px-2.5 py-1 font-medium transition ${
+                  className={`rounded-lg px-2.5 py-1 font-medium transition ${
                     row.sourceMode === 'library'
-                      ? 'bg-[#111113] text-white'
-                      : 'text-[#646873] hover:text-[#111113]'
+                      ? 'solid'
+                      : 'text-ink-3 hover:text-ink'
                   }`}
                 >
                   {tx('Library', '模型库')}
@@ -1367,13 +1404,13 @@ export function DeployWorkspace({
                       return next;
                     })
                   }
-                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
                     row.sourceMode === 'link'
-                      ? 'bg-[#111113] text-white'
-                      : 'text-[#646873] hover:text-[#111113]'
+                      ? 'solid'
+                      : 'text-ink-3 hover:text-ink'
                   }`}
                 >
-                  <Link2 className="h-3 w-3" />
+                  <HugeiconsIcon icon={Link02Icon} className="h-3 w-3" />
                   {tx('Paste Link', '粘贴链接')}
                 </button>
                 <button
@@ -1385,13 +1422,13 @@ export function DeployWorkspace({
                       machine: 'local-gpu',
                     }))
                   }
-                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition ${
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition ${
                     row.sourceMode === 'local'
-                      ? 'bg-[#111113] text-white'
-                      : 'text-[#646873] hover:text-[#111113]'
+                      ? 'solid'
+                      : 'text-ink-3 hover:text-ink'
                   }`}
                 >
-                  <FolderOpen className="h-3 w-3" />
+                  <HugeiconsIcon icon={FolderOpenIcon} className="h-3 w-3" />
                   {tx('Local GGUF', '本地 GGUF')}
                 </button>
               </div>
@@ -1429,7 +1466,7 @@ export function DeployWorkspace({
                     });
                     void requestPlanForModel(rowKey, nextModel, true);
                   }}
-                  className="w-full rounded-xl border border-[#DCDFE5] bg-white px-3.5 py-2.5 text-[13.5px] font-medium text-[#111113] outline-none transition focus:border-[#111113]"
+                  className="w-full rounded-xl border border-line-2 bg-surface px-3.5 py-2.5 text-[14px] font-medium text-ink outline-none transition focus:border-ink"
                 >
                   {localOllamaModels.length > 0 && (
                     <optgroup label={tx('Installed Locally (Ollama)', '本机已安装（Ollama）')}>
@@ -1443,7 +1480,7 @@ export function DeployWorkspace({
                   <optgroup label={tx('Text & Multimodal Models (Curated & HF Saved)', '文字与多模态模型（精选 & HF 收藏）')}>
                     {validModels.map((m) => (
                       <option key={m.id} value={m.id}>
-                        {tModelName(m.id, m.name)} ·{' '}
+                        {tModelName(m.id, m.name)} ·{''}
                         {m.download_gib
                           ? tx(`Weights ${m.download_gib}G`, `权重 ${m.download_gib}G`)
                           : tx(`Needs ${m.min_vram_gib}G`, `需 ${m.min_vram_gib}G`)}
@@ -1461,33 +1498,33 @@ export function DeployWorkspace({
                 </select>
 
                 {selectedModelInfo && (
-                  <div className="space-y-1 rounded-xl bg-[#FAFAFA] px-3 py-2 text-[11.5px] text-[#646873]">
+                  <div className="space-y-1 rounded-xl bg-surface-2 px-3 py-2 text-[14px] text-ink-3">
                     <div className="flex flex-wrap items-center gap-1.5">
                       {(selectedModelInfo.uses || []).slice(0, 3).map((useTag) => (
                         <span
                           key={useTag}
-                          className="rounded bg-white px-1.5 py-0.5 text-[10.5px] font-medium text-[#3F434D] ring-1 ring-[#E6E8EC]"
+                          className="rounded bg-surface px-1.5 py-0.5 text-[14px] font-medium text-ink-2 ring-1 ring-line"
                         >
                           {tTag(useTag)}
                         </span>
                       ))}
                       {(selectedModelInfo.vision || selectedModelInfo.mmproj_filename) && (
-                        <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700">
+                        <span className="rounded bg-ok-soft px-1.5 py-0.5 text-[14px] font-medium text-ok">
                           {tx('Vision', '可看图')}
                         </span>
                       )}
                       {selectedModelInfo.engine && selectedModelInfo.engine !== 'llama.cpp' && (
-                        <span className="rounded bg-violet-50 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-violet-700">
+                        <span className="rounded bg-info-soft px-1.5 py-0.5 font-mono text-[14px] font-medium text-info">
                           {selectedModelInfo.engine}
                         </span>
                       )}
-                      <span className="ml-auto font-mono text-[11px] text-[#8A8F98]">
+                      <span className="ml-auto font-mono text-[14px] text-ink-4">
                         {selectedModelInfo.quant ? `${selectedModelInfo.quant} · ` : ''}
                         {tx(`Min ${selectedModelInfo.min_vram_gib}G`, `需 ${selectedModelInfo.min_vram_gib}G`)}
                       </span>
                     </div>
                     {selectedModelInfo.description && (
-                      <p className="truncate text-[11.5px] text-[#646873]">
+                      <p className="truncate text-[14px] text-ink-3">
                         {tModelDesc(selectedModelInfo.id, selectedModelInfo.description)}
                       </p>
                     )}
@@ -1508,7 +1545,7 @@ export function DeployWorkspace({
             )}
 
             {row.sourceMode === 'local' && (
-              <div className="space-y-3 rounded-xl border border-[#ECEEF2] bg-[#FAFAFA] p-3.5 text-[12px]">
+              <div className="space-y-3 rounded-xl border border-line bg-surface-2 p-3.5 text-[14px]">
                 <div className="space-y-2">
                   <div className="flex items-center gap-1.5">
                     <input
@@ -1516,18 +1553,18 @@ export function DeployWorkspace({
                       value={row.localPath}
                       onChange={(e) => updateRow(safeIdx, (r) => ({ ...r, localPath: e.target.value }))}
                       placeholder={tx('Local main weights path, e.g. D:/Models/model-Q4_K_M.gguf', '本机主权重路径，例如 D:/Models/model-Q4_K_M.gguf')}
-                      className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-2 font-mono text-[12px] text-[#111113] outline-none focus:border-[#111113]"
+                      className="min-w-0 flex-1 rounded-lg border border-line-2 bg-surface px-3 py-2 font-mono text-[14px] text-ink outline-none focus:border-ink"
                     />
                     <button
                       type="button"
                       disabled={pickingLocal !== null}
                       onClick={() => void pickLocalFile(safeIdx, 'main')}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-2 text-[12px] font-medium text-[#111113] transition hover:border-[#111113] disabled:opacity-45"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface px-3 py-2 text-[14px] font-medium text-ink transition hover:border-ink disabled:opacity-45"
                     >
                       {pickingLocal === 'main' ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" />
                       ) : (
-                        <FolderOpen className="h-3.5 w-3.5" />
+                        <HugeiconsIcon icon={FolderOpenIcon} className="h-3.5 w-3.5" />
                       )}
                       {tx('Browse…', '浏览…')}
                     </button>
@@ -1538,24 +1575,24 @@ export function DeployWorkspace({
                       value={row.localMmprojPath}
                       onChange={(e) => updateRow(safeIdx, (r) => ({ ...r, localMmprojPath: e.target.value }))}
                       placeholder={tx('Optional: vision projector mmproj-.gguf path in same folder', '可选：同目录视觉编码器 mmproj-.gguf 路径')}
-                      className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-2 font-mono text-[12px] text-[#111113] outline-none focus:border-[#111113]"
+                      className="min-w-0 flex-1 rounded-lg border border-line-2 bg-surface px-3 py-2 font-mono text-[14px] text-ink outline-none focus:border-ink"
                     />
                     <button
                       type="button"
                       disabled={pickingLocal !== null}
                       onClick={() => void pickLocalFile(safeIdx, 'mmproj')}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-2 text-[12px] font-medium text-[#3F434D] transition hover:border-[#111113] hover:text-[#111113] disabled:opacity-45"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface px-3 py-2 text-[14px] font-medium text-ink-2 transition hover:border-ink hover:text-ink disabled:opacity-45"
                     >
                       {pickingLocal === 'mmproj' ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" />
                       ) : (
-                        <FolderOpen className="h-3.5 w-3.5" />
+                        <HugeiconsIcon icon={FolderOpenIcon} className="h-3.5 w-3.5" />
                       )}
                       {tx('Browse…', '浏览…')}
                     </button>
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#646873]">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[14px] text-ink-3">
                   <span>
                     {tx(
                       'Served directly by local llama-server with zero download. Click Deploy below or read exact VRAM first.',
@@ -1566,18 +1603,19 @@ export function DeployWorkspace({
                     type="button"
                     disabled={!row.localPath.trim() || importingLocalRow}
                     onClick={() => void registerLocalRow(safeIdx)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1 text-[11.5px] font-medium text-[#111113] hover:border-[#111113] disabled:opacity-40"
+                    className="inline-flex items-center gap-1 rounded-lg border border-line-2 bg-surface px-2.5 py-1 text-[14px] font-medium text-ink hover:border-ink disabled:opacity-40"
                   >
-                    {importingLocalRow && <Loader2 className="h-3 w-3 animate-spin" />}
+                    {importingLocalRow && <HugeiconsIcon icon={Loading03Icon} className="h-3 w-3 animate-spin" />}
                     {tx('Read Exact VRAM', '读取精确显存')}
                   </button>
                 </div>
               </div>
             )}
           </section>
+          )}
 
-          {showContextStep && (
-            <section className="rounded-2xl border border-[#E6E8EC] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] space-y-3">
+          {curStep === 2 && showContextStep && (
+            <section className="rounded-2xl border border-line bg-surface p-5 space-y-3">
               <ContextStep
                 row={row}
                 idx={safeIdx}
@@ -1590,14 +1628,14 @@ export function DeployWorkspace({
               />
 
               {row.inspected?.aux_files?.mmproj?.length ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#F0F1F4] pt-3 text-[12px]">
-                  <span className="font-medium text-[#3F434D]">{tx('Vision Projector (mmproj)', '视觉编码器（mmproj）')}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3 text-[14px]">
+                  <span className="font-medium text-ink-2">{tx('Vision Projector (mmproj)', '视觉编码器（mmproj）')}</span>
                   <select
                     value={row.selectedMmproj ?? ''}
                     onChange={(e) =>
                       updateRow(safeIdx, (r) => ({ ...r, selectedMmproj: e.target.value, userTouched: true }))
                     }
-                    className="max-w-[280px] rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
+                    className="max-w-[280px] rounded-lg border border-line-2 bg-surface px-2.5 py-1 font-mono text-[14px] text-ink outline-none focus:border-ink"
                   >
                     {row.inspected.aux_files.mmproj.map((m) => (
                       <option key={m.filename} value={m.filename}>
@@ -1612,23 +1650,27 @@ export function DeployWorkspace({
           )}
         </div>
 
-        {/* RIGHT COLUMN (6/12): Live Compute Targets + Colab Policy */}
-        <div className="space-y-3.5 lg:col-span-6">
-          <section className="rounded-2xl border border-[#E6E8EC] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] space-y-3.5">
+        {/* RIGHT COLUMN: Live Compute Targets + Colab Policy */}
+        <div
+          className={`space-y-3.5 lg:min-h-0 lg:overflow-y-auto lg:pr-1.5 ${
+            curStep === 3 ? 'lg:col-span-12' : 'hidden'
+          }`}
+        >
+          <section className="surface-card space-y-3.5 p-4">
             {/* Actionable Optimal Suggestion (ONLY shown when user drifted away from planner recommendation) */}
             {row.plan?.best && !isPlanActive && showContextStep && (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50/60 px-3 py-2">
-                <div className="min-w-0 text-[11.5px] text-emerald-900">
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-ok-line bg-ok-soft/60 px-3 py-2">
+                <div className="min-w-0 text-[14px] text-ok">
                   <div className="flex items-center gap-1.5 font-medium">
-                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
+                    <HugeiconsIcon icon={SparklesIcon} className="h-3.5 w-3.5 shrink-0 text-ok" />
                     <span className="truncate">
-                      {tx('Recommended: ', '推荐：')}
+                      {tx('Recommended:', '推荐：')}
                       {tPlanSummary(row.plan.best.summary, row.plan.best.machine)}
                     </span>
                   </div>
                   {row.plan.best.reasons.length > 0 && (
-                    <div className="mt-0.5 truncate text-[10.5px] text-emerald-800/80">
-                      {row.plan.best.reasons.map((rsn) => tPlanReason(rsn)).join(' · ')}
+                    <div className="mt-0.5 truncate text-[14px] text-ok/80">
+                      {row.plan.best.reasons.map((rsn) => tPlanReason(rsn)).join('·')}
                     </div>
                   )}
                 </div>
@@ -1650,7 +1692,7 @@ export function DeployWorkspace({
                       };
                     });
                   }}
-                  className="shrink-0 rounded-lg bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-emerald-800"
+                  className="shrink-0 rounded-lg bg-ok px-2.5 py-1 text-[14px] font-medium text-white transition hover:bg-ok"
                 >
                   {tx('Apply', '套用')}
                 </button>
@@ -1671,20 +1713,20 @@ export function DeployWorkspace({
             />
 
             {isColabSelected && colabMeta && (
-              <div className="rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] px-3 py-2.5 text-[11.5px] text-[#4A4E5A]">
+              <div className="rounded-xl border border-line bg-surface-2 px-3 py-2.5 text-[14px] text-ink-2">
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
                     onClick={() => setColabPanelOpen((v) => !v)}
-                    className="inline-flex min-w-0 items-center gap-1.5 text-left font-medium text-[#111113] hover:opacity-80"
+                    className="inline-flex min-w-0 items-center gap-1.5 text-left font-medium text-ink hover:opacity-80"
                   >
                     {colabPanelOpen ? (
-                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#646873]" />
+                      <HugeiconsIcon icon={ArrowDown01Icon} className="h-3.5 w-3.5 shrink-0 text-ink-3" />
                     ) : (
-                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#646873]" />
+                      <HugeiconsIcon icon={ArrowRight01Icon} className="h-3.5 w-3.5 shrink-0 text-ink-3" />
                     )}
                     <span className="shrink-0">{tx('Colab GPU', 'Colab 卡型')}</span>
-                    <span className="truncate font-normal text-[#646873]">
+                    <span className="truncate font-normal text-ink-3">
                       {colabMeta.isFreeT4
                         ? tx('Free T4 (15G)', '免费 T4 (15G)')
                         : colabMeta.mode === 'single'
@@ -1695,18 +1737,18 @@ export function DeployWorkspace({
                   <button
                     type="button"
                     onClick={() => setColabPanelOpen((v) => !v)}
-                    className="shrink-0 text-[11px] font-medium text-[#111113] underline-offset-2 hover:underline"
+                    className="shrink-0 text-[14px] font-medium text-ink underline-offset-2 hover:underline"
                   >
                     {colabPanelOpen ? tx('Collapse', '收起') : tx('GPU / Policy', '切换卡型 / 策略')}
                   </button>
                 </div>
 
                 {colabPanelOpen && (
-                <div className="mt-2.5 space-y-2.5 border-t border-[#ECEEF2] pt-2.5">
+                <div className="mt-2.5 space-y-2.5 border-t border-line pt-2.5">
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-medium text-[#3F434D]">{tx('Allocation Mode', '分配方式')}</span>
-                    <div className="inline-flex rounded-md border border-[#DCDFE5] bg-white p-0.5 text-[11px]">
+                    <span className="font-medium text-ink-2">{tx('Allocation Mode', '分配方式')}</span>
+                    <div className="inline-flex rounded-lg border border-line-2 bg-surface p-0.5 text-[14px]">
                       <button
                         type="button"
                         onClick={() =>
@@ -1719,8 +1761,8 @@ export function DeployWorkspace({
                         }
                         className={`rounded px-2 py-0.5 font-medium transition ${
                           colabMeta.mode === 'pool'
-                            ? 'bg-[#111113] text-white'
-                            : 'text-[#646873] hover:text-[#111113]'
+                            ? 'solid'
+                            : 'text-ink-3 hover:text-ink'
                         }`}
                       >
                         {tx('Pool Fallback (Recommended)', '轮询抢卡（推荐）')}
@@ -1741,8 +1783,8 @@ export function DeployWorkspace({
                         }}
                         className={`rounded px-2 py-0.5 font-medium transition ${
                           colabMeta.mode === 'single'
-                            ? 'bg-[#111113] text-white'
-                            : 'text-[#646873] hover:text-[#111113]'
+                            ? 'solid'
+                            : 'text-ink-3 hover:text-ink'
                         }`}
                       >
                         {tx('Single GPU', '指定单卡')}
@@ -1792,27 +1834,27 @@ export function DeployWorkspace({
                             className={`flex flex-col items-center rounded-lg border px-1.5 py-1.5 transition ${
                               picked
                                 ? ineligible
-                                  ? 'border-rose-400 bg-rose-50 text-rose-800'
+                                  ? 'border-err bg-err-soft text-err'
                                   : gpu.free
-                                    ? 'border-emerald-700 bg-emerald-700 text-white'
-                                    : 'border-[#111113] bg-[#111113] text-white'
+                                    ? 'border-ok bg-ok text-white'
+                                    : 'border-ink solid'
                                 : ineligible || vramShort
-                                  ? 'border-dashed border-[#DCDFE5] bg-white/50 text-[#9CA0AB] hover:border-neutral-400'
+                                  ? 'border-dashed border-line-2 bg-surface/50 text-ink-4 hover:border-ink-4'
                                   : gpu.free
-                                    ? 'border-emerald-200 bg-emerald-50/50 text-emerald-900 hover:border-emerald-500'
-                                    : 'border-[#DCDFE5] bg-white text-[#111113] hover:border-[#111113]'
+                                    ? 'border-ok-line bg-ok-soft/50 text-ok hover:border-ok'
+                                    : 'border-line-2 bg-surface text-ink hover:border-ink'
                             }`}
                           >
-                            <span className="font-mono text-[12px] font-semibold">{gpu.label}</span>
+                            <span className="font-mono text-[14px] font-semibold">{gpu.label}</span>
                             <span
-                              className={`font-mono text-[9.5px] ${
+                              className={`font-mono text-[14px] ${
                                 picked
                                   ? ineligible
-                                    ? 'text-rose-700'
+                                    ? 'text-err'
                                     : 'text-white/85'
                                   : gpu.free && !vramShort
-                                    ? 'text-emerald-700'
-                                    : 'text-[#8A8F98]'
+                                    ? 'text-ok'
+                                    : 'text-ink-4'
                               }`}
                             >
                               {ineligible
@@ -1846,43 +1888,43 @@ export function DeployWorkspace({
                                     )
                                   : `${gpuId}${vram ? ` (${vram}GB)` : ''}`
                               }
-                              className={`inline-flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 font-mono text-[11px] ${
+                              className={`inline-flex items-center gap-0.5 rounded-lg border px-1.5 py-0.5 font-mono text-[14px] ${
                                 ineligible
-                                  ? 'border-dashed border-[#D4D8E0] bg-white/60 text-[#9CA0AB]'
-                                  : 'border-[#DCDFE5] bg-white text-[#111113]'
+                                  ? 'border-dashed border-line-2 bg-surface/60 text-ink-4'
+                                  : 'border-line-2 bg-surface text-ink'
                               }`}
                             >
                               <button
                                 type="button"
                                 disabled={gIdx === 0}
                                 onClick={() => moveInlineColabGpu(gIdx, -1)}
-                                className="text-[#8A8F98] hover:text-[#111113] disabled:opacity-25"
+                                className="text-ink-4 hover:text-ink disabled:opacity-25"
                                 aria-label={tx(`Move ${gpuId} earlier`, `前移 ${gpuId}`)}
                               >
-                                <ArrowLeft className="h-2.5 w-2.5" />
+                                <HugeiconsIcon icon={ArrowLeft01Icon} className="h-2.5 w-2.5" />
                               </button>
                               <span className={`px-0.5 font-semibold ${ineligible ? 'line-through' : ''}`}>
                                 {gpuId}
                               </span>
-                              {vram && <span className="text-[9.5px] text-[#8A8F98]">{vram}G</span>}
-                              {ineligible && <span className="font-sans text-[9.5px] text-amber-700">{tx('Skip', '跳过')}</span>}
+                              {vram && <span className="text-[14px] text-ink-4">{vram}G</span>}
+                              {ineligible && <span className="font-sans text-[14px] text-warn">{tx('Skip', '跳过')}</span>}
                               <button
                                 type="button"
                                 disabled={gIdx === currentPoolOrder.length - 1}
                                 onClick={() => moveInlineColabGpu(gIdx, 1)}
-                                className="text-[#8A8F98] hover:text-[#111113] disabled:opacity-25"
+                                className="text-ink-4 hover:text-ink disabled:opacity-25"
                                 aria-label={tx(`Move ${gpuId} later`, `后移 ${gpuId}`)}
                               >
-                                <ArrowRight className="h-2.5 w-2.5" />
+                                <HugeiconsIcon icon={ArrowRight01Icon} className="h-2.5 w-2.5" />
                               </button>
                               {currentPoolOrder.length > 1 && (
                                 <button
                                   type="button"
                                   onClick={() => toggleInlineColabGpu(gpuId, false)}
-                                  className="ml-0.5 text-[#9CA0AB] hover:text-rose-600"
+                                  className="ml-0.5 text-ink-4 hover:text-err"
                                   aria-label={tx(`Remove ${gpuId}`, `移除 ${gpuId}`)}
                                 >
-                                  <X className="h-2.5 w-2.5" />
+                                  <HugeiconsIcon icon={Cancel01Icon} className="h-2.5 w-2.5" />
                                 </button>
                               )}
                             </span>
@@ -1893,7 +1935,7 @@ export function DeployWorkspace({
                             key={g.id}
                             type="button"
                             onClick={() => toggleInlineColabGpu(g.id, true)}
-                            className="rounded-md border border-dashed border-[#CFD4DC] bg-white px-1.5 py-0.5 font-mono text-[10.5px] text-[#646873] hover:border-[#111113] hover:text-[#111113]"
+                            className="rounded-lg border border-dashed border-line-2 bg-surface px-1.5 py-0.5 font-mono text-[14px] text-ink-3 hover:border-ink hover:text-ink"
                           >
                             + {g.id}
                           </button>
@@ -1909,13 +1951,13 @@ export function DeployWorkspace({
                               userTouched: true,
                             }))
                           }
-                          className="rounded-md border border-emerald-200 bg-emerald-50/70 px-1.5 py-0.5 font-sans text-[10.5px] font-medium text-emerald-800 hover:border-emerald-500"
+                          className="rounded-lg border border-ok-line bg-ok-soft/70 px-1.5 py-0.5 font-sans text-[14px] font-medium text-ok hover:border-ok"
                           title={tx('Switch to Free T4 (15GB), 0 CU/h', '切到免费 T4 (15GB)，0 CU/h')}
                         >
                           {tx('Free T4 (15G)', '切免费 T4 (15G)')}
                         </button>
                       </div>
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-[#8A8F98]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[14px] text-ink-4">
                         <span>
                           {colabMeta.eligibleSet
                             ? tx(
@@ -1933,9 +1975,9 @@ export function DeployWorkspace({
                               type="button"
                               disabled={savingColabInline}
                               onClick={() => void saveInlineColabSettings({ gpu_order: currentPoolOrder })}
-                              className="inline-flex shrink-0 items-center gap-1 rounded border border-[#DCDFE5] bg-white px-2 py-0.5 font-medium text-[#111113] hover:border-[#111113] disabled:opacity-45"
+                              className="inline-flex shrink-0 items-center gap-1 rounded border border-line-2 bg-surface px-2 py-0.5 font-medium text-ink hover:border-ink disabled:opacity-45"
                             >
-                              <Check className="h-3 w-3" />
+                              <HugeiconsIcon icon={Tick02Icon} className="h-3 w-3" />
                               {tx('Save Default', '存为默认')}
                             </button>
                           )}
@@ -1944,20 +1986,20 @@ export function DeployWorkspace({
                   )}
                 </div>
 
-                <div className="border-t border-[#ECEEF2] pt-2 text-[11px]">
+                <div className="border-t border-line pt-2 text-[14px]">
                   <div className="flex items-center justify-between gap-2">
                     <button
                       type="button"
                       onClick={() => setColabExpanded((v) => !v)}
-                      className="inline-flex min-w-0 items-center gap-1.5 text-left font-medium text-[#111113] hover:opacity-80"
+                      className="inline-flex min-w-0 items-center gap-1.5 text-left font-medium text-ink hover:opacity-80"
                     >
                       {colabExpanded ? (
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#646873]" />
+                        <HugeiconsIcon icon={ArrowDown01Icon} className="h-3.5 w-3.5 shrink-0 text-ink-3" />
                       ) : (
-                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#646873]" />
+                        <HugeiconsIcon icon={ArrowRight01Icon} className="h-3.5 w-3.5 shrink-0 text-ink-3" />
                       )}
                       <span className="shrink-0">{tx('Accounts & Keepalive', '账号与保活')}</span>
-                      <span className="truncate font-normal text-[#646873]">
+                      <span className="truncate font-normal text-ink-3">
                         {row.colabAccount
                           ? tx(
                               `Pinned · ${readyColabAccs.find((a) => a.id === row.colabAccount)?.label || row.colabAccount}`,
@@ -1972,7 +2014,7 @@ export function DeployWorkspace({
                                 `Auto highest balance (${readyColabAccs.length} accts)`,
                                 `自动高余额优先（共 ${readyColabAccs.length} 账号）`,
                               )}
-                        {' · '}
+                        {'·'}
                         {colabOpts?.keepalive_enabled !== false
                           ? tx(
                               `${Math.round((colabOpts?.idle_release_sec ?? 3600) / 60)}m idle release`,
@@ -1984,23 +2026,23 @@ export function DeployWorkspace({
                     <button
                       type="button"
                       onClick={() => setColabExpanded((v) => !v)}
-                      className="shrink-0 font-sans text-[11px] font-medium text-[#111113] underline-offset-2 hover:underline"
+                      className="shrink-0 font-sans text-[14px] font-medium text-ink underline-offset-2 hover:underline"
                     >
                       {colabExpanded ? tx('Collapse', '收起') : tx('Adjust Inline', '就地调整')}
                     </button>
                   </div>
 
                   {colabExpanded && (
-                    <div className="mt-2 space-y-2 border-t border-[#ECEEF2] pt-2">
+                    <div className="mt-2 space-y-2 border-t border-line pt-2">
                       {readyColabAccs.length > 0 && (
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[#646873]">{tx('Account', '调度账号')}</span>
+                          <span className="text-ink-3">{tx('Account', '调度账号')}</span>
                           <select
                             value={row.colabAccount || ''}
                             onChange={(e) =>
                               updateRow(safeIdx, (r) => ({ ...r, colabAccount: e.target.value || undefined }))
                             }
-                            className="max-w-[260px] rounded border border-[#DCDFE5] bg-white px-2 py-0.5 font-sans text-[11px] text-[#111113] outline-none focus:border-[#111113]"
+                            className="max-w-[260px] rounded border border-line-2 bg-surface px-2 py-0.5 font-sans text-[14px] text-ink outline-none focus:border-ink"
                           >
                             <option value="">
                               {row.machine === 'colab-t4'
@@ -2039,7 +2081,7 @@ export function DeployWorkspace({
                       )}
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[#3F434D]">
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink-2">
                             <input
                               type="checkbox"
                               disabled={savingColabInline}
@@ -2047,12 +2089,12 @@ export function DeployWorkspace({
                               onChange={(e) =>
                                 void saveInlineColabSettings({ keepalive_enabled: e.target.checked })
                               }
-                              className="accent-[#111113]"
+                              className="accent-ink"
                             />
                             {tx('Dual Keepalive Heartbeat', '双层保活心跳')}
                           </label>
                           {row.machine === 'colab-a100' && (
-                            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[#3F434D]">
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink-2">
                               <input
                                 type="checkbox"
                                 disabled={savingColabInline}
@@ -2060,7 +2102,7 @@ export function DeployWorkspace({
                                 onChange={(e) =>
                                   void saveInlineColabSettings({ release_on_stop: e.target.checked })
                                 }
-                                className="accent-[#111113]"
+                                className="accent-ink"
                               />
                               {tx('Auto-release GPU on stop', '停机自动释卡停扣费')}
                             </label>
@@ -2069,7 +2111,7 @@ export function DeployWorkspace({
                         <button
                           type="button"
                           onClick={onOpenCompute}
-                          className="text-[10.5px] text-[#646873] underline-offset-2 hover:text-[#111113] hover:underline"
+                          className="text-[14px] text-ink-3 underline-offset-2 hover:text-ink hover:underline"
                         >
                           {tx('Add / Manage Google Accounts ↗', '添加/管理 Google 账号 ↗')}
                         </button>
@@ -2086,30 +2128,30 @@ export function DeployWorkspace({
       </div>
 
       {/* Clean Sticky Bottom Action Bar */}
-      <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#E6E8EC] bg-white px-5 py-3.5 shadow-[0_2px_8px_rgba(0,0,0,0.03)]">
-        <div className="flex min-w-0 items-center gap-2 text-[12.5px]">
-          <Layers className="h-4 w-4 shrink-0 text-[#646873]" />
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3.5">
+        <div className="flex min-w-0 items-center gap-2 text-[14px]">
+          <HugeiconsIcon icon={Layers01Icon} className="h-4 w-4 shrink-0 text-ink-3" />
           {submitBlocker ? (
-            <span className="truncate font-medium text-amber-800">{submitBlocker}</span>
+            <span className="truncate font-medium text-warn">{submitBlocker}</span>
           ) : (
-            <span className="truncate text-[#4A4E5A]">
+            <span className="truncate text-ink-2">
               {isZh ? (
                 <>
-                  共 <strong className="font-mono text-[#111113]">{rows.length}</strong> 项就绪
+                  共 <strong className="font-mono text-ink">{rows.length}</strong> 项就绪
                 </>
               ) : (
                 <>
-                  <strong className="font-mono text-[#111113]">{rows.length}</strong>{' '}
+                  <strong className="font-mono text-ink">{rows.length}</strong>{''}
                   {rows.length > 1 ? 'deployments ready' : 'deployment ready'}
                 </>
               )}
               {chosenTarget ? ` · ${chosenTarget.name}` : ''}
               {hasPaidColab ? (
-                <span className="ml-2 rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-800">
+                <span className="ml-2 rounded bg-warn-soft px-1.5 py-0.5 text-[14px] font-medium text-warn">
                   {tx('Includes paid node (CU billed)', '含付费节点（按 CU 计费）')}
                 </span>
               ) : (
-                <span className="ml-2 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">
+                <span className="ml-2 rounded bg-ok-soft px-1.5 py-0.5 text-[14px] font-medium text-ok">
                   {tx('Free / local compute', '预计消耗免费/本机算力')}
                 </span>
               )}
@@ -2130,33 +2172,53 @@ export function DeployWorkspace({
                 });
                 if (fresh.model) void requestPlanForModel(fresh.key, fresh.model, true);
               }}
-              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-[12px] font-medium text-[#646873] transition hover:bg-neutral-100 hover:text-[#111113]"
+              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-[14px] font-medium text-ink-3 transition hover:bg-surface-3 hover:text-ink"
               title={tx('Deploy multiple models in parallel', '同时并行部署多个模型')}
             >
-              <Plus className="h-3.5 w-3.5" />
+              <HugeiconsIcon icon={PlusSignIcon} className="h-3.5 w-3.5" />
               {tx('Deploy Parallel', '多模型并行')}
             </button>
           )}
           <button
             type="button"
             onClick={onBack}
-            className="rounded-lg border border-[#E2E5EA] bg-white px-4 py-2 text-[13px] font-medium text-[#3F434D] transition hover:bg-neutral-50"
+            className="rounded-lg border border-line bg-surface px-4 py-2 text-[14px] font-medium text-ink-2 transition hover:bg-surface-2"
           >
             {tx(`Back to ${returnLabel}`, `返回${returnLabel}`)}
           </button>
-          <button
-            type="button"
-            disabled={!canSubmit}
-            onClick={() => void handleSubmit()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-5 py-2 text-[13px] font-medium text-white shadow-xs transition hover:bg-neutral-800 disabled:opacity-40"
-          >
-            {submitting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Rocket className="h-3.5 w-3.5" />}
-            {submitting
-              ? tx('Submitting…', '正在提交…')
-              : rows.length > 1
-                ? tx(`Deploy All (${rows.length})`, `立即部署全部 (${rows.length})`)
-                : tx('Deploy Now', '立即部署')}
-          </button>
+          {stepIdx > 0 && (
+            <button
+              type="button"
+              onClick={() => setStep(stepIds[stepIdx - 1])}
+              className="rounded-lg border border-line bg-surface px-4 py-2 text-[14px] font-medium text-ink-2 transition hover:bg-surface-2"
+            >
+              {tx('Back', '上一步')}
+            </button>
+          )}
+          {stepIdx < stepIds.length - 1 ? (
+            <button
+              type="button"
+              onClick={() => setStep(stepIds[stepIdx + 1])}
+              className="inline-flex items-center gap-1.5 rounded-lg solid px-5 py-2 text-[14px] font-medium transition"
+            >
+              {tx(`Next: ${stepLabels[stepIds[stepIdx + 1]]}`, `下一步：${stepLabels[stepIds[stepIdx + 1]]}`)}
+              <HugeiconsIcon icon={ArrowRight01Icon} className="h-3.5 w-3.5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!canSubmit}
+              onClick={() => void handleSubmit()}
+              className="inline-flex items-center gap-1.5 rounded-lg solid px-5 py-2 text-[14px] font-medium transition disabled:opacity-40"
+            >
+              {submitting ? <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" /> : <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />}
+              {submitting
+                ? tx('Submitting…', '正在提交…')
+                : rows.length > 1
+                  ? tx(`Deploy All (${rows.length})`, `立即部署全部 (${rows.length})`)
+                  : tx('Deploy Now', '立即部署')}
+            </button>
+          )}
         </div>
       </div>
     </div>

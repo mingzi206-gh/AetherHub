@@ -1,17 +1,23 @@
 import { useMemo, useState } from 'react';
+import { HugeiconsIcon } from '@hugeicons/react';
 import {
-  FolderOpen,
-  Image as ImageIcon,
-  KeyRound,
-  Link2,
-  Loader2,
-  Plus,
-  Rocket,
-  Search,
-  Trash2,
-  Video,
-  X,
-} from 'lucide-react';
+  Book01Icon,
+  Cancel01Icon,
+  CodeIcon,
+  CpuIcon,
+  Delete02Icon,
+  FlashIcon,
+  FolderOpenIcon,
+  Image01Icon,
+  Link02Icon,
+  Loading03Icon,
+  PlusSignIcon,
+  RoboticIcon,
+  RocketIcon,
+  Search01Icon,
+  SquareLock01Icon,
+  Video01Icon,
+} from '@hugeicons/core-free-icons';
 import type { AppState, HfInspectFile, HfInspectResponse, ModelInfo, WebAppPreset } from '../types';
 import { apiRequest, formatContext } from '../lib/api';
 import { localizeModelDesc, localizeTag, txFor, useI18n, type Locale } from '../lib/i18n';
@@ -119,17 +125,26 @@ const CURATED_FAMILY_SPECS: Array<{
   },
 ];
 
+function cardIcon(fam: { title: string; tag: string }) {
+  const key = `${fam.title} ${fam.tag}`.toLowerCase();
+  if (/(vision|multimodal|image|看图|视觉)/.test(key)) return RoboticIcon;
+  if (/(coding|agent|代码|智能体)/.test(key)) return CodeIcon;
+  if (/(writing|general|写作|通用)/.test(key)) return Book01Icon;
+  if (/(lightweight|fast|轻量|快速)/.test(key)) return FlashIcon;
+  return CpuIcon;
+}
+
 function getFitBadge(minVramGib: number, localVram: number, locale: Locale): { text: string; cls: string } {
   if (localVram > 0 && minVramGib <= localVram) {
-    return { text: txFor(locale, 'Fits Local GPU', '本机可跑'), cls: 'bg-emerald-50 text-emerald-700' };
+    return { text: txFor(locale, 'Fits Local GPU', '本机可跑'), cls: 'bg-ok-soft text-ok' };
   }
   if (minVramGib <= 24) {
-    return { text: txFor(locale, 'Free 24G Ready', '免费 24G 可跑'), cls: 'bg-sky-50 text-sky-700' };
+    return { text: txFor(locale, 'Free 24G Ready', '免费 24G 可跑'), cls: 'bg-info-soft text-info' };
   }
   if (minVramGib <= 48) {
-    return { text: txFor(locale, 'Free 48G Ready', '免费 48G 可跑'), cls: 'bg-indigo-50 text-indigo-700' };
+    return { text: txFor(locale, 'Free 48G Ready', '免费 48G 可跑'), cls: 'bg-info-soft text-info' };
   }
-  return { text: txFor(locale, 'High VRAM', '需高显存'), cls: 'bg-amber-50 text-amber-800' };
+  return { text: txFor(locale, 'High VRAM', '需高显存'), cls: 'bg-warn-soft text-warn' };
 }
 
 function buildLanguageFamilies(models: ModelInfo[], locale: Locale): ModelFamilyCard[] {
@@ -628,7 +643,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         fam.tag,
         ...fam.variants.map((v) => `${v.model.name} ${v.model.family} ${v.model.source} ${v.model.id} ${v.model.description}`),
       ]
-        .join(' ')
+        .join('')
         .toLowerCase();
       return haystack.includes(q);
     });
@@ -644,7 +659,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         fam.kind === 'video' ? '视频 video' : '文生图 image comfyui',
         ...fam.variants.map((v) => `${v.pill} ${v.description} ${v.id}`),
       ]
-        .join(' ')
+        .join('')
         .toLowerCase();
       return haystack.includes(q);
     });
@@ -669,33 +684,42 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
       tx(`Max ctx ${formatContext(m.max_context || m.default_context)}`, `上下文上限 ${formatContext(m.max_context || m.default_context)}`),
     ]
       .filter(Boolean)
-      .join(' · ');
+      .join('·');
 
     return (
-      <article
-        key={fam.key}
-        className="flex flex-col justify-between rounded-xl border border-[#E6E8EC] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition-colors hover:border-[#CFD4DD]"
-      >
-        <div>
-          <div className="flex items-start justify-between gap-2">
+      <article key={fam.key} className="surface-card flex flex-col p-4 transition-colors">
+        <div className="flex items-start gap-3">
+          <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-surface-2 text-ink-2">
+            <HugeiconsIcon icon={cardIcon(fam)} size={20} />
+          </span>
+          <div className="min-w-0 flex-1">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <h3
-                className="truncate text-[14px] font-semibold tracking-tight text-[#111113]"
-                title={tooltipDetail}
-              >
+              <h3 className="truncate text-[15px] font-semibold tracking-tight text-ink" title={tooltipDetail}>
                 {fam.title}
               </h3>
-              <span className="shrink-0 rounded-md bg-[#F4F5F7] px-1.5 py-0.5 text-[10.5px] font-medium text-[#525663]">
+              <span className="shrink-0 rounded-lg bg-surface-3 px-1.5 py-0.5 text-[14px] font-medium text-ink-2">
                 {fam.tag}
               </span>
             </div>
-            <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${fitBadge.cls}`}>
-              {fitBadge.text}
-            </span>
+            <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[14px] text-ink-4">
+              <span>{tx(`${m.min_vram_gib}G VRAM`, `${m.min_vram_gib}G 显存`)}</span>
+              <span>{formatContext(m.max_context || m.default_context)}</span>
+              {m.quant && <span>{m.quant}</span>}
+              {m.download_gib ? <span>{m.download_gib} GB</span> : null}
+              {hasVision && (
+                <span className="rounded bg-ok-soft px-1 py-0.5 font-sans font-medium text-ok">
+                  {tx('Vision', '看图')}
+                </span>
+              )}
+            </div>
           </div>
+          <span className={`shrink-0 rounded-lg px-2 py-0.5 text-[14px] font-medium ${fitBadge.cls}`}>
+            {fitBadge.text}
+          </span>
+        </div>
 
-          <p className="mt-2 line-clamp-2 text-[12px] leading-relaxed text-[#646873]">
-            {fam.isCustom && m.description?.startsWith('来自 ')
+        <p className="mt-4 line-clamp-3 text-[15px] leading-relaxed text-ink-2">
+            {fam.isCustom && m.description?.startsWith('来自')
               ? tx(
                   `Source ${m.source}${m.download_gib ? ` · ${m.download_gib} GB` : ''} · Up to ${formatContext(m.max_context || m.default_context)} ctx`,
                   `来源 ${m.source}${m.download_gib ? ` · 权重 ${m.download_gib} GB` : ''} · 最高 ${formatContext(m.max_context || m.default_context)} 上下文`,
@@ -705,12 +729,11 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   `Requires ~${m.min_vram_gib}G VRAM; supports up to ${formatContext(m.max_context || m.default_context)} context.`,
                   `约需 ${m.min_vram_gib}G 显存，支持最高 ${formatContext(m.max_context || m.default_context)} 上下文。`,
                 )}
-          </p>
-        </div>
+        </p>
 
-        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[#F2F3F5] pt-3">
+        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-4">
           {fam.variants.length > 1 ? (
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1.5">
               {fam.variants.map((v) => {
                 const isSelected = v.id === activeVar.id;
                 return (
@@ -718,10 +741,10 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                     key={v.id}
                     type="button"
                     onClick={() => setSelectedVariants((prev) => ({ ...prev, [fam.key]: v.id }))}
-                    className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                    className={`rounded-lg px-2.5 py-1 text-[14px] transition-colors ${
                       isSelected
-                        ? 'bg-[#F0F2F5] font-medium text-[#111113] ring-1 ring-[#C9CDD6]'
-                        : 'text-[#757A86] hover:bg-[#F5F6F8] hover:text-[#111113]'
+                        ? 'bg-surface-3 font-medium text-ink'
+                        : 'text-ink-3 hover:bg-surface-2 hover:text-ink'
                     }`}
                     title={`${v.model.quant || ''} · ~${v.model.download_gib ?? '?'} GB · ${tx('Ctx', '上下文')} ${formatContext(v.model.max_context || v.model.default_context)}`}
                   >
@@ -730,42 +753,25 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 );
               })}
             </div>
-          ) : (
-            <div className="flex items-center gap-2 font-mono text-[11px] text-[#757A86]">
-              <span>{tx(`${m.min_vram_gib}G VRAM`, `${m.min_vram_gib}G 显存`)}</span>
-              <span>·</span>
-              <span>{formatContext(m.max_context || m.default_context)}</span>
-              {m.quant && (
-                <>
-                  <span>·</span>
-                  <span>{m.quant}</span>
-                </>
-              )}
-              {hasVision && !fam.tag.includes('看图') && !fam.tag.includes('Vision') && (
-                <span className="rounded bg-emerald-50 px-1 py-0.2 font-sans text-[10px] font-medium text-emerald-700">
-                  {tx('Vision', '看图')}
-                </span>
-              )}
-            </div>
-          )}
+          ) : null}
 
           <div className="flex shrink-0 items-center gap-1.5">
             {fam.isCustom && (
               <button
                 type="button"
                 onClick={() => void deleteCustom(m.id, m.name)}
-                className="rounded-lg p-1.5 text-[#8A8F98] transition-colors hover:bg-rose-50 hover:text-rose-600"
+                className="rounded-lg p-1.5 text-ink-4 transition-colors hover:bg-err-soft hover:text-err"
                 title={tx('Remove saved model', '移除收藏')}
               >
-                <Trash2 className="h-3.5 w-3.5" />
+                <HugeiconsIcon icon={Delete02Icon} className="h-3.5 w-3.5" />
               </button>
             )}
             <button
               type="button"
               onClick={() => onDeployModel(m.id)}
-              className="inline-flex items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] transition-colors hover:border-[#111113] hover:bg-[#111113] hover:text-white"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-surface px-3.5 py-2 text-[14px] font-medium text-ink transition-colors hover:border-ink hover:text-white"
             >
-              <Rocket className="h-3.5 w-3.5" />
+              <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />
               {tx('Deploy', '部署')}
             </button>
           </div>
@@ -778,37 +784,38 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
     const chosenId = selectedVariants[fam.key] || fam.defaultVariantId;
     const activeVar = fam.variants.find((v) => v.id === chosenId) || fam.variants[0];
     const fitBadge = getFitBadge(activeVar.minVramGib, localVram, locale);
-    const Icon = fam.kind === 'video' ? Video : ImageIcon;
+    const Icon = fam.kind === 'video' ? Video01Icon : Image01Icon;
 
     return (
-      <article
-        key={fam.key}
-        className="flex flex-col justify-between rounded-xl border border-[#E6E8EC] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition-colors hover:border-[#CFD4DD]"
-      >
-        <div>
-          <div className="flex items-start justify-between gap-2">
+      <article key={fam.key} className="surface-card flex flex-col p-4 transition-colors">
+        <div className="flex items-start gap-3">
+          <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-surface-2 text-ink-2">
+            <HugeiconsIcon icon={Icon} size={20} />
+          </span>
+          <div className="min-w-0 flex-1">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <Icon className="h-3.5 w-3.5 shrink-0 text-[#646873]" />
-              <h3 className="truncate text-[14px] font-semibold tracking-tight text-[#111113]">
-                {fam.title}
-              </h3>
-              <span className="shrink-0 rounded-md bg-[#F4F5F7] px-1.5 py-0.5 text-[10.5px] font-medium text-[#525663]">
+              <h3 className="truncate text-[15px] font-semibold tracking-tight text-ink">{fam.title}</h3>
+              <span className="shrink-0 rounded-lg bg-surface-3 px-1.5 py-0.5 text-[14px] font-medium text-ink-2">
                 {fam.tag}
               </span>
             </div>
-            <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${fitBadge.cls}`}>
-              {fitBadge.text}
-            </span>
+            <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[14px] text-ink-4">
+              <span>{tx(`${activeVar.minVramGib}G VRAM`, `${activeVar.minVramGib}G 显存`)}</span>
+              <span>{tx(`${fam.variants.length} builds`, `${fam.variants.length} 个版本`)}</span>
+            </div>
           </div>
-
-          <p className="mt-2 line-clamp-2 text-[12px] leading-relaxed text-[#646873]">
-            {activeVar.description}
-          </p>
+          <span className={`shrink-0 rounded-lg px-2 py-0.5 text-[14px] font-medium ${fitBadge.cls}`}>
+            {fitBadge.text}
+          </span>
         </div>
 
-        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[#F2F3F5] pt-3">
+        <p className="mt-4 line-clamp-3 text-[15px] leading-relaxed text-ink-2">
+            {activeVar.description}
+        </p>
+
+        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-4">
           {fam.variants.length > 1 ? (
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1.5">
               {fam.variants.map((v) => {
                 const isSelected = v.id === activeVar.id;
                 return (
@@ -816,10 +823,10 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                     key={v.id}
                     type="button"
                     onClick={() => setSelectedVariants((prev) => ({ ...prev, [fam.key]: v.id }))}
-                    className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                    className={`rounded-lg px-2.5 py-1 text-[14px] transition-colors ${
                       isSelected
-                        ? 'bg-[#F0F2F5] font-medium text-[#111113] ring-1 ring-[#C9CDD6]'
-                        : 'text-[#757A86] hover:bg-[#F5F6F8] hover:text-[#111113]'
+                        ? 'bg-surface-3 font-medium text-ink'
+                        : 'text-ink-3 hover:bg-surface-2 hover:text-ink'
                     }`}
                   >
                     {v.pill}
@@ -828,15 +835,15 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
               })}
             </div>
           ) : (
-            <span className="font-mono text-[11px] text-[#757A86]">{tx(`~${activeVar.minVramGib}G VRAM`, `约需 ${activeVar.minVramGib}G 显存`)}</span>
+            <span className="font-mono text-[14px] text-ink-3">{tx(`~${activeVar.minVramGib}G VRAM`, `约需 ${activeVar.minVramGib}G 显存`)}</span>
           )}
 
           <button
             type="button"
             onClick={() => onDeployModel(activeVar.id)}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] transition-colors hover:border-[#111113] hover:bg-[#111113] hover:text-white"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink transition-colors hover:border-ink hover:text-white"
           >
-            <Rocket className="h-3.5 w-3.5" />
+            <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />
             {tx('Deploy', '部署')}
           </button>
         </div>
@@ -852,7 +859,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
   return (
     <div className="mx-auto max-w-[1060px] space-y-5">
       {/* Unified Omnibar + Intent Tabs */}
-      <section className="surface-card rounded-xl p-3 space-y-2.5">
+      <section className="space-y-3">
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -862,11 +869,11 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
           }}
           className="flex flex-wrap items-center gap-2"
         >
-          <div className="flex min-w-[260px] flex-1 items-center gap-2 rounded-lg border border-[#DCDFE5] bg-[#FAFAFA] px-3 py-1.5 transition-colors focus-within:border-[#111113] focus-within:bg-white">
+          <div className="field-block flex min-w-[260px] flex-1 items-center gap-2 py-2 pr-3.5 pl-3.5 transition-colors focus-within:bg-surface">
             {isRemoteQuery ? (
-              <Link2 className="h-4 w-4 shrink-0 text-[#111113]" />
+              <HugeiconsIcon icon={Link02Icon} className="h-4 w-4 shrink-0 text-ink" />
             ) : (
-              <Search className="h-4 w-4 shrink-0 text-[#8A8F98]" />
+              <HugeiconsIcon icon={Search01Icon} className="h-4 w-4 shrink-0 text-ink-4" />
             )}
             <input
               type="text"
@@ -875,7 +882,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
               onBlur={() => setSearchFocused(false)}
               onChange={(e) => setQueryInput(e.target.value)}
               placeholder={tx('Search models, or paste any Hugging Face / ModelScope repo URL to inspect & deploy', '搜索模型，或粘贴 Hugging Face / 魔搭仓库链接直接解析部署')}
-              className="flex-1 bg-transparent text-[12.5px] text-[#111113] outline-none placeholder:text-[#9CA0AB]"
+              className="flex-1 bg-transparent text-[14px] text-ink outline-none placeholder:text-ink-4"
             />
             {queryInput && (
               <button
@@ -884,10 +891,10 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   setQueryInput('');
                   setInspected(null);
                 }}
-                className="text-[#8A8F98] hover:text-[#111113]"
+                className="text-ink-4 hover:text-ink"
                 aria-label={tx('Clear', '清空')}
               >
-                <X className="h-3.5 w-3.5" />
+                <HugeiconsIcon icon={Cancel01Icon} className="h-3.5 w-3.5" />
               </button>
             )}
           </div>
@@ -896,7 +903,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
               <select
                 value={mirror}
                 onChange={(e) => setMirror(e.target.value as 'auto' | 'mirror' | 'official')}
-                className="rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 text-[12px] text-[#3F434D] outline-none focus:border-[#111113]"
+                className="rounded-lg border border-line-2 bg-surface px-2.5 py-1.5 text-[14px] text-ink-2 outline-none focus:border-ink"
               >
                 <option value="auto">{tx('Auto Source', '自动源')}</option>
                 <option value="mirror">{tx('CN Mirror', '国内镜像')}</option>
@@ -905,9 +912,9 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
               <button
                 type="submit"
                 disabled={inspecting || !trimmedQuery}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-neutral-800 disabled:opacity-40"
+                className="btn btn-primary disabled:opacity-40"
               >
-                {inspecting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {inspecting && <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" />}
                 {tx('Inspect', '解析版本')}
               </button>
             </>
@@ -918,14 +925,10 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
               setShowLocalImport((v) => !v);
               setShowHubSettings(false);
             }}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
-              showLocalImport
-                ? 'border-[#111113] bg-[#111113] text-white'
-                : 'border-[#E2E5EA] bg-white text-[#3F434D] hover:border-[#111113]'
-            }`}
+            className={`btn shrink-0 ${showLocalImport ? 'btn-primary' : 'btn-outline'}`}
             title={tx('Import a local .gguf model file directly from disk', '直接导入本机磁盘上的 .gguf 模型文件')}
           >
-            <FolderOpen className="h-3.5 w-3.5" />
+            <HugeiconsIcon icon={FolderOpenIcon} className="h-3.5 w-3.5" />
             {tx('Local GGUF', '本地 GGUF')}
           </button>
           <button
@@ -934,11 +937,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
               setShowHubSettings((v) => !v);
               setShowLocalImport(false);
             }}
-            className={`relative inline-flex shrink-0 items-center justify-center rounded-lg border p-2 transition-colors ${
-              showHubSettings
-                ? 'border-[#111113] bg-[#111113] text-white'
-                : 'border-[#E2E5EA] bg-white text-[#4A4E5A] hover:border-[#111113] hover:text-[#111113]'
-            }`}
+            className={`btn relative size-9 shrink-0 p-0 ${showHubSettings ? 'btn-primary' : 'btn-outline'}`}
             title={
               state.hub_tokens?.hf_configured
                 ? tx(`Hub tokens & engine settings (HF ${state.hub_tokens.hf_preview})`, `仓库令牌与引擎设置（已配 HF ${state.hub_tokens.hf_preview}）`)
@@ -946,16 +945,16 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
             }
             aria-label={tx('Hub access tokens and engine version settings', '仓库访问令牌与引擎版本设置')}
           >
-            <KeyRound className="h-3.5 w-3.5" />
+            <HugeiconsIcon icon={SquareLock01Icon} className="h-3.5 w-3.5" />
             {(state.hub_tokens?.hf_configured || state.hub_tokens?.modelscope_configured) && (
-              <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-white" />
+              <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-ok ring-2 ring-surface" />
             )}
           </button>
         </form>
 
         {/* Contextual quick-try repo suggestions only while search input is focused and empty */}
         {searchFocused && !trimmedQuery && (
-          <div className="flex flex-wrap items-center gap-1.5 px-1 text-[11px] text-[#8A8F98]">
+          <div className="flex flex-wrap items-center gap-1.5 px-1 text-[14px] text-ink-4">
             <span>{tx('Try inspecting:', '示例仓库解析：')}</span>
             {HF_PRESETS.map((repo) => (
               <button
@@ -965,7 +964,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   e.preventDefault();
                   void inspectRepo(repo);
                 }}
-                className="rounded-md bg-[#F4F5F6] px-2 py-0.5 font-mono text-[10.5px] text-[#4A4E5A] transition-colors hover:bg-neutral-200 hover:text-[#111113]"
+                className="rounded-lg bg-surface-3 px-2 py-0.5 font-mono text-[14px] text-ink-2 transition-colors hover:bg-line hover:text-ink"
               >
                 {repo.split('/')[1]?.replace(/-GGUF$/i, '') || repo}
               </button>
@@ -974,18 +973,18 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         )}
 
         {showLocalImport && (
-          <div className="rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-3 text-[12px] space-y-2.5">
+          <div className="rounded-lg border border-line bg-surface-2 p-3 text-[14px] space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="font-medium text-[#111113]">
+              <span className="font-medium text-ink">
                 {tx('Import local .gguf weights directly (served by local llama-server without re-downloading)', '直接导入本机 .gguf 权重文件（本机 llama-server 免下载托管）')}
               </span>
               <button
                 type="button"
                 onClick={() => setShowLocalImport(false)}
-                className="rounded p-0.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
+                className="rounded p-0.5 text-ink-4 hover:bg-line/70 hover:text-ink"
                 aria-label={tx('Close local import panel', '关闭本地导入面板')}
               >
-                <X className="h-3.5 w-3.5" />
+                <HugeiconsIcon icon={Cancel01Icon} className="h-3.5 w-3.5" />
               </button>
             </div>
             <div className="grid gap-2 sm:grid-cols-2">
@@ -995,16 +994,16 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   value={localGgufPath}
                   onChange={(e) => setLocalGgufPath(e.target.value)}
                   placeholder={tx('Main weight path, e.g. /models/model-Q4_K_M.gguf', '主权重路径，例如 D:/Models/model-Q4_K_M.gguf')}
-                  className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
+                  className="min-w-0 flex-1 rounded-lg border border-line-2 bg-surface px-2.5 py-1.5 font-mono text-[14px] text-ink outline-none focus:border-ink"
                 />
                 <button
                   type="button"
                   disabled={pickingLocal !== null}
                   onClick={() => void pickLocalGgufFile('main')}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-[#3F434D] transition-colors hover:border-[#111113] hover:text-[#111113] disabled:opacity-45"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface px-2.5 py-1.5 text-[14px] font-medium text-ink-2 transition-colors hover:border-ink hover:text-ink disabled:opacity-45"
                   title={tx('Open file picker for main .gguf weight', '打开系统文件选择器挑选 .gguf 主权重')}
                 >
-                  {pickingLocal === 'main' ? <Loader2 className="h-3 w-3 animate-spin" /> : <FolderOpen className="h-3 w-3" />}
+                  {pickingLocal === 'main' ? <HugeiconsIcon icon={Loading03Icon} className="h-3 w-3 animate-spin" /> : <HugeiconsIcon icon={FolderOpenIcon} className="h-3 w-3" />}
                   {tx('Browse…', '浏览…')}
                 </button>
               </div>
@@ -1014,28 +1013,28 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   value={localMmprojPath}
                   onChange={(e) => setLocalMmprojPath(e.target.value)}
                   placeholder={tx('Optional: vision projector mmproj .gguf path', '可选：视觉编码器 mmproj-.gguf 路径')}
-                  className="min-w-0 flex-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
+                  className="min-w-0 flex-1 rounded-lg border border-line-2 bg-surface px-2.5 py-1.5 font-mono text-[14px] text-ink outline-none focus:border-ink"
                 />
                 <button
                   type="button"
                   disabled={pickingLocal !== null}
                   onClick={() => void pickLocalGgufFile('mmproj')}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-[#3F434D] transition-colors hover:border-[#111113] hover:text-[#111113] disabled:opacity-45"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface px-2.5 py-1.5 text-[14px] font-medium text-ink-2 transition-colors hover:border-ink hover:text-ink disabled:opacity-45"
                   title={tx('Optional: select matching mmproj vision file', '可选：选择同目录的视觉编码器 mmproj 文件')}
                 >
-                  {pickingLocal === 'mmproj' ? <Loader2 className="h-3 w-3 animate-spin" /> : <FolderOpen className="h-3 w-3" />}
+                  {pickingLocal === 'mmproj' ? <HugeiconsIcon icon={Loading03Icon} className="h-3 w-3 animate-spin" /> : <HugeiconsIcon icon={FolderOpenIcon} className="h-3 w-3" />}
                   {tx('Browse…', '浏览…')}
                 </button>
               </div>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-[#8A8F98]">{tx('Supports single-file or multi-shard .gguf (first shard) paths', '支持单文件或多片首片 .gguf，也可直接拖拽/粘贴绝对路径')}</span>
+              <span className="text-[14px] text-ink-4">{tx('Supports single-file or multi-shard .gguf (first shard) paths', '支持单文件或多片首片 .gguf，也可直接拖拽/粘贴绝对路径')}</span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   disabled={!localGgufPath.trim() || importingLocal}
                   onClick={() => void importLocalGguf(false)}
-                  className="rounded-lg border border-[#E2E5EA] bg-white px-3 py-1 font-medium text-[#3F434D] hover:bg-neutral-50 disabled:opacity-40"
+                  className="rounded-lg border border-line bg-surface px-3 py-1 font-medium text-ink-2 hover:bg-surface-2 disabled:opacity-40"
                 >
                   {tx('Save Only', '仅导入模型库')}
                 </button>
@@ -1043,9 +1042,9 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   type="button"
                   disabled={!localGgufPath.trim() || importingLocal}
                   onClick={() => void importLocalGguf(true)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1 font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
+                  className="inline-flex items-center gap-1 rounded-lg solid px-3 py-1 font-medium disabled:opacity-40"
                 >
-                  {importingLocal && <Loader2 className="h-3 w-3 animate-spin" />}
+                  {importingLocal && <HugeiconsIcon icon={Loading03Icon} className="h-3 w-3 animate-spin" />}
                   {tx('Import & Deploy', '导入并部署')}
                 </button>
               </div>
@@ -1054,37 +1053,37 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         )}
 
         {showHubSettings && (
-          <div className="rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-3 text-[12px] space-y-2.5">
+          <div className="rounded-lg border border-line bg-surface-2 p-3 text-[14px] space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="font-medium text-[#111113]">
+              <span className="font-medium text-ink">
                 {tx('Gated Hub Tokens (stored locally in private/, never echoed) & Unified llama.cpp Tag', '受限仓库访问令牌（保存在本机 private/，绝不回显明文）与统一 llama.cpp 版本')}
               </span>
               <button
                 type="button"
                 onClick={() => setShowHubSettings(false)}
-                className="rounded p-0.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
+                className="rounded p-0.5 text-ink-4 hover:bg-line/70 hover:text-ink"
                 aria-label={tx('Close token and engine settings', '关闭令牌与引擎配置面板')}
               >
-                <X className="h-3.5 w-3.5" />
+                <HugeiconsIcon icon={Cancel01Icon} className="h-3.5 w-3.5" />
               </button>
             </div>
             <div className="grid gap-2.5 sm:grid-cols-3">
               <div className="space-y-1">
-                <div className="flex items-center justify-between gap-1 text-[11px] text-[#646873]">
+                <div className="flex items-center justify-between gap-1 text-[14px] text-ink-3">
                   <span className="inline-flex items-center gap-1.5">
                     <span>Hugging Face Token</span>
                     <span
-                      className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
+                      className={`rounded px-1.5 py-0.2 text-[14px] font-medium ${
                         state.hub_tokens?.hf_configured
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : 'bg-[#ECEEF2] text-[#646873]'
+                          ? 'bg-ok-soft text-ok'
+                          : 'bg-line text-ink-3'
                       }`}
                     >
                       {state.hub_tokens?.hf_configured ? tx('Set', '已配置') : tx('Not set', '未配置')}
                     </span>
                   </span>
                   {state.hub_tokens?.hf_configured && (
-                    <button type="button" onClick={() => void clearHubToken('hf_token')} className="text-rose-600 hover:underline">
+                    <button type="button" onClick={() => void clearHubToken('hf_token')} className="text-err hover:underline">
                       {tx('Clear', '清除')} ({state.hub_tokens.hf_preview})
                     </button>
                   )}
@@ -1094,25 +1093,25 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   value={hfTokenInput}
                   onChange={(e) => setHfTokenInput(e.target.value)}
                   placeholder={state.hub_tokens?.hf_configured ? tx('Configured (enter new value to replace)', '已配置（输入新值覆盖）') : tx('hf_... (for gated Llama/Gemma repos)', 'hf_...（解锁 Llama/Gemma 受限仓）')}
-                  className="w-full rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
+                  className="w-full rounded-lg border border-line-2 bg-surface px-2.5 py-1.5 font-mono text-[14px] text-ink outline-none focus:border-ink"
                 />
               </div>
               <div className="space-y-1">
-                <div className="flex items-center justify-between gap-1 text-[11px] text-[#646873]">
+                <div className="flex items-center justify-between gap-1 text-[14px] text-ink-3">
                   <span className="inline-flex items-center gap-1.5">
                     <span>{tx('ModelScope Token', '魔搭 ModelScope Token')}</span>
                     <span
-                      className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${
+                      className={`rounded px-1.5 py-0.2 text-[14px] font-medium ${
                         state.hub_tokens?.modelscope_configured
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : 'bg-[#ECEEF2] text-[#646873]'
+                          ? 'bg-ok-soft text-ok'
+                          : 'bg-line text-ink-3'
                       }`}
                     >
                       {state.hub_tokens?.modelscope_configured ? tx('Set', '已配置') : tx('Not set', '未配置')}
                     </span>
                   </span>
                   {state.hub_tokens?.modelscope_configured && (
-                    <button type="button" onClick={() => void clearHubToken('modelscope_token')} className="text-rose-600 hover:underline">
+                    <button type="button" onClick={() => void clearHubToken('modelscope_token')} className="text-err hover:underline">
                       {tx('Clear', '清除')} ({state.hub_tokens.modelscope_preview})
                     </button>
                   )}
@@ -1122,13 +1121,13 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   value={msTokenInput}
                   onChange={(e) => setMsTokenInput(e.target.value)}
                   placeholder={state.hub_tokens?.modelscope_configured ? tx('Configured (enter new value to replace)', '已配置（输入新值覆盖）') : tx('Optional: gated ModelScope repos', '可选：访问受限魔搭仓库')}
-                  className="w-full rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
+                  className="w-full rounded-lg border border-line-2 bg-surface px-2.5 py-1.5 font-mono text-[14px] text-ink outline-none focus:border-ink"
                 />
               </div>
               <div className="space-y-1">
-                <div className="text-[11px] text-[#646873]">
-                  {tx('Cloud llama.cpp Tag (current ', '云端统一 llama.cpp 标签（当前 ')}
-                  <span className="font-mono text-[#111113]">{state.runtime_versions?.llama_cpp_tag || 'b13509'}</span>
+                <div className="text-[14px] text-ink-3">
+                  {tx('Cloud llama.cpp Tag (current', '云端统一 llama.cpp 标签（当前')}
+                  <span className="font-mono text-ink">{state.runtime_versions?.llama_cpp_tag || 'b13509'}</span>
                   {tx(')', '）')}
                 </div>
                 <input
@@ -1136,12 +1135,12 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   value={llamaTagInput}
                   onChange={(e) => setLlamaTagInput(e.target.value)}
                   placeholder={tx(`Override tag (default ${state.runtime_versions?.llama_cpp_tag || 'b13509'})`, `输入新标签覆盖（默认 ${state.runtime_versions?.llama_cpp_tag || 'b13509'}）`)}
-                  className="w-full rounded-lg border border-[#DCDFE5] bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#111113] outline-none focus:border-[#111113]"
+                  className="w-full rounded-lg border border-line-2 bg-surface px-2.5 py-1.5 font-mono text-[14px] text-ink outline-none focus:border-ink"
                 />
               </div>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-[#8A8F98]">
+              <span className="text-[14px] text-ink-4">
                 {!hfTokenInput.trim() && !msTokenInput.trim() && !llamaTagInput.trim()
                   ? tx('Enter a new token or llama.cpp tag to enable Save', '输入任意新令牌或修改 llama.cpp 标签后即可点击保存')
                   : tx('Click Save to apply immediately', '点击保存将立即更新本机配置')}
@@ -1150,9 +1149,9 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 type="button"
                 disabled={savingHubSettings || (!hfTokenInput.trim() && !msTokenInput.trim() && !llamaTagInput.trim())}
                 onClick={() => void saveHubAndEngineSettings()}
-                className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1 font-medium text-white hover:bg-neutral-800 disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded-lg solid px-3 py-1 font-medium disabled:opacity-40"
               >
-                {savingHubSettings && <Loader2 className="h-3 w-3 animate-spin" />}
+                {savingHubSettings && <HugeiconsIcon icon={Loading03Icon} className="h-3 w-3 animate-spin" />}
                 {tx('Save', '保存配置')}
               </button>
             </div>
@@ -1160,7 +1159,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         )}
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex rounded-lg border border-[#E6E8EC] bg-[#FAFAFA] p-0.5 text-[11.5px]">
+          <div className="inline-flex rounded-lg border border-line bg-surface-2 p-0.5 text-[14px]">
             {(
               [
                 ['all', tx('All Curated', '全部推荐')],
@@ -1173,8 +1172,8 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 key={id}
                 type="button"
                 onClick={() => setTab(id)}
-                className={`rounded-md px-3 py-1 font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[#111113]/20 ${
-                  tab === id ? 'bg-[#111113] text-white' : 'text-[#646873] hover:text-[#111113]'
+                className={`rounded-lg px-3 py-1 font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ink/20 ${
+                  tab === id ? 'solid' : 'text-ink-3 hover:text-ink'
                 }`}
               >
                 {label}
@@ -1182,21 +1181,21 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
             ))}
           </div>
 
-          <span className="text-[11.5px] text-[#8A8F98]">
+          <span className="text-[14px] text-ink-4">
             {tx('Paste any Hugging Face / ModelScope URL to deploy directly', '支持任意 Hugging Face / 魔搭链接直连部署')}
           </span>
         </div>
 
         {inspected && (inspected.kind === 'space' || inspected.kind === 'image_model') && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] px-4 py-3 text-[12.5px]">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-2 px-4 py-3 text-[14px]">
             <div className="min-w-0">
-              <div className="font-semibold text-[#111113]">
+              <div className="font-semibold text-ink">
                 {tx(
                   `Detected ${inspected.kind === 'space' ? 'Hugging Face Space' : 'Image / Vision Model'}: ${inspected.title || inspected.repository}`,
-                  `已识别为${inspected.kind === 'space' ? ' Hugging Face Space 应用' : '视觉 / 文生图模型'}：${inspected.title || inspected.repository}`,
+                  `已识别为${inspected.kind === 'space' ? 'Hugging Face Space 应用' : '视觉 / 文生图模型'}：${inspected.title || inspected.repository}`,
                 )}
               </div>
-              <p className="mt-0.5 text-[12px] text-[#646873]">
+              <p className="mt-0.5 text-[14px] text-ink-3">
                 {inspected.description || tx('Click "Deploy" to choose a GPU target.', '点击「去部署」直接选择算力与部署方式。')}
               </p>
             </div>
@@ -1212,18 +1211,18 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                     onOpenLinkDeploy();
                   }
                 }}
-                className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+                className="inline-flex items-center gap-1 rounded-lg solid px-3 py-1.5 text-[14px] font-medium"
               >
-                <Rocket className="h-3.5 w-3.5" />
+                <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />
                 {tx('Deploy', '去部署')}
               </button>
               <button
                 type="button"
                 onClick={() => setInspected(null)}
-                className="rounded-lg p-1.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
+                className="rounded-lg p-1.5 text-ink-4 hover:bg-line/70 hover:text-ink"
                 aria-label={tx('Close inspect result', '关闭解析结果')}
               >
-                <X className="h-3.5 w-3.5" />
+                <HugeiconsIcon icon={Cancel01Icon} className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
@@ -1231,20 +1230,20 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
 
         {inspected &&
           (inspected.kind === 'safetensors' || inspected.kind === 'audio' || inspected.kind === 'video_model') && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E6E8EC] bg-[#FAFAFA] px-4 py-3 text-[12.5px]">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-2 px-4 py-3 text-[14px]">
               <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2 font-semibold text-[#111113]">
-                  <span className="rounded bg-[#111113] px-1.5 py-0.5 font-mono text-[10.5px] font-medium uppercase text-white">
+                <div className="flex flex-wrap items-center gap-2 font-semibold text-ink">
+                  <span className="rounded solid px-1.5 py-0.5 font-mono text-[14px] font-medium">
                     {inspected.engine || 'vllm'}
                   </span>
                   <span className="truncate font-mono">{inspected.repository}</span>
                   {inspected.task && (
-                    <span className="rounded bg-violet-50 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-700">
+                    <span className="rounded bg-info-soft px-1.5 py-0.5 text-[14px] font-medium text-info">
                       {inspected.task.toUpperCase()}
                     </span>
                   )}
                 </div>
-                <p className="mt-1 text-[12px] text-[#646873]">
+                <p className="mt-1 text-[14px] text-ink-3">
                   {inspected.description}
                   {inspected.min_vram_gib ? tx(` · ~${inspected.min_vram_gib}G VRAM`, ` · 约需 ${inspected.min_vram_gib}G 显存`) : ''}
                 </p>
@@ -1254,27 +1253,27 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   type="button"
                   disabled={addingFile === inspected.repository}
                   onClick={() => void addRepoEngineModel(false)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-1.5 text-[12px] font-medium text-[#3F434D] hover:bg-neutral-50"
+                  className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[14px] font-medium text-ink-2 hover:bg-surface-2"
                 >
-                  <Plus className="h-3.5 w-3.5" />
+                  <HugeiconsIcon icon={PlusSignIcon} className="h-3.5 w-3.5" />
                   {tx('Save', '收藏')}
                 </button>
                 <button
                   type="button"
                   disabled={addingFile === inspected.repository}
                   onClick={() => void addRepoEngineModel(true)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+                  className="inline-flex items-center gap-1 rounded-lg solid px-3 py-1.5 text-[14px] font-medium"
                 >
-                  <Rocket className="h-3.5 w-3.5" />
+                  <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />
                   {tx('Deploy Now', '直接部署')}
                 </button>
                 <button
                   type="button"
                   onClick={() => setInspected(null)}
-                  className="rounded-lg p-1.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
+                  className="rounded-lg p-1.5 text-ink-4 hover:bg-line/70 hover:text-ink"
                   aria-label={tx('Close inspect result', '关闭解析结果')}
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <HugeiconsIcon icon={Cancel01Icon} className="h-3.5 w-3.5" />
                 </button>
               </div>
             </div>
@@ -1287,13 +1286,13 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
           inspected.kind !== 'audio' &&
           inspected.kind !== 'video_model' &&
           Array.isArray(inspected.files) && (
-            <div className="overflow-hidden rounded-xl border border-[#E6E8EC]">
+            <div className="overflow-hidden rounded-xl border border-line">
               {inspected.resolved_from && (
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-200 bg-emerald-50/70 px-3.5 py-2 text-[11.5px] text-emerald-800">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ok-line bg-ok-soft/70 px-3.5 py-2 text-[14px] text-ok">
                   <span>
-                    {tx('Original repo ', '原仓库 ')}
+                    {tx('Original repo', '原仓库')}
                     <strong className="font-mono">{inspected.resolved_from}</strong>
-                    {tx(' has no GGUF; auto-matched ', ' 不含 GGUF，已自动匹配 ')}
+                    {tx('has no GGUF; auto-matched', '不含 GGUF，已自动匹配')}
                     <strong className="font-mono">{inspected.repository}</strong>
                   </span>
                   {(inspected.companion_repos?.length || 0) > 1 && (
@@ -1303,10 +1302,10 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                           key={`${comp.source_platform}:${comp.repository}`}
                           type="button"
                           onClick={() => void inspectRepo(comp.url)}
-                          className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] transition-colors ${
+                          className={`rounded px-1.5 py-0.5 font-mono text-[14px] transition-colors ${
                             comp.repository === inspected.repository
-                              ? 'bg-emerald-700 text-white'
-                              : 'bg-white text-emerald-800 ring-1 ring-emerald-200 hover:ring-emerald-500'
+                              ? 'bg-ok text-white'
+                              : 'bg-surface text-ok ring-1 ring-ok-line hover:ring-ok'
                           }`}
                         >
                           {comp.repository}
@@ -1316,12 +1315,12 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   )}
                 </div>
               )}
-              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#FAFAFA] px-3.5 py-2 text-[12px]">
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-2 px-3.5 py-2 text-[14px]">
                 <div className="flex items-center gap-2">
-                  <strong className="font-mono text-[#111113]">{inspected.repository}</strong>
-                  <span className="font-mono text-[11px] text-[#646873]">@{inspected.revision.slice(0, 8)}</span>
+                  <strong className="font-mono text-ink">{inspected.repository}</strong>
+                  <span className="font-mono text-[14px] text-ink-3">@{inspected.revision.slice(0, 8)}</span>
                   {inspected.task && inspected.task !== 'chat' && (
-                    <span className="rounded bg-violet-50 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-700">
+                    <span className="rounded bg-info-soft px-1.5 py-0.5 text-[14px] font-medium text-info">
                       {inspected.task === 'embedding' ? tx('Embedding', '向量 Embedding') : tx('Rerank', '重排 Rerank')}
                     </span>
                   )}
@@ -1329,7 +1328,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                     <select
                       value={selectedEngine || inspected.recommended_engine.engine}
                       onChange={(e) => setSelectedEngine(e.target.value)}
-                      className="rounded border border-[#DCDFE5] bg-white px-1.5 py-0.5 font-mono text-[10.5px] text-[#111113] outline-none"
+                      className="rounded border border-line-2 bg-surface px-1.5 py-0.5 font-mono text-[14px] text-ink outline-none"
                       title={tx('Select inference engine', '选择推理引擎')}
                     >
                       {inspected.recommended_engine.alternatives.map((eng) => (
@@ -1341,26 +1340,26 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="text-[11.5px] text-[#646873]">
+                  <span className="text-[14px] text-ink-3">
                     {tx(`${inspected.files.length} GGUF variants · ${inspected.metadata_source}`, `${inspected.files.length} 个 GGUF 版本 · 来源 ${inspected.metadata_source}`)}
                   </span>
                   <button
                     type="button"
                     onClick={() => setInspected(null)}
-                    className="rounded p-0.5 text-[#8A8F98] hover:bg-neutral-200/70 hover:text-[#111113]"
+                    className="rounded p-0.5 text-ink-4 hover:bg-line/70 hover:text-ink"
                     aria-label={tx('Close inspect result', '关闭解析结果')}
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <HugeiconsIcon icon={Cancel01Icon} className="h-3.5 w-3.5" />
                   </button>
                 </div>
               </div>
               {inspected.aux_files?.mmproj && inspected.aux_files.mmproj.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#ECEDF0] bg-emerald-50/50 px-3.5 py-2 text-[11.5px] text-emerald-900">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-ok-soft/50 px-3.5 py-2 text-[14px] text-ok">
                   <span className="font-medium">{tx('Multimodal vision projector (mmproj) detected — will mount automatically:', '检测到多模态视觉编码器（mmproj），导入时将自动挂载：')}</span>
                   <select
                     value={selectedMmproj}
                     onChange={(e) => setSelectedMmproj(e.target.value)}
-                    className="max-w-[340px] rounded-md border border-emerald-200 bg-white px-2 py-1 font-mono text-[11px] text-[#111113] outline-none focus:border-emerald-600"
+                    className="max-w-[340px] rounded-lg border border-ok-line bg-surface px-2 py-1 font-mono text-[14px] text-ink outline-none focus:border-ok"
                   >
                     {inspected.aux_files.mmproj.map((m) => (
                       <option key={m.filename} value={m.filename}>
@@ -1371,22 +1370,22 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                   </select>
                 </div>
               )}
-              <div className="max-h-64 divide-y divide-[#F2F3F5] overflow-y-auto">
+              <div className="max-h-64 divide-y divide-surface-3 overflow-y-auto">
                 {inspected.files.map((f) => (
-                  <div key={f.filename} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-[12.5px]">
+                  <div key={f.filename} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-[14px]">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span className="rounded bg-[#111113] px-1.5 py-0.5 font-mono text-[11px] font-medium text-white">
+                        <span className="rounded solid px-1.5 py-0.5 font-mono text-[14px] font-medium">
                           {f.quant}
                         </span>
                         {f.shard_count && f.shard_count > 1 && (
-                          <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10.5px] font-medium text-blue-700">
+                          <span className="rounded bg-info-soft px-1.5 py-0.5 text-[14px] font-medium text-info">
                             {tx(`${f.shard_count} shards`, `${f.shard_count} 分片`)}
                           </span>
                         )}
-                        <span className="truncate font-mono text-[12px] text-[#111113]">{f.filename}</span>
+                        <span className="truncate font-mono text-[14px] text-ink">{f.filename}</span>
                       </div>
-                      <div className="mt-1 flex items-center gap-3 font-mono text-[11px] text-[#646873]">
+                      <div className="mt-1 flex items-center gap-3 font-mono text-[14px] text-ink-3">
                         <span>{f.download_gib} GB</span>
                         <span>
                           {f.hybrid_providers?.includes('modelscope-nvidia')
@@ -1401,18 +1400,18 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                         type="button"
                         disabled={addingFile === f.filename}
                         onClick={() => void addCustom(f, false)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] px-2.5 py-1 text-[12px] font-medium text-[#3F434D] hover:bg-neutral-50"
+                        className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-[14px] font-medium text-ink-2 hover:bg-surface-2"
                       >
-                        <Plus className="h-3 w-3" />
+                        <HugeiconsIcon icon={PlusSignIcon} className="h-3 w-3" />
                         {tx('Save', '收藏')}
                       </button>
                       <button
                         type="button"
                         disabled={addingFile === f.filename}
                         onClick={() => void addCustom(f, true)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[#111113] px-2.5 py-1 text-[12px] font-medium text-white hover:bg-neutral-800"
+                        className="inline-flex items-center gap-1 rounded-lg solid px-2.5 py-1 text-[14px] font-medium"
                       >
-                        <Rocket className="h-3 w-3" />
+                        <HugeiconsIcon icon={RocketIcon} className="h-3 w-3" />
                         {tx('Deploy', '直接部署')}
                       </button>
                     </div>
@@ -1427,7 +1426,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
       {visibleLanguageFamilies.length > 0 && (
         <section className="space-y-2.5">
           {tab === 'all' && (
-            <h2 className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-[#8A8F98]">
+            <h2 className="px-0.5 text-[14px] font-semibold text-ink-4">
               {tx('Chat & Multimodal', '对话与多模态')}
             </h2>
           )}
@@ -1440,7 +1439,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
       {visibleVisualFamilies.length > 0 && (
         <section className="space-y-2.5">
           {tab === 'all' && (
-            <h2 className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-[#8A8F98]">
+            <h2 className="px-0.5 text-[14px] font-semibold text-ink-4">
               {tx('Image & Video', '图像与视频创作')}
             </h2>
           )}
@@ -1452,23 +1451,23 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
 
       {visibleOllamaModels.length > 0 && (
         <section className="space-y-2.5">
-          <h2 className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-[#8A8F98]">
+          <h2 className="px-0.5 text-[14px] font-semibold text-ink-4">
             {tx(`Local Ollama (${visibleOllamaModels.length})`, `本机 Ollama (${visibleOllamaModels.length})`)}
           </h2>
           <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
             {visibleOllamaModels.map((m) => (
               <article
                 key={`ollama:${m.name}`}
-                className="flex items-center justify-between gap-3 rounded-xl border border-[#E6E8EC] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.025)] transition-colors hover:border-[#CFD4DD]"
+                className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface p-4 transition-colors hover:border-line-2"
               >
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <h3 className="truncate font-mono text-[13.5px] font-semibold text-[#111113]">{m.name}</h3>
-                    <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700">
+                    <h3 className="truncate font-mono text-[14px] font-semibold text-ink">{m.name}</h3>
+                    <span className="rounded-lg bg-ok-soft px-1.5 py-0.5 text-[14px] font-medium text-ok">
                       {tx('Local Ollama', '本机 Ollama')}
                     </span>
                   </div>
-                  <div className="mt-1.5 flex items-center gap-2 font-mono text-[11px] text-[#757A86]">
+                  <div className="mt-1.5 flex items-center gap-2 font-mono text-[14px] text-ink-3">
                     {m.size_gib && <span>{m.size_gib} GB</span>}
                     {m.parameter_size && <span>· {m.parameter_size}</span>}
                     {m.quantization && <span>· {m.quantization}</span>}
@@ -1477,9 +1476,9 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 <button
                   type="button"
                   onClick={() => onDeployModel(`ollama:${m.name}`)}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#DCDFE5] bg-white px-3 py-1.5 text-[12px] font-medium text-[#111113] transition-colors hover:border-[#111113] hover:bg-[#111113] hover:text-white"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink transition-colors hover:border-ink hover:text-white"
                 >
-                  <Rocket className="h-3.5 w-3.5" />
+                  <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />
                   {tx('Deploy', '部署')}
                 </button>
               </article>
@@ -1489,11 +1488,11 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
       )}
 
       {isEmpty && (
-        <div className="rounded-xl border border-[#E6E8EC] bg-white px-6 py-12 text-center shadow-[0_1px_2px_rgba(0,0,0,0.025)]">
+        <div className="rounded-xl border border-line bg-surface px-6 py-12 text-center">
           {tab === 'mine' && !q ? (
             <div className="mx-auto max-w-md space-y-2.5">
-              <div className="text-[14px] font-semibold text-[#111113]">{tx('No imported or saved models yet', '还没有导入或收藏模型')}</div>
-              <p className="text-[12.5px] leading-relaxed text-[#646873]">
+              <div className="text-[14px] font-semibold text-ink">{tx('No imported or saved models yet', '还没有导入或收藏模型')}</div>
+              <p className="text-[14px] leading-relaxed text-ink-3">
                 {state.local?.ollama?.running
                   ? tx(
                       'Local Ollama is running with no models pulled yet. Import a local .gguf file or paste any Hugging Face / ModelScope link above.',
@@ -1511,15 +1510,15 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                     setShowLocalImport(true);
                     setShowHubSettings(false);
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-neutral-800"
+                  className="inline-flex items-center gap-1.5 rounded-lg solid px-3.5 py-1.5 text-[14px] font-medium"
                 >
-                  <FolderOpen className="h-3.5 w-3.5" />
+                  <HugeiconsIcon icon={FolderOpenIcon} className="h-3.5 w-3.5" />
                   {tx('Import Local GGUF', '导入本地 GGUF')}
                 </button>
               </div>
             </div>
           ) : (
-            <p className="text-[13px] text-[#646873]">
+            <p className="text-[14px] text-ink-3">
               {tx(
                 'No matching models. Paste a Hugging Face / ModelScope repo link above to inspect directly, or click "Local GGUF" to import weights from disk.',
                 '没有匹配的模型，可以在上方粘贴 Hugging Face / 魔搭仓库链接直接解析，或点击「本地 GGUF」导入磁盘权重。',

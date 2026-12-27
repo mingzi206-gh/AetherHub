@@ -1,21 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { HugeiconsIcon } from '@hugeicons/react';
 import {
-  Activity,
-  ArrowLeft,
-  Box,
-  Check,
-  Copy,
-  Cpu,
-  Globe,
-  Layers,
-  MessageSquare,
-  Plus,
-  Power,
-  WifiOff,
-} from 'lucide-react';
+  Activity01Icon,
+  ArrowLeft01Icon,
+  Cancel01Icon,
+  Copy01Icon,
+  CpuIcon,
+  GlobeIcon,
+  Layers01Icon,
+  Menu01Icon,
+  Message01Icon,
+  MonitorIcon,
+  Moon01Icon,
+  Package01Icon,
+  PlusSignIcon,
+  PowerIcon,
+  SidebarLeftIcon,
+  Sun01Icon,
+  Tick02Icon,
+  WifiOff01Icon,
+} from '@hugeicons/core-free-icons';
 import type { AppState, DeployedService, PlatformStatus, ViewId } from './types';
 import { apiRequest, copyToClipboard, setCsrfToken } from './lib/api';
 import { useI18n } from './lib/i18n';
+import { applyTheme, getThemeMode, onSystemThemeChange, setThemeMode, type ThemeMode } from './lib/theme';
 import { ServicesView } from './components/ServicesView';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { ComputeView } from './components/ComputeView';
@@ -78,11 +86,55 @@ export default function App() {
   const [chatTarget, setChatTarget] = useState<{ serviceId?: string; threadId?: string }>({});
   const [chatMounted, setChatMounted] = useState(false);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'error' } | null>(null);
+  const [navOpen, setNavOpen] = useState(false);
+  const [navCollapsed, setNavCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem('aetherhub-nav') === 'collapsed';
+    } catch {
+      return false;
+    }
+  });
+  const toggleNavCollapsed = () => {
+    setNavCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('aetherhub-nav', next ? 'collapsed' : 'expanded');
+      } catch {
+        /* private mode: keep the choice for this session only */
+      }
+      return next;
+    });
+  };
+  const [themeMode, setThemeModeState] = useState<ThemeMode>(() => getThemeMode());
   const toastTimer = useRef<number | null>(null);
   const stateInFlight = useRef(false);
   const statePending = useRef(false);
   const sseDebounce = useRef<number | null>(null);
   const platformsInFlight = useRef(false);
+
+  useEffect(() => {
+    applyTheme(themeMode);
+    return onSystemThemeChange(() => {
+      if (themeMode === 'auto') applyTheme('auto');
+    });
+  }, [themeMode]);
+
+  const chooseTheme = useCallback((mode: ThemeMode) => {
+    setThemeMode(mode);
+    setThemeModeState(mode);
+  }, []);
+
+  const cycleTheme = useCallback(() => {
+    chooseTheme(themeMode === 'auto' ? 'light' : themeMode === 'light' ? 'dark' : 'auto');
+  }, [chooseTheme, themeMode]);
+
+  const themeOptions: Array<{ id: ThemeMode; icon: typeof Sun01Icon; label: string }> = [
+    { id: 'auto', icon: MonitorIcon, label: tx('Follow system', '跟随系统') },
+    { id: 'light', icon: Sun01Icon, label: tx('Light', '浅色') },
+    { id: 'dark', icon: Moon01Icon, label: tx('Dark', '深色') },
+  ];
+  const themeModeLabel =
+    themeMode === 'auto' ? tx('Theme: follow system', '外观：跟随系统') : themeMode === 'light' ? tx('Theme: light', '外观：浅色') : tx('Theme: dark', '外观：深色');
 
   const notify = useCallback((msg: string, tone: 'info' | 'error' = 'info') => {
     setToast({ msg, tone });
@@ -178,7 +230,9 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (connModal.open) {
+      if (navOpen) {
+        setNavOpen(false);
+      } else if (connModal.open) {
         setConnModal((prev) => ({ ...prev, open: false }));
       } else if (chatService) {
         setChatService(null);
@@ -188,7 +242,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [connModal.open, chatService, view, deployReturnView]);
+  }, [connModal.open, chatService, view, deployReturnView, navOpen]);
 
   const openDeploy = (modelId?: string, mode: 'library' | 'link' | 'local' = 'library') => {
     if (view !== 'deploy') {
@@ -241,243 +295,247 @@ export default function App() {
   );
   const canShutdownAll = readyCount > 0 || runningCount > 0 || hasRunningCloudPlatform;
 
-  const navItems: Array<{ id: ViewId; label: string; icon: typeof Layers; badge?: number }> = [
-    { id: 'services', label: tx('Services', '服务台'), icon: Layers, badge: readyCount || undefined },
-    { id: 'compute', label: tx('Compute Nodes', '算力节点'), icon: Cpu },
-    { id: 'models', label: tx('Models', '模型库'), icon: Box },
-    { id: 'chat', label: tx('Quick Chat', '快速试聊'), icon: MessageSquare, badge: readyTextCount || undefined },
-    { id: 'activity', label: tx('Activity', '运行记录'), icon: Activity, badge: runningCount || undefined },
+  const navItems: Array<{ id: ViewId; label: string; icon: typeof Layers01Icon; badge?: number }> = [
+    { id: 'services', label: tx('Services', '服务台'), icon: Layers01Icon, badge: readyCount || undefined },
+    { id: 'compute', label: tx('Compute Nodes', '算力节点'), icon: CpuIcon },
+    { id: 'models', label: tx('Models', '模型库'), icon: Package01Icon },
+    { id: 'chat', label: tx('Quick Chat', '快速试聊'), icon: Message01Icon, badge: readyTextCount || undefined },
+    { id: 'activity', label: tx('Activity', '运行记录'), icon: Activity01Icon, badge: runningCount || undefined },
   ];
 
-  return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#FAFAFA] text-[#111113]">
-      {/* Refined Sidebar Rail (matches Win11 Light DWM caption bar #F5F6F8) */}
-      <aside className="flex w-[228px] shrink-0 flex-col border-r border-[#E8EAEE] bg-[#F5F6F8] px-3 py-4 select-none">
-        {/* Brand */}
-        <div className="mb-5 flex items-center gap-2.5 px-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#111113] text-white shadow-[0_2px_6px_rgba(17,17,19,0.2)] ring-1 ring-black/10">
-            <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2.1">
-              <line x1="12" y1="7.8" x2="12" y2="2.5" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.4" />
-              <line x1="15.6" y1="14.1" x2="20.6" y2="16.8" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.4" />
-              <line x1="8.4" y1="14.1" x2="3.4" y2="16.8" stroke="currentColor" strokeOpacity="0.45" strokeWidth="1.4" />
-              <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2" />
-              <circle cx="12" cy="12" r="2.7" fill="#10B981" stroke="none" />
-            </svg>
-          </div>
-          <div className="leading-tight">
-            <div className="text-[14px] font-semibold tracking-tight text-[#111113]">AetherHub</div>
-            <div className="text-[10.5px] font-medium text-[#8A8F98]">AI Compute Studio</div>
-          </div>
-        </div>
+  const renderNavItem = (item: (typeof navItems)[number]) => {
+    const Icon = item.icon;
+    const active = activeView === item.id;
+    return (
+      <button
+        key={item.id}
+        type="button"
+        onClick={() => {
+          setView(item.id);
+          setNavOpen(false);
+        }}
+        data-active={active}
+        className="rail-item group"
+      >
+        <span className="flex min-w-0 items-center gap-3">
+          <span className="rail-icon">
+            <HugeiconsIcon icon={Icon} size={22} />
+          </span>
+          {!navCollapsed && <span className="truncate">{item.label}</span>}
+        </span>
+        {!navCollapsed && item.badge !== undefined && (
+          <span className={`rail-badge ${active ? 'rail-badge-live' : ''}`}>{item.badge}</span>
+        )}
+      </button>
+    );
+  };
 
-        <div className="mb-1.5 px-2.5 text-[10.5px] font-semibold uppercase tracking-wider text-[#959AA5]">
-          {tx('Workspace', '工作区')}
-        </div>
+  const activeView = view === 'deploy' ? (deployReturnView === 'deploy' ? 'services' : deployReturnView) : view;
 
-        {/* Navigation */}
-        <nav className="flex-1 space-y-0.5">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = view === item.id;
+  const renderShellControls = () => (
+    <div className="space-y-3 pt-8">
+      <div className={`flex items-center gap-2 ${navCollapsed ? 'justify-center' : 'px-1'}`}>
+        <div className={`seg ${navCollapsed ? 'flex-col' : ''}`}>
+          {themeOptions.map((opt) => {
+            const Icon = opt.icon;
             return (
               <button
-                key={item.id}
+                key={opt.id}
                 type="button"
-                onClick={() => setView(item.id)}
-                className={`group flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-[13px] font-medium transition ${
-                  active
-                    ? 'bg-white text-[#111113] shadow-[0_1px_2px_rgba(17,17,19,0.06)] ring-1 ring-[#E4E7EC]'
-                    : 'text-[#555966] hover:bg-black/[0.04] hover:text-[#111113]'
-                }`}
+                onClick={() => chooseTheme(opt.id)}
+                data-active={themeMode === opt.id}
+                className="seg-item"
+                title={opt.label}
+                aria-label={opt.label}
               >
-                <span className="flex items-center gap-2.5">
-                  <Icon
-                    className={`h-4 w-4 stroke-[1.85] ${
-                      active ? 'text-[#111113]' : 'text-[#777C87] group-hover:text-[#111113]'
-                    }`}
-                  />
-                  {item.label}
-                </span>
-                {item.badge !== undefined && (
-                  <span
-                    className={`rounded-full px-1.5 py-0.5 font-mono text-[10.5px] leading-none ${
-                      active ? 'bg-[#111113] text-white' : 'bg-[#E9ECF0] text-[#3F434D]'
-                    }`}
-                  >
-                    {item.badge}
-                  </span>
-                )}
+                <HugeiconsIcon icon={Icon} className="h-3.5 w-3.5" />
               </button>
             );
           })}
-        </nav>
-
-        {/* Compact Gateway Telemetry Card */}
-        <div className="space-y-2 border-t border-[#E6E8EC] pt-3">
-          <div className="flex items-center justify-between rounded-lg border border-[#E6E8EC] bg-white/80 px-2.5 py-1.5 text-[11px]">
-            <span className="inline-flex items-center gap-1.5 font-medium text-[#555966]">
-              <Globe className="h-3.5 w-3.5 text-[#777C87]" />
-              {tx('Language', '界面语言')}
-            </span>
-            <div className="inline-flex rounded-md bg-[#F2F3F6] p-0.5 text-[10.5px] font-medium">
-              <button
-                type="button"
-                onClick={() => setLocale('en')}
-                className={`rounded px-1.5 py-0.5 transition ${
-                  locale === 'en' ? 'bg-[#111113] text-white' : 'text-[#646873] hover:text-[#111113]'
-                }`}
-              >
-                EN
-              </button>
-              <button
-                type="button"
-                onClick={() => setLocale('zh')}
-                className={`rounded px-1.5 py-0.5 transition ${
-                  locale === 'zh' ? 'bg-[#111113] text-white' : 'text-[#646873] hover:text-[#111113]'
-                }`}
-              >
-                中文
-              </button>
-            </div>
-          </div>
-
-          {state?.gateway?.base_url && (
-            <div
-              onClick={() => setConnModal({ open: true, mode: 'gateway' })}
-              className="cursor-pointer rounded-xl border border-[#E6E8EC] bg-white px-2.5 py-2 shadow-[0_1px_2px_rgba(0,0,0,0.02)] transition hover:border-[#C5C9D2]"
-              title={tx('View gateway API key and client setup', '点击查看统一网关密钥与客户端接入配置')}
-            >
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="flex items-center gap-1.5 font-medium text-[#3F434D]">
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      offline ? 'bg-rose-500' : readyCount > 0 ? 'bg-emerald-500' : 'bg-neutral-300'
-                    }`}
-                  />
-                  {offline ? tx('Offline', '已断开') : tx('Gateway', '统一网关')}
-                  {!offline && (
-                    <span
-                      className={`rounded-full px-1.5 py-0.2 font-mono text-[10px] ${
-                        readyCount > 0
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : 'bg-[#F4F5F7] text-[#8A8F98]'
-                      }`}
-                    >
-                      {readyCount > 0 ? tx(`${readyCount} Live`, `${readyCount} 在线`) : tx('Idle', '待部署')}
-                    </span>
-                  )}
-                </span>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void copySidebarGateway();
-                  }}
-                  className="text-[#8A8F98] hover:text-[#111113]"
-                  title={tx('Copy unified gateway URL', '复制统一网关地址')}
-                >
-                  {copiedGw ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
-                </button>
-              </div>
-              <code className="mt-1 block truncate text-[10.5px] text-[#646873]">
-                {state.gateway.base_url.replace('http://', '')}
-              </code>
-            </div>
-          )}
-
-          {canShutdownAll && (
-            <button
-              type="button"
-              onClick={() => void handleShutdownAll()}
-              title={
-                readyCount > 0 || runningCount > 0
-                  ? tx('Stop all managed services and release cloud GPUs', '停止全部受管模型服务并释放云端 GPU')
-                  : tx('Idle cloud instances detected; click to release and stop billing', '检测到云端算力实例处于待命状态，点击可释放云卡停扣费')
-              }
-              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-[#646873] transition hover:bg-rose-50 hover:text-rose-700"
-            >
-              <span className="flex items-center gap-2">
-                <Power className="h-3.5 w-3.5" />
-                {readyCount === 0 && runningCount === 0 && hasRunningCloudPlatform
-                  ? tx('Release Idle GPUs', '释放待命云卡')
-                  : tx('Stop All Cloud Services', '停止全部云服务')}
-              </span>
-              {readyCount === 0 && runningCount === 0 && hasRunningCloudPlatform && (
-                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-              )}
-            </button>
-          )}
         </div>
-      </aside>
+      </div>
 
-      {/* Main Column with Integrated Translucent Top Header */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-12 shrink-0 items-center justify-between border-b border-[#EBECEF] bg-white/85 px-8 backdrop-blur-md">
-          <div className="flex items-center gap-2.5 text-[13.5px]">
-            {view === 'deploy' && (
-              <button
-                type="button"
-                onClick={() => setView(deployReturnView === 'deploy' ? 'services' : deployReturnView)}
-                className="inline-flex items-center gap-1 rounded-lg border border-[#E2E5EA] bg-white px-2.5 py-1 text-[12px] font-medium text-[#3F434D] transition hover:border-[#111113] hover:text-[#111113]"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                {tx(
-                  `Back to ${viewMeta[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}`,
-                  `返回${viewMeta[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}`,
-                )}
-              </button>
-            )}
-            <span className="font-semibold text-[#111113]">{viewMeta[view].title}</span>
-          </div>
+      <div className={`flex items-center gap-2 ${navCollapsed ? 'hidden' : 'px-1'}`}>
+        <div className="seg">
+          <button type="button" onClick={() => setLocale('en')} data-active={locale === 'en'} className="seg-item">
+            EN
+          </button>
+          <button type="button" onClick={() => setLocale('zh')} data-active={locale === 'zh'} className="seg-item">
+            中文
+          </button>
+        </div>
+      </div>
 
-          {view !== 'deploy' && (
-            <button
-              type="button"
-              onClick={() => openDeploy(undefined, 'library')}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#111113] px-3.5 py-1.5 text-[12px] font-medium text-white shadow-xs transition hover:bg-neutral-800"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              {tx('Deploy Model', '部署模型')}
-            </button>
+      {canShutdownAll && (
+        <button
+          type="button"
+          onClick={() => void handleShutdownAll()}
+          title={
+            readyCount > 0 || runningCount > 0
+              ? tx('Stop all managed services and release cloud GPUs', '停止全部受管模型服务并释放云端 GPU')
+              : tx('Idle cloud instances detected; click to release and stop billing', '检测到云端算力实例处于待命状态，点击可释放云卡停扣费')
+          }
+          className={`btn btn-quiet justify-between hover:bg-err-soft hover:text-err ${navCollapsed ? 'w-auto' : 'w-full'}`}
+        >
+          <span className="flex items-center gap-2">
+            <HugeiconsIcon icon={PowerIcon} className="h-3.5 w-3.5" />
+            {readyCount === 0 && runningCount === 0 && hasRunningCloudPlatform
+              ? tx('Release Idle GPUs', '释放待命云卡')
+              : tx('Stop All Cloud Services', '停止全部云服务')}
+          </span>
+          {readyCount === 0 && runningCount === 0 && hasRunningCloudPlatform && (
+            <span className="h-1.5 w-1.5 rounded-full bg-warn" />
           )}
-        </header>
+        </button>
+      )}
+    </div>
+  );
 
-        <main
-          className={`flex-1 ${
-            view === 'chat' ? 'overflow-hidden p-4' : 'overflow-y-auto px-8 py-6'
+  return (
+    <div className="flex h-[100dvh] w-full overflow-hidden bg-paper text-ink">
+      {/* Rail: transparent over the paper canvas (>= lg). Narrow windows get the tab strip below. */}
+      <aside
+        className={`hidden min-h-0 shrink-0 flex-col overflow-y-auto px-2.5 py-4 select-none lg:flex ${
+          navCollapsed ? 'w-[68px]' : 'w-[210px]'
+        }`}
+      >
+        {/* Brand */}
+        <div
+          className={`mb-10 flex h-9 items-center gap-2 px-1.5 ${
+            navCollapsed ? 'justify-center' : 'justify-between'
           }`}
         >
+          {!navCollapsed && (
+            <span className="font-display text-[26px] font-semibold leading-none tracking-[-0.03em] text-ink">AetherHub</span>
+          )}
+          <button
+            type="button"
+            onClick={toggleNavCollapsed}
+            className="btn btn-quiet size-8 shrink-0"
+            title={navCollapsed ? tx('Expand sidebar', '展开侧边栏') : tx('Collapse sidebar', '折叠侧边栏')}
+            aria-label={navCollapsed ? tx('Expand sidebar', '展开侧边栏') : tx('Collapse sidebar', '折叠侧边栏')}
+            aria-expanded={!navCollapsed}
+          >
+            <HugeiconsIcon icon={SidebarLeftIcon} size={18} className="text-ink-2" />
+          </button>
+        </div>
+
+        {/* Navigation */}
+        <nav className="flex flex-1 flex-col gap-4">{navItems.map(renderNavItem)}</nav>
+
+        {renderShellControls()}
+      </aside>
+
+      {/* Work area: one shell surface on the canvas */}
+      <div className="flex min-w-0 flex-1 flex-col p-1 lg:py-1.5 lg:pr-1.5 lg:pl-0">
+        <div className="app-shell flex min-h-0 flex-1 flex-col">
+          {/* Sandwich navigation for narrow windows */}
+          {navOpen && (
+            <div className="fixed inset-0 z-50 lg:hidden">
+              <div className="scrim absolute inset-0" onClick={() => setNavOpen(false)} />
+              <div className="absolute top-0 left-0 flex h-full w-[264px] max-w-[84vw] flex-col bg-surface px-3 py-4">
+                <div className="mb-4 flex items-center justify-between px-1.5">
+                  <span className="flex items-center gap-2.5">
+                    <span className="solid flex h-8 w-8 items-center justify-center rounded-[11px]">
+                      <HugeiconsIcon icon={Layers01Icon} className="h-4 w-4" />
+                    </span>
+                    <span className="font-display text-[15px] font-semibold text-ink">AetherHub</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-quiet size-9"
+                    onClick={() => setNavOpen(false)}
+                    aria-label={tx('Close navigation', '关闭导航')}
+                  >
+                    <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
+                  </button>
+                </div>
+                <nav className="flex flex-1 flex-col gap-4">{navItems.map(renderNavItem)}</nav>
+                {state?.gateway?.base_url && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNavOpen(false);
+                      setConnModal({ open: true, mode: 'gateway' });
+                    }}
+                    className="chip chip-neutral mb-2 self-start"
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${offline ? 'bg-err' : readyCount > 0 ? 'bg-accent' : 'bg-line-2'}`}
+                    />
+                    {readyCount > 0 ? tx(`${readyCount} live`, `${readyCount} 在线`) : tx('Gateway idle', '网关待部署')}
+                  </button>
+                )}
+                {renderShellControls()}
+              </div>
+            </div>
+          )}
+
+          <header className="flex shrink-0 flex-wrap items-start justify-between gap-3 px-4 pt-4 pb-3 sm:px-7 sm:pt-6 lg:flex-nowrap">
+            <div className="flex min-w-0 items-start gap-2">
+              <button
+                type="button"
+                className="btn btn-quiet size-10 shrink-0 lg:hidden"
+                onClick={() => setNavOpen(true)}
+                aria-label={tx('Open navigation', '打开导航')}
+                aria-expanded={navOpen}
+              >
+                <HugeiconsIcon icon={Menu01Icon} className="h-5 w-5" />
+              </button>
+              <div className="min-w-0">
+              {view === 'deploy' && (
+                <button
+                  type="button"
+                  onClick={() => setView(deployReturnView === 'deploy' ? 'services' : deployReturnView)}
+                  className="btn btn-quiet mb-2 -ml-2"
+                >
+                  <HugeiconsIcon icon={ArrowLeft01Icon} className="h-3.5 w-3.5" />
+                  {tx(
+                    `Back to ${viewMeta[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}`,
+                    `返回${viewMeta[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}`,
+                  )}
+                </button>
+              )}
+                <h1 className="page-title">{viewMeta[view].title}</h1>
+                <p className="page-sub mt-1.5 hidden max-w-[720px] opacity-60 sm:block">{viewMeta[view].subtitle}</p>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2 pt-0.5">
+              {offline && (
+                <span className="chip chip-err">
+                  <HugeiconsIcon icon={WifiOff01Icon} className="h-3 w-3" />
+                  {tx('Backend offline', '后台失联')}
+                </span>
+              )}
+              {view !== 'deploy' && (
+                <button type="button" onClick={() => openDeploy(undefined, 'library')} className="btn btn-primary">
+                  <HugeiconsIcon icon={PlusSignIcon} className="h-3.5 w-3.5" />
+                  {tx('Deploy Model', '部署模型')}
+                </button>
+              )}
+            </div>
+          </header>
+
+          <main
+            className={`min-h-0 flex-1 ${
+              view === 'chat' ? 'overflow-hidden p-3 sm:p-4' : 'overflow-y-auto px-4 py-5 sm:px-7'
+            }`}
+          >
           {offline && (
-            <div className="mx-auto mb-4 flex max-w-[1100px] items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-[12.5px] text-rose-700">
-              <WifiOff className="h-4 w-4 shrink-0" />
+            <div className="mx-auto mb-4 flex max-w-[1100px] items-center gap-2 rounded-[var(--radius-ctl)] border border-err-line bg-err-soft px-3.5 py-2 text-[14px] text-err">
+              <HugeiconsIcon icon={WifiOff01Icon} className="h-4 w-4 shrink-0" />
               <span>{tx('Local backend is unreachable. Reconnecting automatically…', '本机后台服务暂未响应，正在自动重连…')}</span>
             </div>
           )}
 
           <ErrorBoundary onReset={() => setView('services')}>
             {!state ? (
-              <div className="flex h-full items-center justify-center text-[13px] text-[#8A8F98]">
+              <div className="flex h-full items-center justify-center text-[14px] text-ink-4">
                 {tx('Connecting to AetherHub local control plane…', '正在连接 AetherHub 本机控制面…')}
               </div>
             ) : (
               <>
-                {view === 'deploy' && (
-                  <DeployWorkspace
-                    initialModel={deployInitialModel}
-                    initialSourceMode={deployInitialMode}
-                    returnLabel={viewMeta[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}
-                    state={state}
-                    platforms={platforms}
-                    onBack={() => setView(deployReturnView === 'deploy' ? 'services' : deployReturnView)}
-                    onOpenCompute={() => setView('compute')}
-                    onRefreshState={fetchState}
-                    onSubmitted={() => {
-                      setView('services');
-                      void fetchState();
-                    }}
-                    onNotify={notify}
-                  />
-                )}
                 {view === 'services' && (
                   <ServicesView
                     state={state}
@@ -533,8 +591,52 @@ export default function App() {
               </>
             )}
           </ErrorBoundary>
-        </main>
+          </main>
+        </div>
       </div>
+
+      {/* Deploy flow: a modal workbench over the current view */}
+      {state && view === 'deploy' && (
+        <div className="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto p-3 sm:p-6">
+          <div
+            className="scrim absolute inset-0"
+            onClick={() => setView(deployReturnView === 'deploy' ? 'services' : deployReturnView)}
+          />
+          <div className="surface-card relative z-10 flex w-full max-w-[1240px] flex-col p-4 sm:p-6 lg:h-[92dvh] lg:overflow-hidden">
+            <div className="mb-4 flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="page-title">{viewMeta.deploy.title}</h2>
+                <p className="page-sub mt-1.5 opacity-60">{viewMeta.deploy.subtitle}</p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-quiet size-10 shrink-0"
+                onClick={() => setView(deployReturnView === 'deploy' ? 'services' : deployReturnView)}
+                aria-label={tx('Close deploy', '关闭部署')}
+              >
+                <HugeiconsIcon icon={Cancel01Icon} className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="min-h-0 flex-1">
+            <DeployWorkspace
+              initialModel={deployInitialModel}
+              initialSourceMode={deployInitialMode}
+              returnLabel={viewMeta[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}
+              state={state}
+              platforms={platforms}
+              onBack={() => setView(deployReturnView === 'deploy' ? 'services' : deployReturnView)}
+              onOpenCompute={() => setView('compute')}
+              onRefreshState={fetchState}
+              onSubmitted={() => {
+                setView('services');
+                void fetchState();
+              }}
+              onNotify={notify}
+            />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Connection Credentials Modal */}
       <ErrorBoundary onReset={() => setConnModal((prev) => ({ ...prev, open: false }))}>
@@ -565,15 +667,23 @@ export default function App() {
         />
       </ErrorBoundary>
 
+      {/* Design credit: bottom-left of the work area, beside the sidebar */}
+      <a
+        href="https://vspcoderz.tech"
+        target="_blank"
+        rel="noreferrer noopener"
+        className={`fixed bottom-3 z-20 text-[14px] text-ink-4 transition hover:text-ink-2 ${
+          navCollapsed ? 'left-3 lg:left-[80px]' : 'left-3 lg:left-[222px]'
+        }`}
+      >
+        UI/UX By Vspz
+      </a>
+
       {/* Minimal Floating Toast */}
       {toast && (
         <div
           role="status"
-          className={`fixed bottom-5 right-6 z-50 rounded-xl border px-4 py-2.5 text-[12.5px] font-medium shadow-lg transition ${
-            toast.tone === 'error'
-              ? 'border-rose-200 bg-rose-50 text-rose-800'
-              : 'border-[#E6E8EC] bg-[#111113] text-white'
-          }`}
+          className={`rise-in fixed bottom-4 left-4 right-4 z-50 rounded-[var(--radius-ctl)] border px-3.5 py-2 text-[14px] font-medium sm:left-auto sm:right-6 ${ toast.tone === 'error' ? 'border-err-line bg-err-soft text-err' : 'border-ink solid' }`}
         >
           {toast.msg}
         </div>

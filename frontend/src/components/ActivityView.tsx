@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Check, CheckCircle2, Clock, Copy, RefreshCw, Terminal, XCircle } from 'lucide-react';
+import { HugeiconsIcon } from '@hugeicons/react';
+import { AlertCircleIcon, CancelCircleIcon, CheckmarkCircle02Icon, Clock01Icon, ComputerTerminal01Icon, Copy01Icon, RefreshIcon, Tick02Icon } from '@hugeicons/core-free-icons';
 import type { JobRecord } from '../types';
 import { apiRequest, copyToClipboard, formatRelativeTime } from '../lib/api';
 import { useI18n } from '../lib/i18n';
@@ -45,13 +46,13 @@ const ACTION_LABELS_EN: Record<string, string> = {
 };
 
 const STATE_STYLES: Record<string, { en: string; zh: string; dot: string; badge: string }> = {
-  success: { en: 'Success', zh: '成功', dot: 'bg-emerald-500', badge: 'bg-emerald-50 text-emerald-700' },
-  running: { en: 'Running', zh: '运行中', dot: 'bg-amber-500', badge: 'bg-amber-50 text-amber-700' },
-  cancelling: { en: 'Cancelling', zh: '取消中', dot: 'bg-amber-500', badge: 'bg-amber-50 text-amber-700' },
-  attention: { en: 'Attention', zh: '需处理', dot: 'bg-rose-500', badge: 'bg-rose-50 text-rose-700' },
-  failed: { en: 'Failed', zh: '失败', dot: 'bg-rose-500', badge: 'bg-rose-50 text-rose-700' },
-  cancelled: { en: 'Cancelled', zh: '已取消', dot: 'bg-neutral-400', badge: 'bg-neutral-100 text-[#646873]' },
-  interrupted: { en: 'Interrupted', zh: '已中断', dot: 'bg-neutral-400', badge: 'bg-neutral-100 text-[#646873]' },
+  success: { en: 'Success', zh: '成功', dot: 'bg-ok', badge: 'bg-ok-soft text-ok' },
+  running: { en: 'Running', zh: '运行中', dot: 'bg-warn', badge: 'bg-warn-soft text-warn' },
+  cancelling: { en: 'Cancelling', zh: '取消中', dot: 'bg-warn', badge: 'bg-warn-soft text-warn' },
+  attention: { en: 'Attention', zh: '需处理', dot: 'bg-err', badge: 'bg-err-soft text-err' },
+  failed: { en: 'Failed', zh: '失败', dot: 'bg-err', badge: 'bg-err-soft text-err' },
+  cancelled: { en: 'Cancelled', zh: '已取消', dot: 'bg-ink-4', badge: 'bg-surface-3 text-ink-3' },
+  interrupted: { en: 'Interrupted', zh: '已中断', dot: 'bg-ink-4', badge: 'bg-surface-3 text-ink-3' },
 };
 
 export function ActivityView({ focusJobId }: ActivityViewProps) {
@@ -176,22 +177,22 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
   return (
     <div className="mx-auto flex h-full min-h-[520px] max-w-[1100px] flex-col space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2 text-[12.5px] text-[#646873]">
+        <div className="flex items-center gap-2 text-[14px] text-ink-3">
           <span>
             {filter === 'all'
               ? tx(`${jobs.length} records`, `共 ${jobs.length} 条记录`)
               : tx(`${filtered.length} of ${jobs.length} records`, `筛选 ${filtered.length} / 共 ${jobs.length} 条`)}
           </span>
           {hasRunning && (
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse" />
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-warn-soft px-2 py-0.5 text-[14px] font-medium text-warn">
+              <span className="h-1.5 w-1.5 rounded-full bg-warn animate-pulse" />
               {tx('Live updating', '实时刷新中')}
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-2">
-          <div className="inline-flex rounded-lg border border-[#E6E8EC] bg-white p-0.5 text-[12px]">
+          <div className="inline-flex rounded-lg border border-line bg-surface p-0.5 text-[14px]">
             {[
               ['all', tx('All', '全部')],
               ['success', tx('Success', '成功')],
@@ -201,8 +202,8 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                 key={id}
                 type="button"
                 onClick={() => setFilter(id as typeof filter)}
-                className={`rounded-md px-2.5 py-1 font-medium transition ${
-                  filter === id ? 'bg-[#111113] text-white' : 'text-[#646873] hover:text-[#111113]'
+                className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                  filter === id ? 'solid' : 'text-ink-3 hover:text-ink'
                 }`}
               >
                 {label}
@@ -213,33 +214,33 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
           <button
             type="button"
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E5EA] bg-white px-3 py-1.5 text-[12.5px] font-medium text-[#3F434D] transition hover:bg-neutral-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-[14px] font-medium text-ink-2 transition hover:bg-surface-2"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <HugeiconsIcon icon={RefreshIcon} className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             {tx('Refresh', '刷新')}
           </button>
         </div>
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-[12.5px] text-rose-700">
-          <AlertCircle className="h-4 w-4 shrink-0" />
+        <div className="flex items-center gap-2 rounded-xl border border-err-line bg-err-soft px-4 py-2.5 text-[14px] text-err">
+          <HugeiconsIcon icon={AlertCircleIcon} className="h-4 w-4 shrink-0" />
           <span>{error}</span>
         </div>
       )}
 
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-[320px_1fr]">
         {/* Left Job List */}
-        <div className="overflow-y-auto rounded-xl border border-[#E6E8EC] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)] divide-y divide-[#F2F3F5]">
+        <div className="overflow-y-auto rounded-xl border border-line bg-surface divide-y divide-surface-3">
           {filtered.length === 0 ? (
-            <div className="p-8 text-center text-[12.5px] text-[#646873]">{tx('No matching records', '暂无符合条件的记录')}</div>
+            <div className="p-8 text-center text-[14px] text-ink-3">{tx('No matching records', '暂无符合条件的记录')}</div>
           ) : (
             filtered.map((job) => {
               const st = STATE_STYLES[job.state] || {
                 en: job.state || 'Unknown',
                 zh: job.state || '未知',
-                dot: 'bg-neutral-400',
-                badge: 'bg-neutral-100 text-[#646873]',
+                dot: 'bg-ink-4',
+                badge: 'bg-surface-3 text-ink-3',
               };
               const stLabel = isZh ? st.zh : st.en;
               const active = current?.id === job.id;
@@ -251,21 +252,21 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                   type="button"
                   onClick={() => setSelectedId(job.id)}
                   className={`flex w-full flex-col gap-1 px-3.5 py-3 text-left transition ${
-                    active ? 'bg-[#F4F5F7]' : 'hover:bg-[#FAFAFA]'
+                    active ? 'bg-surface-3' : 'hover:bg-surface-2'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="flex items-center gap-2 truncate text-[13px] font-medium text-[#111113]">
+                    <span className="flex items-center gap-2 truncate text-[14px] font-medium text-ink">
                       <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${st.dot}`} />
                       <span className="truncate">
                         {job.deployment?.model || actionLabels[job.action] || job.action || tx('Untitled Task', '未命名任务')}
                       </span>
                     </span>
-                    <span className="shrink-0 text-[11px] text-[#8A8F98]">
+                    <span className="shrink-0 text-[14px] text-ink-4">
                       {formatRelativeTime(job.started_at)}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between pl-3.5 text-[11.5px] text-[#646873]">
+                  <div className="flex items-center justify-between pl-3.5 text-[14px] text-ink-3">
                     <span className="truncate">{sub}</span>
                     <span className="shrink-0">{stLabel}</span>
                   </div>
@@ -276,22 +277,22 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
         </div>
 
         {/* Right Detail Panel */}
-        <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-[#E6E8EC] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+        <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-line bg-surface">
           {!current ? (
-            <div className="flex flex-1 flex-col items-center justify-center text-[#8A8F98]">
-              <Terminal className="mb-2 h-5 w-5" />
-              <span className="text-[12.5px]">{tx('Select a record to inspect stages and logs', '选择左侧记录查看详细阶段与日志')}</span>
+            <div className="flex flex-1 flex-col items-center justify-center text-ink-4">
+              <HugeiconsIcon icon={ComputerTerminal01Icon} className="mb-2 h-5 w-5" />
+              <span className="text-[14px]">{tx('Select a record to inspect stages and logs', '选择左侧记录查看详细阶段与日志')}</span>
             </div>
           ) : (
             <>
-              <div className="border-b border-[#EFEFF2] px-5 py-4 space-y-3">
+              <div className="border-b border-line px-5 py-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <h2 className="truncate text-[14.5px] font-semibold text-[#111113]">
+                    <h2 className="truncate text-[14px] font-semibold text-ink">
                       {current.deployment?.model || actionLabels[current.action] || current.action}
                     </h2>
                     <span
-                      className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[14px] font-medium ${
                         (STATE_STYLES[current.state] || STATE_STYLES.cancelled).badge
                       }`}
                     >
@@ -302,10 +303,10 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                         : current.state}
                     </span>
                   </div>
-                  <div className="flex items-center gap-2 font-mono text-[11px] text-[#8A8F98]">
+                  <div className="flex items-center gap-2 font-mono text-[14px] text-ink-4">
                     {durationText(current) && (
                       <span className="inline-flex items-center gap-1">
-                        <Clock className="h-3 w-3" />
+                        <HugeiconsIcon icon={Clock01Icon} className="h-3 w-3" />
                         {durationText(current)}
                       </span>
                     )}
@@ -314,13 +315,13 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                       <button
                         type="button"
                         onClick={() => void handleCopyLogs()}
-                        className="inline-flex items-center gap-1 rounded-md border border-[#E2E5EA] bg-white px-2 py-0.5 font-sans text-[11px] font-medium text-[#3F434D] transition hover:border-[#111113] hover:text-[#111113]"
+                        className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2 py-0.5 font-sans text-[14px] font-medium text-ink-2 transition hover:border-ink hover:text-ink"
                         title={tx('Copy full task logs', '复制当前任务的完整日志')}
                       >
                         {copiedLogs ? (
-                          <Check className="h-3 w-3 text-emerald-600" />
+                          <HugeiconsIcon icon={Tick02Icon} className="h-3 w-3 text-ok" />
                         ) : (
-                          <Copy className="h-3 w-3" />
+                          <HugeiconsIcon icon={Copy01Icon} className="h-3 w-3" />
                         )}
                         {copiedLogs ? tx('Copied', '已复制') : tx('Copy Logs', '复制日志')}
                       </button>
@@ -335,21 +336,21 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                       return (
                         <div
                           key={s.id || sIdx}
-                          className={`inline-flex max-w-full items-start gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] ${
+                          className={`inline-flex max-w-full items-start gap-1.5 rounded-lg border px-2.5 py-1 text-[14px] ${
                             isIssue
-                              ? 'border-rose-200 bg-rose-50/70 text-rose-900'
-                              : 'border-[#E6E8EC] bg-[#FAFAFA] text-[#3F434D]'
+                              ? 'border-err-line bg-err-soft/70 text-err'
+                              : 'border-line bg-surface-2 text-ink-2'
                           }`}
                         >
                           <span className="mt-0.5 shrink-0">
                             {s.state === 'success' ? (
-                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                              <HugeiconsIcon icon={CheckmarkCircle02Icon} className="h-3.5 w-3.5 text-ok" />
                             ) : isIssue ? (
-                              <XCircle className="h-3.5 w-3.5 text-rose-500" />
+                              <HugeiconsIcon icon={CancelCircleIcon} className="h-3.5 w-3.5 text-err" />
                             ) : (
                               <span
                                 className={`block h-2 w-2 rounded-full ${
-                                  STATE_STYLES[s.state]?.dot || 'bg-neutral-400'
+                                  STATE_STYLES[s.state]?.dot || 'bg-ink-4'
                                 }`}
                               />
                             )}
@@ -357,7 +358,7 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                           <span className="min-w-0 whitespace-normal break-words">
                             <span className="font-medium">{s.title || s.id}</span>
                             {s.message && (
-                              <span className={isIssue ? 'text-rose-800' : 'text-[#646873]'}>
+                              <span className={isIssue ? 'text-err' : 'text-ink-3'}>
                                 {' '}· {s.message}
                               </span>
                             )}
@@ -371,10 +372,10 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
 
               <div
                 ref={logWrapRef}
-                className="min-h-0 flex-1 overflow-auto bg-[#FAFAFA] p-4 font-mono text-[11.5px] leading-relaxed"
+                className="min-h-0 flex-1 overflow-auto bg-surface-2 p-4 font-mono text-[14px] leading-relaxed"
               >
                 {collapsedLogs.length === 0 ? (
-                  <p className="text-[#8A8F98]">{tx('No additional log output for this task.', '该任务暂无额外日志输出。')}</p>
+                  <p className="text-ink-4">{tx('No additional log output for this task.', '该任务暂无额外日志输出。')}</p>
                 ) : (
                   <div className="space-y-0.5">
                     {collapsedLogs.map((entry, idx) => {
@@ -386,16 +387,16 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
                           key={idx}
                           className={`flex items-start justify-between gap-2 rounded px-2 py-0.5 whitespace-pre-wrap break-all ${
                             isErr
-                              ? 'bg-rose-50/70 text-rose-700'
+                              ? 'bg-err-soft/70 text-err'
                               : isOk
-                                ? 'text-emerald-800'
-                                : 'text-[#3F434D]'
+                                ? 'text-ok'
+                                : 'text-ink-2'
                           }`}
                         >
                           <span className="min-w-0 flex-1">{text}</span>
                           {entry.count > 1 && (
                             <span
-                              className="shrink-0 rounded-full bg-[#ECEEF2] px-1.5 py-0.2 text-[10px] font-medium text-[#4A4E5A]"
+                              className="shrink-0 rounded-full bg-line px-1.5 py-0.2 text-[14px] font-medium text-ink-2"
                               title={tx(`Repeated ${entry.count} times consecutively (auto-collapsed)`, `连续重复 ${entry.count} 次（已自动折叠）`)}
                             >
                               ×{entry.count}

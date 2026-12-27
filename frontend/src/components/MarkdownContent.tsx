@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
-import { Brain, Check, ChevronDown, ChevronRight, Copy } from 'lucide-react';
+import { HugeiconsIcon } from '@hugeicons/react';
+import { ArrowDown01Icon, ArrowRight01Icon, BrainIcon, Copy01Icon, Tick02Icon } from '@hugeicons/core-free-icons';
 import { copyToClipboard, openExternalUrl } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 
@@ -19,19 +20,19 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     }
   };
   return (
-    <div className="my-2.5 overflow-hidden rounded-xl border border-[#27272A] bg-[#16171A] text-[#E4E4E7]">
-      <div className="flex items-center justify-between border-b border-white/10 bg-[#1E2025] px-3 py-1.5 text-[11px] text-[#A1A1AA]">
-        <span className="font-mono uppercase tracking-wide">{lang || 'code'}</span>
+    <div className="my-2.5 overflow-hidden rounded-xl border border-ink bg-ink text-line">
+      <div className="flex items-center justify-between border-b border-surface/10 bg-ink px-3 py-1.5 text-[14px] text-ink-4">
+        <span className="font-mono tracking-wide">{lang || 'code'}</span>
         <button
           type="button"
           onClick={() => void handleCopy()}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[#D4D4D8] transition hover:bg-white/10 hover:text-white"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[14px] text-line-2 transition hover:bg-surface/10 hover:text-white"
         >
-          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+          {copied ? <HugeiconsIcon icon={Tick02Icon} className="h-3 w-3 text-ok" /> : <HugeiconsIcon icon={Copy01Icon} className="h-3 w-3" />}
           {copied ? tx('Copied', '已复制') : tx('Copy', '复制')}
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-relaxed">
+      <pre className="overflow-x-auto p-3 font-mono text-[14px] leading-relaxed">
         <code>{code}</code>
       </pre>
     </div>
@@ -55,20 +56,20 @@ function renderInline(text: string): ReactNode[] {
       nodes.push(
         <code
           key={key++}
-          className="rounded bg-[#F1F2F5] px-1.5 py-0.5 font-mono text-[12px] text-[#111113]"
+          className="rounded bg-line px-1.5 py-0.5 font-mono text-[14px] text-ink"
         >
           {token.slice(1, -1)}
         </code>,
       );
     } else if (token.startsWith('**')) {
       nodes.push(
-        <strong key={key++} className="font-semibold text-[#111113]">
+        <strong key={key++} className="font-semibold text-ink">
           {token.slice(2, -2)}
         </strong>,
       );
     } else if (token.startsWith('~~')) {
       nodes.push(
-        <del key={key++} className="text-[#8A8F98]">
+        <del key={key++} className="text-ink-4">
           {token.slice(2, -2)}
         </del>,
       );
@@ -91,7 +92,7 @@ function renderInline(text: string): ReactNode[] {
               e.preventDefault();
               openExternalUrl(m[2]);
             }}
-            className="text-blue-600 underline decoration-blue-300 underline-offset-2 hover:text-blue-800"
+            className="text-info underline decoration-info-line underline-offset-2 hover:text-info"
           >
             {m[1]}
           </a>,
@@ -124,7 +125,7 @@ function renderProseBlock(block: string, baseKey: string): ReactNode[] {
 
     // Horizontal rule
     if (/^\s*(?:---|\*\*\*|___)\s*$/.test(line)) {
-      out.push(<hr key={`${baseKey}-hr-${i}`} className="my-3 border-[#EAECEF]" />);
+      out.push(<hr key={`${baseKey}-hr-${i}`} className="my-3 border-line" />);
       i++;
       continue;
     }
@@ -136,10 +137,10 @@ function renderProseBlock(block: string, baseKey: string): ReactNode[] {
       const text = (heading[2] || '').trim();
       const cls =
         level === 1
-          ? 'mt-3 mb-1.5 text-[16px] font-semibold text-[#111113]'
+          ? 'mt-3 mb-1.5 text-[15px] font-semibold text-ink'
           : level === 2
-            ? 'mt-3 mb-1.5 text-[14.5px] font-semibold text-[#111113]'
-            : 'mt-2.5 mb-1 text-[13.5px] font-semibold text-[#111113]';
+            ? 'mt-3 mb-1.5 text-[14px] font-semibold text-ink'
+            : 'mt-2.5 mb-1 text-[14px] font-semibold text-ink';
       if (text) {
         out.push(
           <div key={`${baseKey}-h-${i}`} className={cls}>
@@ -172,22 +173,22 @@ function renderProseBlock(block: string, baseKey: string): ReactNode[] {
         i++;
       }
       out.push(
-        <div key={`${baseKey}-tbl-${i}`} className="my-2.5 overflow-x-auto rounded-lg border border-[#E6E8EC]">
-          <table className="w-full border-collapse text-left text-[12.5px]">
-            <thead className="bg-[#F7F8FA] text-[#3F434D]">
+        <div key={`${baseKey}-tbl-${i}`} className="my-2.5 overflow-x-auto rounded-lg border border-line">
+          <table className="w-full border-collapse text-left text-[14px]">
+            <thead className="bg-surface-3 text-ink-2">
               <tr>
                 {header.map((cell, ci) => (
-                  <th key={ci} className="border-b border-[#E6E8EC] px-3 py-1.5 font-semibold">
+                  <th key={ci} className="border-b border-line px-3 py-1.5 font-semibold">
                     {renderInline(cell)}
                   </th>
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#F0F1F4]">
+            <tbody className="divide-y divide-line">
               {bodyRows.map((row, ri) => (
                 <tr key={ri}>
                   {row.map((cell, ci) => (
-                    <td key={ci} className="px-3 py-1.5 text-[#111113]">
+                    <td key={ci} className="px-3 py-1.5 text-ink">
                       {renderInline(cell)}
                     </td>
                   ))}
@@ -210,7 +211,7 @@ function renderProseBlock(block: string, baseKey: string): ReactNode[] {
       out.push(
         <blockquote
           key={`${baseKey}-q-${i}`}
-          className="my-2 border-l-2 border-[#D0D5DD] bg-[#FAFAFA] py-1 pl-3 pr-2 text-[12.5px] text-[#4A4E5A]"
+          className="my-2 border-l-2 border-line-2 bg-surface-2 py-1 pl-3 pr-2 text-[14px] text-ink-2"
         >
           {quoteLines.map((ql, qi) => (
             <p key={qi} className={qi > 0 ? 'mt-1' : ''}>
@@ -326,25 +327,25 @@ export function MarkdownContent({ content, reasoning, streaming }: MarkdownConte
   const isThinkingNow = Boolean(streaming && thought && !body);
 
   return (
-    <div className="min-w-0 text-[13.5px] leading-relaxed text-[#111113] [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+    <div className="min-w-0 text-[14px] leading-relaxed text-ink [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
       {thought && (
-        <div className="mb-2.5 overflow-hidden rounded-xl border border-[#E6E8EC] bg-[#F8F9FB]">
+        <div className="mb-2.5 overflow-hidden rounded-xl border border-line bg-surface-3">
           <button
             type="button"
             onClick={() => setThinkOpen((v) => !v)}
-            className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[11.5px] font-medium text-[#555966] transition hover:bg-black/[0.02]"
+            className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[14px] font-medium text-ink-3 transition hover:bg-black/[0.02]"
           >
             <span className="inline-flex items-center gap-1.5">
-              <Brain className={`h-3.5 w-3.5 ${isThinkingNow ? 'animate-pulse text-amber-500' : 'text-[#646873]'}`} />
+              <HugeiconsIcon icon={BrainIcon} className={`h-3.5 w-3.5 ${isThinkingNow ? 'animate-pulse text-warn' : 'text-ink-3'}`} />
               {isThinkingNow ? tx('Thinking…', '正在深度思考…') : tx('Thought Process', '已深度思考')}
-              <span className="font-mono text-[10.5px] text-[#8A8F98]">
+              <span className="font-mono text-[14px] text-ink-4">
                 ({tx(`${thought.length} chars`, `${thought.length} 字`)})
               </span>
             </span>
-            {thinkOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            {thinkOpen ? <HugeiconsIcon icon={ArrowDown01Icon} className="h-3.5 w-3.5" /> : <HugeiconsIcon icon={ArrowRight01Icon} className="h-3.5 w-3.5" />}
           </button>
           {(thinkOpen || isThinkingNow) && (
-            <div className="max-h-60 overflow-y-auto border-t border-[#ECEEF2] px-3 py-2 whitespace-pre-wrap font-mono text-[11.5px] leading-relaxed text-[#555966]">
+            <div className="max-h-60 overflow-y-auto border-t border-line px-3 py-2 whitespace-pre-wrap font-mono text-[14px] leading-relaxed text-ink-3">
               {thought}
             </div>
           )}
@@ -352,7 +353,7 @@ export function MarkdownContent({ content, reasoning, streaming }: MarkdownConte
       )}
 
       {segments.length === 0 && !thought ? (
-        <span className="inline-block animate-pulse text-[#8A8F98]">…</span>
+        <span className="inline-block animate-pulse text-ink-4">…</span>
       ) : (
         segments.map((seg, idx) =>
           seg.type === 'code' ? (

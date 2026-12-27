@@ -1,76 +1,532 @@
 @import "tailwindcss";
 
-@layer base {
-  :root {
-    --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "PingFang SC", "Microsoft YaHei UI", sans-serif;
-    --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  }
+/* Funnel Display (SIL Open Font License 1.1, see frontend/src/assets/fonts/OFL.txt) carries
+   headings and primary numbers; Inter keeps long-form UI text legible. */
+@font-face {
+  font-family: "Funnel Display";
+  font-style: normal;
+  font-weight: 300 800;
+  font-display: swap;
+  src: url("./assets/fonts/funnel-display-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC,
+    U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF,
+    U+FFFD;
+}
 
-  html, body, #root {
-    height: 100%;
-    font-family: var(--font-sans);
-    background-color: #FAFAFA;
-    color: #111113;
+@font-face {
+  font-family: "Funnel Display";
+  font-style: normal;
+  font-weight: 300 800;
+  font-display: swap;
+  src: url("./assets/fonts/funnel-display-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308,
+    U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113,
+    U+2C60-2C7F, U+A720-A7FF;
+}
+
+/* ---------------------------------------------------------------------------
+   AetherHub theme tokens. Everything a component paints comes from here, so
+   light and dark are the same component tree with different values. Utilities
+   (bg-surface, text-ink-3, border-line, …) are generated from these names.
+   Separation is drawn with borders and surface contrast, never with shadows.
+--------------------------------------------------------------------------- */
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI",
+    "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --font-display: "Funnel Display", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable",
+    "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Surfaces */
+  --color-paper: #f4f4f5;
+  --color-surface: #ffffff;
+  --color-surface-2: #fafafa;
+  --color-surface-3: #f1f1f3;
+  --color-ink: #111113;
+  --color-ink-2: #45464b;
+  --color-ink-3: #737479;
+  --color-ink-4: #a1a1a8;
+  --color-card: #f7f7f8;
+  --color-line: #e4e4e7;
+  --color-line-2: #d2d2d7;
+
+  /* Accent: vermilion-orange. Live state, focus, active navigation, key numbers. */
+  --color-accent: #d1481a;
+  --color-accent-2: #b03a12;
+  --color-accent-soft: #fdeee7;
+  --color-accent-line: #f2d0bd;
+
+  /* Status */
+  --color-ok: #157f4a;
+  --color-ok-soft: #e7f3eb;
+  --color-ok-line: #bfe0cb;
+  --color-warn: #a2660a;
+  --color-warn-soft: #faf0df;
+  --color-warn-line: #eed9b0;
+  --color-err: #b3261e;
+  --color-err-soft: #fbeae8;
+  --color-err-line: #f0c9c5;
+  --color-info: #1d6fa5;
+  --color-info-soft: #eaf2f8;
+  --color-info-line: #c3dcec;
+
+  /* Solid action fill (inverts with the theme) */
+  --color-solid: #18181b;
+  --color-solid-hover: #33333a;
+  --color-solid-top: #2a2a30;
+  --color-on-solid: #ffffff;
+  --color-scrim: rgba(12, 12, 14, 0.38);
+
+  /* Rail selection (the rail sits on the canvas, not on a surface) */
+  --color-rail-active: #ffffff;
+  --color-rail-active-line: var(--color-line);
+
+  --radius-ctl: 9px;
+  --radius-card: 14px;
+  --radius-shell: 24px;
+}
+
+/* Dark theme: the same tokens read at night — near-black canvas, quiet surfaces. */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* pure dark: neutral greys, no colour cast */
+  --color-paper: #050505;
+  --color-surface: #0d0d0d;
+  --color-surface-2: #141414;
+  --color-surface-3: #1e1e1e;
+  --color-ink: #f5f5f5;
+  --color-ink-2: #c7c7c7;
+  --color-ink-3: #949494;
+  --color-ink-4: #6e6e6e;
+  --color-card: #161616;
+  --color-line: #262626;
+  --color-line-2: #333333;
+
+  --color-accent: #ff6a2b;
+  --color-accent-2: #ff8b57;
+  --color-accent-soft: #2b1a11;
+  --color-accent-line: #48291a;
+
+  --color-ok: #5ad48f;
+  --color-ok-soft: #102a1d;
+  --color-ok-line: #215038;
+  --color-warn: #e6ae4a;
+  --color-warn-soft: #2d2310;
+  --color-warn-line: #4d3d1b;
+  --color-err: #f4786d;
+  --color-err-soft: #321819;
+  --color-err-line: #522829;
+  --color-info: #7ab8e3;
+  --color-info-soft: #14232c;
+  --color-info-line: #24404e;
+
+  --color-solid: #f2f2f2;
+  --color-solid-hover: #ffffff;
+  --color-solid-top: #ffffff;
+  --color-on-solid: #0d0d0d;
+  --color-scrim: rgba(0, 0, 0, 0.66);
+
+  --color-rail-active: #2a2a2a;
+  --color-rail-active-line: transparent;
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    @apply h-full max-h-[100dvh] bg-paper font-sans text-ink;
+    font-size: 14px;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
-  code, pre, .font-mono {
-    font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
+  body {
+    @apply overflow-hidden;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    @apply font-mono tabular-nums;
+  }
+
+  ::selection {
+    @apply bg-accent-soft text-accent-2;
+  }
+
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-accent;
+    border-radius: 6px;
+  }
+
+  button:disabled {
+    @apply cursor-not-allowed;
+  }
+
+  h1,
+  h2,
+  h3 {
+    @apply font-display;
   }
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+/* ---------------------------------------------------------------------------
+   Component layer. Everything here is Tailwind: utilities in the markup always
+   win, because components sit in an earlier layer.
+--------------------------------------------------------------------------- */
+@layer components {
+  .tabular-nums {
+    @apply tabular-nums;
+  }
+
+  /* --- Shell ------------------------------------------------------------- */
+  .app-rail {
+    @apply bg-transparent;
+  }
+
+  .app-shell {
+    @apply min-h-0 overflow-hidden rounded-[18px] bg-surface;
+  }
+
+  /* --- Surfaces ----------------------------------------------------------- */
+  .surface-card {
+    @apply rounded-[14px] bg-card;
+    border: 1px solid var(--color-line);
+    outline: 1px solid var(--color-line-2);
+    outline-offset: -4px;
+  }
+
+  .surface-card-hover {
+    @apply transition-colors duration-150;
+  }
+
+  .surface-card-hover:hover {
+    @apply bg-surface-3;
+  }
+
+  .surface-inset {
+    @apply rounded-[9px] bg-surface-2;
+  }
+
+  .scrim {
+    @apply bg-scrim;
+  }
+
+  .solid {
+    @apply bg-solid text-on-solid;
+  }
+
+  .solid:hover {
+    @apply bg-solid-hover text-on-solid;
+  }
+
+  /* --- Controls ----------------------------------------------------------- */
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-full px-4 py-2 text-[14px] font-medium transition-colors duration-150;
+  }
+
+  .btn-primary {
+    @apply bg-[linear-gradient(180deg,var(--color-solid-top)_0%,var(--color-solid)_100%)] text-on-solid;
+  }
+
+  .btn-primary:hover {
+    @apply bg-solid-hover;
+  }
+
+  .btn-primary:disabled {
+    @apply opacity-45;
+  }
+
+  .btn-outline {
+    @apply bg-surface-3 text-ink-2;
+  }
+
+  .btn-outline:hover {
+    @apply bg-line-2 text-ink;
+  }
+
+  .btn-accent {
+    @apply bg-[linear-gradient(180deg,var(--color-accent-2)_0%,var(--color-accent)_100%)] text-white;
+  }
+
+  .btn-quiet {
+    @apply text-ink-3;
+  }
+
+  .btn-quiet:hover {
+    @apply bg-surface-3 text-ink;
+  }
+
+  /* --- Chips -------------------------------------------------------------- */
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[14px] font-medium leading-snug;
+  }
+
+  .chip-neutral {
+    @apply bg-surface-3 text-ink-2;
+  }
+
+  .chip-accent {
+    @apply bg-accent-soft text-accent-2;
+  }
+
+  .chip-ok {
+    @apply bg-ok-soft text-ok;
+  }
+
+  .chip-warn {
+    @apply bg-warn-soft text-warn;
+  }
+
+  .chip-err {
+    @apply bg-err-soft text-err;
+  }
+
+  .chip-info {
+    @apply bg-info-soft text-info;
+  }
+
+  /* --- Type --------------------------------------------------------------- */
+  .section-title {
+    @apply font-display text-[15px] font-semibold tracking-[-0.005em] text-ink;
+  }
+
+  .label-micro {
+    @apply text-[14px] font-medium text-ink-4;
+  }
+
+  .page-title {
+    @apply font-display text-[39px] font-semibold leading-[1.08] tracking-[-0.025em] text-ink max-md:text-[28px];
+  }
+
+  .page-sub {
+    @apply text-[15px] leading-normal text-ink-3;
+  }
+
+  .welcome-title {
+    @apply font-display text-[39px] font-semibold leading-[1.1] tracking-[-0.025em] text-ink max-md:text-[28px];
+  }
+
+  .metric {
+    @apply font-mono tabular-nums text-ink;
+  }
+
+  .empty-title {
+    @apply font-display text-[15px] font-semibold tracking-[-0.01em] text-ink;
+  }
+
+  /* Dashboard stat tile: value first, one quiet watermark mark behind it */
+  .stat-card {
+    @apply relative flex flex-col gap-1.5 overflow-hidden rounded-[14px] bg-card p-4;
+    border: 1px solid var(--color-line);
+    outline: 1px solid var(--color-line-2);
+    outline-offset: -4px;
+  }
+
+  .stat-card-mark {
+    @apply pointer-events-none absolute -top-2.5 -right-2.5 h-16 w-16 rotate-[37deg] text-ink opacity-[0.06] transition-transform duration-300;
+  }
+
+  .stat-card:hover .stat-card-mark {
+    @apply rotate-45 scale-125 opacity-[0.1];
+  }
+
+  /* Caption: the quiet label above a block (reference: "Get Started", "Input") */
+  .caption {
+    @apply text-[14px] text-ink-3 opacity-70;
+  }
+
+  .rate-label {
+    @apply text-[14px] text-ink-3 opacity-45;
+  }
+
+  .rate-value {
+    @apply font-display text-[15px] font-semibold tracking-[-0.02em] text-ink;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* --- Fields ------------------------------------------------------------- */
+  .field {
+    @apply w-full rounded-xl bg-surface-3 px-3.5 py-2.5 text-[14px] text-ink transition-colors placeholder:text-ink-4 focus:outline-none;
+  }
+
+  /* Read-only data block: label sits above it, the value reads as inert text */
+  .field-block {
+    @apply rounded-[12px] bg-surface-2 px-3.5 py-3;
+    border: 1px solid var(--color-line);
+    outline: 1px solid var(--color-line-2);
+    outline-offset: -4px;
+  }
+
+  .log-box {
+    @apply rounded-[9px] bg-surface-2 text-ink-2;
+  }
+
+  /* --- Notice strip -------------------------------------------------------- */
+  .notice {
+    @apply flex flex-wrap items-center justify-center gap-2 bg-surface-2 px-4 py-2.5 text-center text-[14px] text-ink-2;
+  }
+
+  .link-accent {
+    @apply text-accent underline decoration-1 underline-offset-2 hover:text-accent-2;
+  }
+
+  /* --- Onboarding panel ---------------------------------------------------- */
+  .onboard {
+    @apply rounded-3xl bg-card;
+    border: 1px solid var(--color-line);
+    outline: 1px solid var(--color-line-2);
+    outline-offset: -5px;
+  }
+
+  .onboard-step {
+    @apply flex w-full items-center gap-3 rounded-[10px] px-3.5 py-3 text-left transition-colors;
+  }
+
+  .onboard-step:hover {
+    @apply bg-surface-3;
+  }
+
+  .onboard-index {
+    @apply inline-flex size-7 flex-none items-center justify-center rounded-full font-mono text-[14px] text-ink-2;
+  }
+
+  .onboard-step[data-done='true'] .onboard-index {
+    @apply bg-ok-soft text-ok;
+  }
+
+  /* --- Metric columns ------------------------------------------------------ */
+  .metric-col {
+    @apply flex min-w-0 flex-col gap-1.5 px-[18px] py-4;
+  }
+
+  .metric-label {
+    @apply text-[14px] text-ink-3;
+  }
+
+  .metric-value {
+    @apply font-display text-[15px] font-semibold tracking-[-0.02em] text-ink;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* --- Rail navigation ----------------------------------------------------- */
+  .rail-item {
+    @apply flex min-h-10 w-full items-center justify-between gap-3 rounded-full py-1 pr-3 pl-2 text-[14px] font-medium text-ink-2 transition-colors;
+  }
+
+  .rail-icon {
+    @apply flex size-7 shrink-0 items-center justify-center text-current;
+  }
+
+  .rail-item:hover {
+    @apply bg-surface-3 text-ink;
+  }
+
+  .rail-item[data-active='true'] {
+    @apply bg-rail-active font-semibold text-ink;
+  }
+
+  .rail-badge {
+    @apply rounded-full bg-surface-3 px-2 py-px font-mono text-[14px] leading-normal text-ink-3;
+  }
+
+  .rail-badge-live {
+    @apply bg-accent text-white;
+  }
+
+  /* --- Compact tab strip (narrow windows) ---------------------------------- */
+  .nav-tab {
+    @apply inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-[14px] font-medium text-ink-3 transition-colors;
+  }
+
+  .nav-tab:hover {
+    @apply bg-surface-3 text-ink;
+  }
+
+  .nav-tab[data-active='true'] {
+    @apply bg-accent-soft text-accent-2;
+  }
+
+  .nav-tab-badge {
+    @apply rounded-full bg-surface-3 px-2 font-mono text-[14px] text-ink-3;
+  }
+
+  /* --- Segmented control --------------------------------------------------- */
+  .seg {
+    @apply inline-flex gap-0.5 rounded-lg bg-surface p-0.5;
+  }
+
+  .seg-item {
+    @apply inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[14px] font-medium text-ink-3;
+  }
+
+  .seg-item:hover {
+    @apply text-ink;
+  }
+
+  .seg-item[data-active='true'] {
+    @apply bg-solid text-on-solid;
+  }
 }
 
-.bg-dot-subtle {
-  background-image: radial-gradient(rgba(17, 17, 19, 0.08) 1px, transparent 1px);
-  background-size: 18px 18px;
+/* --- Motion ------------------------------------------------------------------ */
+@keyframes subtle-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
 }
 
-.surface-card {
-  background: #FFFFFF;
-  border: 1px solid #E6E8EC;
-  box-shadow: 0 1px 2px rgba(17, 17, 19, 0.03), 0 4px 12px -6px rgba(17, 17, 19, 0.04);
+.animate-status-pulse {
+  animation: subtle-pulse 1.8s ease-in-out infinite;
 }
 
-.surface-card-hover {
-  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
-.surface-card-hover:hover {
-  border-color: #CFD4DC;
-  box-shadow: 0 2px 6px rgba(17, 17, 19, 0.05), 0 10px 24px -12px rgba(17, 17, 19, 0.08);
+.rise-in {
+  animation: rise-in 180ms ease-out both;
 }
 
-/* Subtle desktop scrollbars */
+/* Desktop scrollbars follow the theme */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(17, 17, 19, 0.13);
+  background: var(--color-line-2);
   border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(17, 17, 19, 0.26);
-}
-
-@keyframes subtle-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.45; }
-}
-.animate-status-pulse {
-  animation: subtle-pulse 1.8s ease-in-out infinite;
+  background: var(--color-ink-4);
+  background-clip: content-box;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  *,
+  *::before,
+  *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
