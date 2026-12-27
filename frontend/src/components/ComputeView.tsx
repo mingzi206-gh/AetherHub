@@ -836,7 +836,7 @@ export function ComputeView({
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(285px,1fr))] items-start gap-3">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(285px,1fr))] items-stretch gap-3">
             {localNodeReady && (
               <article className="node-card">
                 <div className="flex items-start justify-between gap-2">
@@ -1160,6 +1160,10 @@ export function ComputeView({
               ? unconfiguredClouds
               : cloudProviders.filter((p) => !starterIds.has(p.id));
           const displayedClouds = showMoreClouds ? [...primaryClouds, ...secondaryClouds] : primaryClouds;
+          const orderedClouds = [
+            ...displayedClouds.filter((p) => p.id !== 'colab-a100'),
+            ...displayedClouds.filter((p) => p.id === 'colab-a100'),
+          ];
           return (
             <>
         <div className="flex items-center justify-between">
@@ -1186,8 +1190,8 @@ export function ComputeView({
             )}
           </div>
         </div>
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(295px,1fr))] items-start gap-3">
-          {displayedClouds.map((p) => {
+        <div className="grid grid-cols-1 items-stretch gap-3 md:grid-cols-2">
+          {orderedClouds.map((p) => {
             const isColabPool = p.id === 'colab-a100';
             const snap = isColabPool ? platforms['colab-a100'] || platforms['colab-t4'] : platforms[p.id];
             const accounts = snap?.accounts || [];
@@ -1234,7 +1238,7 @@ export function ComputeView({
             return (
               <article
                 key={p.id}
-                className="surface-card relative flex flex-col gap-2.5 p-3.5"
+                className={`surface-card relative flex h-full flex-col gap-2.5 p-3.5 ${isColabPool ? 'md:col-span-2' : ''}`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2.5">
@@ -1266,12 +1270,10 @@ export function ComputeView({
                       </div>
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    {!isColabPool && (
-                      <span className="rounded-md bg-surface-3 px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-ink-2 tabular-nums">
-                        {p.vram_gib}G
-                      </span>
-                    )}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span className="rounded-md bg-surface-3 px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-ink-2 tabular-nums">
+                      {isColabPool ? '15–96G' : `${p.vram_gib}G`}
+                    </span>
                     {isColabPool && (
                       <div className="relative" ref={colabPopoverRef}>
                         <button
@@ -1506,11 +1508,6 @@ export function ComputeView({
                 </p>
 
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {isColabPool && (
-                    <span className="rounded-md bg-surface-3 px-1.5 py-0.5 font-mono text-[11.5px] font-medium leading-snug text-ink-2 tabular-nums">
-                      15–96G
-                    </span>
-                  )}
                   <span
                     className={`rounded-md px-1.5 py-0.5 text-[11.5px] font-medium leading-snug ${
                       isColabPool
@@ -1590,14 +1587,14 @@ export function ComputeView({
                 </div>
 
                 {isColabPool && accounts.length > 0 && (
-                  <div className="max-h-[144px] divide-y divide-line/60 overflow-y-auto rounded-md border border-line/70 bg-surface px-2.5 py-0.5">
+                  <div className="grid max-h-[168px] grid-cols-1 gap-2 overflow-y-auto md:grid-cols-2">
                     {accounts.map((acc) => {
                       const isEnabled = acc.enabled !== false && !disabledAccounts.has(acc.id);
                       const isFree = acc.tier === 'free' || (acc.login === 'ready' && acc.balance !== null && acc.balance < 0.5);
                       return (
                         <div
                           key={acc.id}
-                          className="group flex items-center justify-between gap-1.5 py-1.5 text-[11.5px] tabular-nums"
+                          className="group flex items-center justify-between gap-2 rounded-md border border-line/70 bg-surface px-2.5 py-1.5 text-[12px] tabular-nums"
                         >
                           <div className="flex min-w-0 items-center gap-1.5">
                             <span
@@ -1695,7 +1692,7 @@ export function ComputeView({
                   </div>
                 )}
 
-                <div className="flex flex-wrap items-center gap-1.5 border-t border-line/70 pt-2.5">
+                <div className="mt-auto flex flex-wrap items-center gap-1.5 border-t border-line/70 pt-2.5">
                   {isColabPool && (
                     <button
                       type="button"
