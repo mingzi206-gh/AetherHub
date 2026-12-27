@@ -1415,7 +1415,7 @@ export function DeployWorkspace({
                     });
                     void requestPlanForModel(rowKey, nextModel, true);
                   }}
-                  className="w-full rounded-xl border border-line-2 bg-surface px-3.5 py-2.5 text-[14px] font-medium text-ink outline-none transition focus:border-ink"
+                  className="w-full rounded-lg border border-line-2 bg-surface px-3.5 py-2.5 text-[14px] font-medium text-ink outline-none transition focus:border-ink"
                 >
                   {localOllamaModels.length > 0 && (
                     <optgroup label={tx('Installed Locally (Ollama)', '本机已安装（Ollama）')}>
@@ -1447,7 +1447,7 @@ export function DeployWorkspace({
                 </select>
 
                 {selectedModelInfo && (
-                  <div className="space-y-1 rounded-xl bg-surface-2 px-3 py-2 text-[14px] text-ink-3">
+                  <div className="space-y-1 rounded-lg bg-surface-2 px-3 py-2 text-[14px] text-ink-3">
                     <div className="flex flex-wrap items-center gap-1.5">
                       {(selectedModelInfo.uses || []).slice(0, 3).map((useTag) => (
                         <span
@@ -1494,7 +1494,7 @@ export function DeployWorkspace({
             )}
 
             {row.sourceMode === 'local' && (
-              <div className="space-y-3 rounded-xl border border-line bg-surface-2 p-3.5 text-[14px]">
+              <div className="space-y-3 rounded-lg border border-line bg-surface-2 p-3.5 text-[14px]">
                 <div className="space-y-2">
                   <div className="flex items-center gap-1.5">
                     <input
@@ -1603,7 +1603,7 @@ export function DeployWorkspace({
           <section className="surface-card space-y-3.5 p-4">
             {/* Actionable Optimal Suggestion (ONLY shown when user drifted away from planner recommendation) */}
             {row.plan?.best && !isPlanActive && showContextStep && (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-ok-line bg-ok-soft/60 px-3 py-2">
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-ok-line bg-ok-soft/60 px-3 py-2">
                 <div className="min-w-0 text-[14px] text-ok">
                   <div className="flex items-center gap-1.5 font-medium">
                     <HugeiconsIcon icon={SparklesIcon} className="h-3.5 w-3.5 shrink-0 text-ok" />
@@ -1657,7 +1657,7 @@ export function DeployWorkspace({
             />
 
             {isColabSelected && colabMeta && (
-              <div className="rounded-xl border border-line bg-surface-2 px-3 py-2.5 text-[14px] text-ink-2">
+              <div className="rounded-lg border border-line bg-surface-2 px-3 py-2.5 text-[14px] text-ink-2">
                 <div className="flex items-center justify-between gap-2">
                   <button
                     type="button"
@@ -2093,11 +2093,11 @@ export function DeployWorkspace({
               )}
               {chosenTarget ? ` · ${chosenTarget.name}` : ''}
               {hasPaidColab ? (
-                <span className="ml-2 rounded-md bg-warn-soft px-2 py-0.5 text-[12px] font-medium text-warn">
+                <span className="ml-2 rounded-lg bg-warn-soft px-2 py-0.5 text-[12px] font-medium text-warn">
                   {tx('Includes paid node (CU billed)', '含付费节点（按 CU 计费）')}
                 </span>
               ) : (
-                <span className="ml-2 rounded-md bg-ok-soft px-2 py-0.5 text-[12px] font-medium text-ok">
+                <span className="ml-2 rounded-lg bg-ok-soft px-2 py-0.5 text-[12px] font-medium text-ok">
                   {tx('Free / local compute', '免费 / 本机算力')}
                 </span>
               )}
@@ -2105,7 +2105,7 @@ export function DeployWorkspace({
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 max-sm:w-full">
           {rows.length === 1 && (
             <button
               type="button"
@@ -2128,7 +2128,7 @@ export function DeployWorkspace({
           <button
             type="button"
             onClick={onBack}
-            className="btn btn-outline"
+            className="btn btn-outline max-sm:flex-1"
           >
             {tx(`Back to ${returnLabel}`, `返回${returnLabel}`)}
           </button>
@@ -2136,7 +2136,7 @@ export function DeployWorkspace({
             type="button"
             disabled={!canSubmit}
             onClick={() => void handleSubmit()}
-            className="btn btn-primary disabled:opacity-40"
+            className="btn btn-primary max-sm:flex-1 disabled:opacity-40"
           >
             {submitting ? <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" /> : <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />}
             {submitting

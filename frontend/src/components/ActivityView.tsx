@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
-import { AlertCircleIcon, CancelCircleIcon, CheckmarkCircle02Icon, Clock01Icon, ComputerTerminal01Icon, Copy01Icon, RefreshIcon, Tick02Icon } from '@hugeicons/core-free-icons';
+import { AlertCircleIcon, CancelCircleIcon, CheckmarkCircle02Icon, Clock01Icon, ComputerTerminal01Icon, Copy01Icon, InboxIcon, RefreshIcon, Tick02Icon } from '@hugeicons/core-free-icons';
 import type { JobRecord } from '../types';
 import { apiRequest, copyToClipboard, formatRelativeTime } from '../lib/api';
 import { useI18n } from '../lib/i18n';
@@ -223,7 +223,7 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
       </div>
 
       {error && (
-        <div className="flex items-center gap-2 rounded-xl border border-err-line bg-err-soft px-4 py-2.5 text-[14px] text-err">
+        <div className="flex items-center gap-2 rounded-lg border border-err-line bg-err-soft px-4 py-2.5 text-[14px] text-err">
           <HugeiconsIcon icon={AlertCircleIcon} className="h-4 w-4 shrink-0" />
           <span>{error}</span>
         </div>
@@ -231,9 +231,12 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
 
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-[320px_1fr]">
         {/* Left Job List */}
-        <div className="overflow-y-auto rounded-xl border border-line bg-surface divide-y divide-surface-3">
+        <div className="overflow-y-auto rounded-lg border border-line bg-surface divide-y divide-surface-3">
           {filtered.length === 0 ? (
-            <div className="p-8 text-center text-[14px] text-ink-3">{tx('No matching records', '暂无符合条件的记录')}</div>
+            <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center text-ink-4">
+              <HugeiconsIcon icon={InboxIcon} className="h-5 w-5" />
+              <span className="text-[14px]">{tx('No matching records', '暂无符合条件的记录')}</span>
+            </div>
           ) : (
             filtered.map((job) => {
               const st = STATE_STYLES[job.state] || {
@@ -277,10 +280,10 @@ export function ActivityView({ focusJobId }: ActivityViewProps) {
         </div>
 
         {/* Right Detail Panel */}
-        <div className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-line bg-surface">
+        <div className="flex min-h-0 flex-col overflow-hidden rounded-lg border border-line bg-surface">
           {!current ? (
-            <div className="flex flex-1 flex-col items-center justify-center text-ink-4">
-              <HugeiconsIcon icon={ComputerTerminal01Icon} className="mb-2 h-5 w-5" />
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 text-ink-4">
+              <HugeiconsIcon icon={ComputerTerminal01Icon} className="h-5 w-5" />
               <span className="text-[14px]">{tx('Select a record to inspect stages and logs', '选择左侧记录查看详细阶段与日志')}</span>
             </div>
           ) : (

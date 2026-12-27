@@ -92,7 +92,7 @@ export function ContextStep({
           onClick={() => {
             updateRow(idx, (r) => ({ ...r, context: standardCtx, customCtxInput: '', userTouched: true }));
           }}
-          className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition ${
+          className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition ${
             row.context === standardCtx
               ? 'border-ink solid'
               : 'border-line bg-surface text-ink hover:border-ink'
@@ -114,7 +114,7 @@ export function ContextStep({
             onClick={() => {
               updateRow(idx, (r) => ({ ...r, context: longCtxCandidate, customCtxInput: '', userTouched: true }));
             }}
-            className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition ${
+            className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition ${
               row.context === longCtxCandidate
                 ? 'border-ink solid'
                 : 'border-line bg-surface text-ink hover:border-ink'
@@ -130,7 +130,7 @@ export function ContextStep({
             </span>
           </button>
         ) : (
-          <div className="flex flex-col items-start justify-center rounded-xl border border-dashed border-line bg-surface-2 px-3 py-2 text-ink-4">
+          <div className="flex flex-col items-start justify-center rounded-lg border border-dashed border-line bg-surface-2 px-3 py-2 text-ink-4">
             <span className="text-[14px]">{tx('Long Context', '长文本')}</span>
             <span className="text-[14px]">{tx('At GPU limit', '当前卡已达上限')}</span>
           </div>
@@ -139,7 +139,7 @@ export function ContextStep({
         <button
           type="button"
           onClick={() => setAdvancedOpen((v) => !v)}
-          className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition ${
+          className={`flex flex-col items-start rounded-lg border px-3 py-2 text-left transition ${
             isCustomTier
               ? 'border-ink solid'
               : showAdvanced
@@ -160,7 +160,7 @@ export function ContextStep({
 
       {/* Compact single-line VRAM health bar when collapsed */}
       {est && !showAdvanced && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-surface-2 px-3 py-2 text-[12.5px]">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-surface-2 px-3 py-2 text-[12.5px]">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <div className="h-1.5 w-24 shrink-0 overflow-hidden rounded-full bg-line">
               <div
@@ -199,7 +199,7 @@ export function ContextStep({
 
       {/* Expanded power-user presets + exact stacked VRAM breakdown */}
       {showAdvanced && (
-        <div className="space-y-2.5 rounded-xl border border-line bg-surface-2 p-3">
+        <div className="space-y-2.5 rounded-lg border border-line bg-surface-2 p-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {contextButtons.map((ctx) => {
               const active = row.context === ctx;

@@ -97,7 +97,7 @@ export function ComputeTargetStep({
         key={t.id}
         type="button"
         onClick={() => handleSelectTarget(t)}
-        className={`flex w-full flex-col rounded-xl border px-3 py-2.5 text-left transition ${
+        className={`flex w-full flex-col rounded-lg border px-3 py-2.5 text-left transition ${
           selected
             ? 'border-ink bg-surface ring-1 ring-ink/5'
             : dimmed
@@ -105,7 +105,7 @@ export function ComputeTargetStep({
               : 'border-line bg-surface hover:border-line-2'
         }`}
       >
-        <div className="flex w-full items-center justify-between gap-2">
+        <div className="flex w-full flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <span
               className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
@@ -288,7 +288,7 @@ export function ComputeTargetStep({
       </div>
 
       {rankedTargets.length === 0 ? (
-        <p className="rounded-xl border border-dashed border-line-2 bg-surface p-4 text-[14px] text-ink-3">
+        <p className="rounded-lg border border-dashed border-line-2 bg-surface p-4 text-[14px] text-ink-3">
           {tx('No compatible compute nodes available for this model.', '暂无兼容该模型的算力节点。')}
         </p>
       ) : (

@@ -24,9 +24,9 @@ export function ChatDrawer({
   if (!service) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/20 backdrop-blur-[2px]" onClick={onClose}>
+    <div className="scrim fixed inset-0 z-50 flex justify-end backdrop-blur-[2px]" onClick={onClose}>
       <div
-        className={`flex h-full w-full flex-col border-l border-line bg-surface shadow-2xl transition-[max-width] duration-200 ${
+        className={`flex h-full w-full flex-col border-l border-line bg-surface transition-[max-width] duration-200 ${
           wide ? 'max-w-[900px]' : 'max-w-[540px]'
         }`}
         onClick={(e) => e.stopPropagation()}

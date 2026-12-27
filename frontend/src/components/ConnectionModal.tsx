@@ -452,7 +452,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]" onClick={onClose}>
       <div
-        className="flex max-h-[86vh] w-full max-w-[630px] flex-col overflow-hidden rounded-2xl border border-line bg-surface"
+        className="flex max-h-[86vh] w-full max-w-[630px] flex-col overflow-hidden rounded-lg border border-line bg-surface"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex shrink-0 items-center justify-between border-b border-line px-6 py-4">
@@ -643,7 +643,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                         const aliasEntries = Object.entries(data.aliases || {});
                         const showAliasBody = aliasesOpen || aliasEntries.length > 0;
                         return (
-                          <div className="rounded-xl border border-line bg-surface-2 p-3">
+                          <div className="rounded-lg border border-line bg-surface-2 p-3">
                             <button
                               type="button"
                               onClick={() => setAliasesOpen((v) => !v)}
@@ -806,7 +806,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                       })()}
 
                       {/* Collapsible Agent Compatibility & Context-Overflow Defense */}
-                      <div className="rounded-xl border border-line bg-surface-2 p-3">
+                      <div className="rounded-lg border border-line bg-surface-2 p-3">
                         <button
                           type="button"
                           onClick={() => setAgentSettingsOpen((v) => !v)}
@@ -1067,7 +1067,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                         ))}
                       </div>
 
-                      <div className="overflow-hidden rounded-xl border border-line bg-surface-2">
+                      <div className="overflow-hidden rounded-lg border border-line bg-surface-2">
                         <div className="flex items-center justify-between gap-2 border-b border-line bg-surface px-3 py-2 text-[14px]">
                           <span className="truncate font-medium text-ink-2">{active.title}</span>
                           <div className="flex shrink-0 items-center gap-2">
