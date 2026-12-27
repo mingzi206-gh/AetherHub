@@ -981,8 +981,8 @@ export function ComputeView({
       cost: p.id === 'colab-a100' ? tx('Free T4 + Pro CU', '免费 T4 + Pro 额度') : tProviderCost(p.id, p.cost),
       note: p.id === 'colab-a100'
         ? tx(
-            'Free T4 (15GB) plus optional Pro/Pro+ high-VRAM pool (L4 / A100 / H100 / G4) with auto idle-release',
-            '免费 T4 (15GB)，可选 Pro/Pro+ 高显存池（L4 / A100 / H100 / G4），支持空闲自动释放',
+            'Free T4 (15G) + Pro/Pro+ pool (L4/A100/H100/G4) with auto idle-release',
+            '免费 T4 15G + Pro/Pro+ 高显存池（L4/A100/H100/G4），空闲自动释卡',
           )
         : tProviderNote(p.id, p.note),
       action: cloudNodeAction(p.id),
@@ -1865,7 +1865,7 @@ export function ComputeView({
                         </button>
 
                         {colabPopoverOpen && (
-                          <div className="absolute right-0 top-7 z-40 w-[312px] rounded-lg border border-line-2 bg-surface p-3 space-y-2.5">
+                          <div className="absolute right-0 bottom-8 z-40 w-[312px] rounded-lg border border-line-2 bg-surface p-3 shadow-lg space-y-2.5">
                             <div className="flex items-center justify-between border-b border-surface-3 pb-2">
                               <span className="text-[13px] font-semibold text-ink">{tx('Colab Scheduling & Safety', 'Colab 调度与安全阀')}</span>
                               <button
