@@ -204,4 +204,6 @@ python -B -X utf8 verify.py
 
 ---
 
+UI/UX theme & shell redesign originally contributed by [@vspcoderz](https://github.com/vspcoderz) ([vspcoderz.tech](https://vspcoderz.tech)).
+
 Licensed under the [Apache License 2.0](https://github.com/mingzi206-gh/AetherHub/blob/main/LICENSE) ([NOTICE](https://github.com/mingzi206-gh/AetherHub/blob/main/NOTICE)).

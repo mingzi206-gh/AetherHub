@@ -204,4 +204,6 @@ python -B -X utf8 verify.py
 
 ---
 
+界面深浅双主题与工作台外壳重设计初版由 [@vspcoderz](https://github.com/vspcoderz)（[vspcoderz.tech](https://vspcoderz.tech)）贡献。
+
 基于 [Apache License 2.0](LICENSE) 开源（[NOTICE](NOTICE)）。

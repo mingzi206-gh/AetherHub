@@ -276,14 +276,14 @@ export function ComputeTargetStep({
   return (
     <div className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[14px] font-semibold text-ink">{tx('Select Compute Node', '选择算力节点')}</span>
+        <span className="text-[14px] font-semibold text-ink">{tx('3. Compute Node', '3. 选择算力节点')}</span>
         {isPlanActive && planSummaryNote ? (
-          <span className="inline-flex items-center gap-1 rounded-lg bg-ok-soft px-2 py-0.5 text-[14px] font-medium text-ok">
+          <span className="inline-flex items-center gap-1 rounded-lg bg-ok-soft px-2 py-0.5 text-[12px] font-medium text-ok">
             <HugeiconsIcon icon={Tick02Icon} className="h-3 w-3" />
             {planSummaryNote}
           </span>
         ) : (
-          <span className="text-[14px] text-ink-4">{tx('Free available nodes first', '优先免费可用节点')}</span>
+          <span className="text-[12px] text-ink-4">{tx('Free available nodes first', '优先免费可用节点')}</span>
         )}
       </div>
 
@@ -300,7 +300,7 @@ export function ComputeTargetStep({
               <button
                 type="button"
                 onClick={() => setShowUnavailable((v) => !v)}
-                className="inline-flex items-center gap-1 text-[14px] font-medium text-ink-3 transition-colors hover:text-ink"
+                className="inline-flex items-center gap-1 text-[12.5px] font-medium text-ink-3 transition-colors hover:text-ink"
               >
                 {showUnavailable || forceShowUnavailable ? (
                   <HugeiconsIcon icon={ArrowDown01Icon} className="h-3.5 w-3.5" />

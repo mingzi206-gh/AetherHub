@@ -24,10 +24,41 @@ export function resolveTheme(mode: ThemeMode): ResolvedTheme {
   return mode;
 }
 
+type DesktopThemeBridge = {
+  api?: {
+    set_native_theme?: (theme: ResolvedTheme) => Promise<boolean> | boolean;
+  };
+};
+
+let _lastResolved: ResolvedTheme = 'light';
+let _readyHookBound = false;
+
+function syncNativeChrome(resolved: ResolvedTheme): void {
+  _lastResolved = resolved;
+  const w = window as unknown as { pywebview?: DesktopThemeBridge };
+  try {
+    void w.pywebview?.api?.set_native_theme?.(resolved);
+  } catch {
+    // ignore outside desktop pywebview shell
+  }
+  if (!_readyHookBound) {
+    _readyHookBound = true;
+    window.addEventListener('pywebviewready', () => {
+      const bw = window as unknown as { pywebview?: DesktopThemeBridge };
+      try {
+        void bw.pywebview?.api?.set_native_theme?.(_lastResolved);
+      } catch {
+        // ignore
+      }
+    });
+  }
+}
+
 /** Writes the theme to <html> so the token overrides in index.css apply. */
 export function applyTheme(mode: ThemeMode): ResolvedTheme {
   const resolved = resolveTheme(mode);
   document.documentElement.dataset.theme = resolved;
+  syncNativeChrome(resolved);
   return resolved;
 }
 

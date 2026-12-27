@@ -77,7 +77,7 @@ export function ContextStep({
         <button
           type="button"
           onClick={() => setAdvancedOpen((v) => !v)}
-          className="inline-flex items-center gap-1 text-[14px] font-medium text-ink-3 transition hover:text-ink"
+          className="inline-flex items-center gap-1 text-[12px] font-medium text-ink-3 transition hover:text-ink"
         >
           <HugeiconsIcon icon={SlidersHorizontalIcon} className="h-3 w-3" />
           {showAdvanced ? tx('Hide VRAM Details', '收起高级明细') : tx('Advanced & VRAM Breakdown', '高级与显存明细')}
@@ -98,10 +98,10 @@ export function ContextStep({
               : 'border-line bg-surface text-ink hover:border-ink'
           }`}
         >
-          <span className="text-[14px] font-medium">{tx('Standard Chat', '标准对话')}</span>
+          <span className="text-[13px] font-medium">{tx('Standard Chat', '标准对话')}</span>
           <span
-            className={`font-mono text-[14px] ${
-              row.context === standardCtx ? 'text-white/75' : 'text-ink-4'
+            className={`font-mono text-[12px] ${
+              row.context === standardCtx ? 'opacity-75' : 'text-ink-4'
             }`}
           >
             {formatContext(standardCtx)} · {tx('Fast', '速度快')}
@@ -120,10 +120,10 @@ export function ContextStep({
                 : 'border-line bg-surface text-ink hover:border-ink'
             }`}
           >
-            <span className="text-[14px] font-medium">{tx('Long / Agent', '长文本 / Agent')}</span>
+            <span className="text-[13px] font-medium">{tx('Long / Agent', '长文本 / Agent')}</span>
             <span
-              className={`font-mono text-[14px] ${
-                row.context === longCtxCandidate ? 'text-white/75' : 'text-ink-4'
+              className={`font-mono text-[12px] ${
+                row.context === longCtxCandidate ? 'opacity-75' : 'text-ink-4'
               }`}
             >
               {formatContext(longCtxCandidate)} · {tx('Agent', '适合 Agent')}
@@ -147,10 +147,10 @@ export function ContextStep({
                 : 'border-line bg-surface text-ink-2 hover:border-ink'
           }`}
         >
-          <span className="text-[14px] font-medium">{tx('Custom', '自定义')}</span>
+          <span className="text-[13px] font-medium">{tx('Custom', '自定义')}</span>
           <span
-            className={`font-mono text-[14px] ${
-              isCustomTier ? 'text-white/75' : 'text-ink-4'
+            className={`font-mono text-[12px] ${
+              isCustomTier ? 'opacity-75' : 'text-ink-4'
             }`}
           >
             {isCustomTier ? formatContext(row.context) : tx('Any length / 1M', '任意长度 / 1M')}
@@ -160,7 +160,7 @@ export function ContextStep({
 
       {/* Compact single-line VRAM health bar when collapsed */}
       {est && !showAdvanced && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-surface-2 px-3 py-2 text-[14px]">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-surface-2 px-3 py-2 text-[12.5px]">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <div className="h-1.5 w-24 shrink-0 overflow-hidden rounded-full bg-line">
               <div
@@ -171,7 +171,7 @@ export function ContextStep({
               />
             </div>
             <span className="truncate font-mono text-ink-2 tabular-nums">
-              {tx('Est. VRAM', '显存约')}
+              {tx('Est. VRAM ', '显存约 ')}
               {displayTotal.toFixed(1)}
               {targetVram > 0 ? ` / ${targetVram}G (${usagePct}%)` : 'G'}
             </span>

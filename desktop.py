@@ -300,27 +300,51 @@ def _configure_edge_child_window(child, target_url: str, seed_cookies: list[dict
     return True
 
 
-def _apply_win11_light_chrome(window, ico_path):
-    """Style Windows 11 titlebar to seamlessly match the Linear Light UI and enforce brand icon."""
+def _windows_prefers_dark() -> bool:
+    """Return True if Windows AppsUseLightTheme registry setting is 0 (dark mode)."""
+    if os.name != 'nt':
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize',
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, 'AppsUseLightTheme')
+            return int(val) == 0
+    except Exception:
+        return False
+
+
+def _apply_win11_chrome(window, ico_path=None, *, dark: bool = False, hwnd: int | None = None):
+    """Style Windows 10/11 titlebar to seamlessly match the active Dark/Light UI and enforce brand icon."""
     if os.name != 'nt':
         return
     try:
-        native = getattr(window, 'native', None)
-        if native is None:
-            return
-        hwnd = int(native.Handle.ToInt64())
+        target_hwnd = int(hwnd) if hwnd else 0
+        if not target_hwnd:
+            native = getattr(window, 'native', None)
+            if native is None:
+                return
+            target_hwnd = int(native.Handle.ToInt64())
+        hwnd = target_hwnd
         dwmapi = ctypes.windll.dwmapi
-        # DWMWA_USE_IMMERSIVE_DARK_MODE (20) = 0 -> Light titlebar controls
-        dark = ctypes.c_int(0)
-        dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
-        # DWMWA_CAPTION_COLOR (35) = #F5F6F8 (COLORREF BGR: 0x00F8F6F5)
-        caption = ctypes.c_uint(0x00F8F6F5)
+        dark_val = ctypes.c_int(1 if dark else 0)
+        # DWMWA_USE_IMMERSIVE_DARK_MODE: 20 (Win11 / Win10 20H1+), fallback 19 (Win10 1903-1909)
+        dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_val), ctypes.sizeof(dark_val))
+        dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark_val), ctypes.sizeof(dark_val))
+        if dark:
+            # Exact match to CSS --color-paper (#050505), --color-ink (#F5F5F5), --color-line (#262626) (COLORREF BGR)
+            caption = ctypes.c_uint(0x00050505)
+            text = ctypes.c_uint(0x00F5F5F5)
+            border = ctypes.c_uint(0x00262626)
+        else:
+            # Exact match to CSS --color-paper (#F4F4F5), --color-ink (#111113), --color-line (#E4E4E7) (COLORREF BGR)
+            caption = ctypes.c_uint(0x00F5F4F4)
+            text = ctypes.c_uint(0x00131111)
+            border = ctypes.c_uint(0x00E7E4E4)
         dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption), ctypes.sizeof(caption))
-        # DWMWA_TEXT_COLOR (36) = #111113 (COLORREF BGR: 0x00131111)
-        text = ctypes.c_uint(0x00131111)
         dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text), ctypes.sizeof(text))
-        # DWMWA_BORDER_COLOR (34) = #E2E5EA (COLORREF BGR: 0x00EAE5E2)
-        border = ctypes.c_uint(0x00EAE5E2)
         dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(border), ctypes.sizeof(border))
         # Enforce both small & big Win32 icons so taskbar & Alt+Tab never fall back to pythonw.exe
         if ico_path and Path(ico_path).is_file():
@@ -337,8 +361,22 @@ def _apply_win11_light_chrome(window, ico_path):
                             user32.DestroyIcon(prev)
                         except Exception:
                             pass
+        try:
+            u32 = ctypes.windll.user32
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_NOZORDER = 0x0004
+            SWP_FRAMECHANGED = 0x0020
+            u32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
+        except Exception:
+            pass
     except Exception:
         pass
+
+
+def _apply_win11_light_chrome(window, ico_path):
+    """Backwards-compatible wrapper applying initial Win11 chrome matching OS theme."""
+    _apply_win11_chrome(window, ico_path, dark=_windows_prefers_dark())
 
 
 class BackendServer:
@@ -481,6 +519,15 @@ class DesktopBridge:
                 root.destroy()
         except Exception:
             return None
+
+    def set_native_theme(self, theme):
+        win = self._window_holder.get('win')
+        hwnd = self._window_holder.get('hwnd')
+        if win is None and not hwnd:
+            return False
+        is_dark = str(theme or '').strip().lower() == 'dark'
+        _apply_win11_chrome(win, ico_path=None, dark=is_dark, hwnd=hwnd)
+        return True
 
     def quit_app(self):
         self._on_quit()
@@ -1013,13 +1060,14 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
                 )
 
         bridge = DesktopBridge(base_url, do_quit, window_holder)
+        initial_dark = _windows_prefers_dark()
         window = webview.create_window(
             'AetherHub',
             url=f'{base_url}/?desktop=1',
             width=1260,
             height=820,
             min_size=(960, 640),
-            background_color='#FAFAFA',
+            background_color='#050505' if initial_dark else '#F4F4F5',
             text_select=True,
             js_api=bridge,
         )
@@ -1044,7 +1092,9 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
                 try:
                     native = getattr(window, 'native', None)
                     if native is not None:
-                        hwnd_holder['hwnd'] = int(native.Handle.ToInt64())
+                        h = int(native.Handle.ToInt64())
+                        hwnd_holder['hwnd'] = h
+                        window_holder['hwnd'] = h
                 except Exception:
                     pass
 

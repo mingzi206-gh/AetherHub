@@ -1426,7 +1426,7 @@ export function ComputeView({
                           setMsTokenText('');
                           setMsTokenModalOpen(true);
                         }}
-                        className={`rounded-lg border px-2.5 py-1 text-[14px] font-medium transition-colors ${
+                        className={`whitespace-nowrap rounded-lg border px-2.5 py-1 text-[14px] font-medium transition-colors ${
                           snap?.login === 'ready'
                             ? 'border-line bg-surface-2 text-ink-2 hover:border-ink hover:text-ink'
                             : 'border-ink solid'
@@ -1439,7 +1439,7 @@ export function ComputeView({
                         type="button"
                         disabled={loginBusy === 'modelscope'}
                         onClick={() => void triggerLogin('modelscope')}
-                        className="rounded-lg border border-line bg-surface px-2 py-1 text-[14px] text-ink-3 hover:border-ink hover:text-ink disabled:opacity-45"
+                        className="whitespace-nowrap rounded-lg border border-line bg-surface px-2 py-1 text-[14px] text-ink-3 hover:border-ink hover:text-ink disabled:opacity-45"
                         title={tx('Built-in desktop login window', '桌面内置窗口登录')}
                       >
                         {loginBusy === 'modelscope' ? tx('Checking…', '验证中…') : tx('Window', '窗口登录')}
@@ -1480,7 +1480,7 @@ export function ComputeView({
                       <button
                         type="button"
                         onClick={() => void startRadeonRccAuth()}
-                        className={`rounded-lg border px-2.5 py-1 text-[14px] font-medium transition-colors ${
+                        className={`whitespace-nowrap rounded-lg border px-2.5 py-1 text-[14px] font-medium transition-colors ${
                           snap?.login === 'ready'
                             ? 'border-line bg-surface-2 text-ink-2 hover:border-ink hover:text-ink'
                             : 'border-ink solid'
@@ -1493,7 +1493,7 @@ export function ComputeView({
                         type="button"
                         disabled={loginBusy === 'radeon'}
                         onClick={() => void triggerLogin('radeon')}
-                        className="rounded-lg border border-line bg-surface px-2 py-1 text-[14px] text-ink-3 hover:border-ink hover:text-ink disabled:opacity-45"
+                        className="whitespace-nowrap rounded-lg border border-line bg-surface px-2 py-1 text-[14px] text-ink-3 hover:border-ink hover:text-ink disabled:opacity-45"
                         title={tx('Sign in via built-in desktop window', '使用桌面内置窗口登录 Radeon Cloud')}
                       >
                         {loginBusy === 'radeon' ? tx('Checking…', '检查中…') : tx('Window', '窗口登录')}

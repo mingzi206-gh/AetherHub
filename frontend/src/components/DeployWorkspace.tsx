@@ -49,7 +49,6 @@ export function DeployWorkspace({
   const [savingColabInline, setSavingColabInline] = useState(false);
   const [pickingLocal, setPickingLocal] = useState<'main' | 'mmproj' | null>(null);
   const [importingLocalRow, setImportingLocalRow] = useState(false);
-  const [step, setStep] = useState(1);
 
   const validModels = useMemo(
     () => state.catalog.models.filter((m) => !m.deployment_issue),
@@ -1161,14 +1160,6 @@ export function DeployWorkspace({
     !spec.isImage &&
     !spec.isWebApp &&
     (row.sourceMode === 'library' || row.sourceMode === 'local' || Boolean(row.inspected));
-  const stepIds = showContextStep ? [1, 2, 3] : [1, 3];
-  const curStep = !showContextStep && step === 2 ? 1 : Math.min(step, 3);
-  const stepIdx = Math.max(0, stepIds.indexOf(curStep));
-  const stepLabels: Record<number, string> = {
-    1: tx('Model Source', '模型来源'),
-    2: tx('Context Length', '上下文长度'),
-    3: tx('Compute Node', '算力节点'),
-  };
   const isPlanActive = Boolean(
     row.plan?.best &&
       row.machine === row.plan.best.machine &&
@@ -1314,51 +1305,9 @@ export function DeployWorkspace({
         </div>
       )}
 
-      {/* Step rail */}
-      <div className="mb-4 flex flex-wrap items-center gap-1.5" role="tablist">
-        {stepIds.map((id, i) => {
-          const active = curStep === id;
-          const done = i < stepIdx;
-          return (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              onClick={() => setStep(id)}
-              aria-selected={active}
-              aria-current={active ? 'step' : undefined}
-              className={`inline-flex items-center gap-2 rounded-lg py-1.5 pl-1.5 pr-3 text-[14px] font-medium transition ${
-                active ? 'bg-surface-3 text-ink' : 'text-ink-3 hover:bg-surface-2 hover:text-ink'
-              }`}
-            >
-              <span
-                className={`grid size-5 shrink-0 place-items-center rounded-full font-mono text-[14px] ${
-                  active ? 'bg-ink text-paper' : done ? 'bg-surface-3 text-ink-2' : 'bg-surface-2 text-ink-4'
-                }`}
-              >
-                {id}
-              </span>
-              {stepLabels[id]}
-            </button>
-          );
-        })}
-        <span className="ml-auto hidden font-mono text-[14px] text-ink-4 sm:block">
-          {stepIdx + 1}/{stepIds.length}
-        </span>
-      </div>
-
-      <div
-        className={`grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-hidden lg:items-stretch ${
-          curStep === 3 ? 'lg:grid-cols-12' : 'lg:grid-cols-1'
-        }`}
-      >
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-hidden lg:grid-cols-12 lg:items-stretch">
         {/* LEFT COLUMN: Model Source + Context & VRAM Composition */}
-        <div
-          className={`space-y-4 lg:min-h-0 lg:overflow-y-auto lg:pr-1.5 ${
-            curStep === 3 ? 'lg:col-span-6' : 'mx-auto w-full max-w-[760px]'
-          } ${curStep === 3 ? 'hidden' : ''}`}
-        >
-          {curStep === 1 && (
+        <div className="space-y-3.5 lg:col-span-6 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
           <section className="surface-card space-y-3.5 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[14px] font-semibold text-ink">{tx('1. Model Source', '1. 模型来源')}</span>
@@ -1612,10 +1561,9 @@ export function DeployWorkspace({
               </div>
             )}
           </section>
-          )}
 
-          {curStep === 2 && showContextStep && (
-            <section className="rounded-2xl border border-line bg-surface p-5 space-y-3">
+          {showContextStep && (
+            <section className="surface-card space-y-3 p-4">
               <ContextStep
                 row={row}
                 idx={safeIdx}
@@ -1651,11 +1599,7 @@ export function DeployWorkspace({
         </div>
 
         {/* RIGHT COLUMN: Live Compute Targets + Colab Policy */}
-        <div
-          className={`space-y-3.5 lg:min-h-0 lg:overflow-y-auto lg:pr-1.5 ${
-            curStep === 3 ? 'lg:col-span-12' : 'hidden'
-          }`}
-        >
+        <div className="space-y-3.5 lg:col-span-6 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
           <section className="surface-card space-y-3.5 p-4">
             {/* Actionable Optimal Suggestion (ONLY shown when user drifted away from planner recommendation) */}
             {row.plan?.best && !isPlanActive && showContextStep && (
@@ -1851,7 +1795,9 @@ export function DeployWorkspace({
                                 picked
                                   ? ineligible
                                     ? 'text-err'
-                                    : 'text-white/85'
+                                    : gpu.free
+                                      ? 'text-white/85'
+                                      : 'opacity-75'
                                   : gpu.free && !vramShort
                                     ? 'text-ok'
                                     : 'text-ink-4'
@@ -2128,8 +2074,8 @@ export function DeployWorkspace({
       </div>
 
       {/* Clean Sticky Bottom Action Bar */}
-      <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-line bg-surface px-5 py-3.5">
-        <div className="flex min-w-0 items-center gap-2 text-[14px]">
+      <div className="surface-card mt-4 flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2 text-[13px]">
           <HugeiconsIcon icon={Layers01Icon} className="h-4 w-4 shrink-0 text-ink-3" />
           {submitBlocker ? (
             <span className="truncate font-medium text-warn">{submitBlocker}</span>
@@ -2141,18 +2087,18 @@ export function DeployWorkspace({
                 </>
               ) : (
                 <>
-                  <strong className="font-mono text-ink">{rows.length}</strong>{''}
+                  <strong className="font-mono text-ink">{rows.length}</strong>{' '}
                   {rows.length > 1 ? 'deployments ready' : 'deployment ready'}
                 </>
               )}
               {chosenTarget ? ` · ${chosenTarget.name}` : ''}
               {hasPaidColab ? (
-                <span className="ml-2 rounded bg-warn-soft px-1.5 py-0.5 text-[14px] font-medium text-warn">
+                <span className="ml-2 rounded-md bg-warn-soft px-2 py-0.5 text-[12px] font-medium text-warn">
                   {tx('Includes paid node (CU billed)', '含付费节点（按 CU 计费）')}
                 </span>
               ) : (
-                <span className="ml-2 rounded bg-ok-soft px-1.5 py-0.5 text-[14px] font-medium text-ok">
-                  {tx('Free / local compute', '预计消耗免费/本机算力')}
+                <span className="ml-2 rounded-md bg-ok-soft px-2 py-0.5 text-[12px] font-medium text-ok">
+                  {tx('Free / local compute', '免费 / 本机算力')}
                 </span>
               )}
             </span>
@@ -2172,7 +2118,7 @@ export function DeployWorkspace({
                 });
                 if (fresh.model) void requestPlanForModel(fresh.key, fresh.model, true);
               }}
-              className="inline-flex items-center gap-1 rounded-lg px-2.5 py-2 text-[14px] font-medium text-ink-3 transition hover:bg-surface-3 hover:text-ink"
+              className="btn btn-quiet text-[13px]"
               title={tx('Deploy multiple models in parallel', '同时并行部署多个模型')}
             >
               <HugeiconsIcon icon={PlusSignIcon} className="h-3.5 w-3.5" />
@@ -2182,43 +2128,23 @@ export function DeployWorkspace({
           <button
             type="button"
             onClick={onBack}
-            className="rounded-lg border border-line bg-surface px-4 py-2 text-[14px] font-medium text-ink-2 transition hover:bg-surface-2"
+            className="btn btn-outline"
           >
             {tx(`Back to ${returnLabel}`, `返回${returnLabel}`)}
           </button>
-          {stepIdx > 0 && (
-            <button
-              type="button"
-              onClick={() => setStep(stepIds[stepIdx - 1])}
-              className="rounded-lg border border-line bg-surface px-4 py-2 text-[14px] font-medium text-ink-2 transition hover:bg-surface-2"
-            >
-              {tx('Back', '上一步')}
-            </button>
-          )}
-          {stepIdx < stepIds.length - 1 ? (
-            <button
-              type="button"
-              onClick={() => setStep(stepIds[stepIdx + 1])}
-              className="inline-flex items-center gap-1.5 rounded-lg solid px-5 py-2 text-[14px] font-medium transition"
-            >
-              {tx(`Next: ${stepLabels[stepIds[stepIdx + 1]]}`, `下一步：${stepLabels[stepIds[stepIdx + 1]]}`)}
-              <HugeiconsIcon icon={ArrowRight01Icon} className="h-3.5 w-3.5" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={!canSubmit}
-              onClick={() => void handleSubmit()}
-              className="inline-flex items-center gap-1.5 rounded-lg solid px-5 py-2 text-[14px] font-medium transition disabled:opacity-40"
-            >
-              {submitting ? <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" /> : <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />}
-              {submitting
-                ? tx('Submitting…', '正在提交…')
-                : rows.length > 1
-                  ? tx(`Deploy All (${rows.length})`, `立即部署全部 (${rows.length})`)
-                  : tx('Deploy Now', '立即部署')}
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={!canSubmit}
+            onClick={() => void handleSubmit()}
+            className="btn btn-primary disabled:opacity-40"
+          >
+            {submitting ? <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" /> : <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />}
+            {submitting
+              ? tx('Submitting…', '正在提交…')
+              : rows.length > 1
+                ? tx(`Deploy All (${rows.length})`, `立即部署全部 (${rows.length})`)
+                : tx('Deploy Now', '立即部署')}
+          </button>
         </div>
       </div>
     </div>

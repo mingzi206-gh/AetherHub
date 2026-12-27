@@ -528,7 +528,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                 <div className="space-y-3">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 px-1">
-                      <span className="caption">'Base URL'</span>
+                      <span className="caption">Base URL</span>
                       <div className="flex items-center gap-2.5">
                         <button
                           type="button"
@@ -541,14 +541,14 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                       </div>
                     </div>
                     <div className="field-block">
-                      <code className="block break-all font-mono text-[14px] text-ink-3">baseUrl</code>
+                      <code className="block break-all font-mono text-[14px] text-ink-3">{baseUrl}</code>
                     </div>
                   </div>
 
                   {mode === 'service' && data.model && (
                     <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 px-1">
-                      <span className="caption">'Model ID'</span>
+                      <span className="caption">Model ID</span>
                       <div className="flex items-center gap-2.5">
                         <button
                           type="button"
@@ -561,7 +561,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                       </div>
                     </div>
                     <div className="field-block">
-                      <code className="block break-all font-mono text-[14px] text-ink-3">data.model!</code>
+                      <code className="block break-all font-mono text-[14px] text-ink-3">{data.model}</code>
                     </div>
                   </div>
                   )}
@@ -582,7 +582,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                         </button>
                         <button
                           type="button"
-                          onClick={() => copy('key', showKey ? activeKey : `${activeKey.slice(0, 9)}${'•'.repeat(24)}`)}
+                          onClick={() => copy('key', activeKey)}
                           className="inline-flex items-center gap-1 text-[14px] font-medium text-ink-3 hover:text-ink"
                         >
                           {copiedField === 'key' ? <HugeiconsIcon icon={Tick02Icon} className="h-3.5 w-3.5 text-ok" /> : <HugeiconsIcon icon={Copy01Icon} className="h-3.5 w-3.5" />}
@@ -591,7 +591,9 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                       </div>
                     </div>
                     <div className="field-block">
-                      <code className="block break-all font-mono text-[14px] text-ink-3">showKey ? activeKey : `${activeKey.slice(0, 9)}${'•'.repeat(24)}`</code>
+                      <code className="block break-all font-mono text-[14px] text-ink-3">
+                        {showKey ? activeKey : `${activeKey.slice(0, 9)}${'•'.repeat(24)}`}
+                      </code>
                     </div>
                   </div>
 

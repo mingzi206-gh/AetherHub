@@ -769,7 +769,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
             <button
               type="button"
               onClick={() => onDeployModel(m.id)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-surface px-3.5 py-2 text-[14px] font-medium text-ink transition-colors hover:border-ink hover:text-white"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-surface px-3.5 py-2 text-[14px] font-medium text-ink transition-colors hover:border-ink hover:bg-surface-2"
             >
               <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />
               {tx('Deploy', '部署')}
@@ -841,7 +841,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
           <button
             type="button"
             onClick={() => onDeployModel(activeVar.id)}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink transition-colors hover:border-ink hover:text-white"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink transition-colors hover:border-ink hover:bg-surface-2"
           >
             <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />
             {tx('Deploy', '部署')}
@@ -1476,7 +1476,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 <button
                   type="button"
                   onClick={() => onDeployModel(`ollama:${m.name}`)}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink transition-colors hover:border-ink hover:text-white"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink transition-colors hover:border-ink hover:bg-surface-2"
                 >
                   <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />
                   {tx('Deploy', '部署')}

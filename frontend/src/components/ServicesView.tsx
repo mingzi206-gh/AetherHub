@@ -481,16 +481,49 @@ export function ServicesView({
             <div className="space-y-4 xl:col-span-2">
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                 {[
-                  { label: tx('Compute nodes', '可用算力节点'), value: availableNodesCount, icon: CpuIcon },
-                  { label: tx('Cloud logins', '云平台登录'), value: readyCloudCount, icon: SquareLock01Icon },
-                  { label: tx('Deployed services', '已部署服务'), value: readyServices.length, icon: Package01Icon },
-                  { label: tx('Gateway aliases', '网关路由别名'), value: aliasCount, icon: LinkSquare01Icon },
+                  {
+                    label: tx('Compute nodes', '可用算力节点'),
+                    value: availableNodesCount,
+                    icon: CpuIcon,
+                    onClick: onOpenCompute,
+                    title: tx('Open Compute Nodes', '前往算力节点'),
+                  },
+                  {
+                    label: tx('Cloud logins', '云平台登录'),
+                    value: readyCloudCount,
+                    icon: SquareLock01Icon,
+                    onClick: onOpenCompute,
+                    title: tx('Manage cloud accounts', '管理云平台账号'),
+                  },
+                  {
+                    label: tx('Deployed services', '已部署服务'),
+                    value: readyServices.length,
+                    icon: Package01Icon,
+                    onClick: () => onOpenDeploy(undefined, availableNodesCount === 0 ? 'local' : 'library'),
+                    title: tx('Deploy a model', '去部署模型'),
+                  },
+                  {
+                    label: tx('Gateway aliases', '网关路由别名'),
+                    value: aliasCount,
+                    icon: LinkSquare01Icon,
+                    onClick: onOpenGatewayModal,
+                    title: tx('Open Keys & Routing', '打开密钥与路由'),
+                  },
                 ].map((stat) => (
-                  <div key={stat.label} className="stat-card">
+                  <button
+                    key={stat.label}
+                    type="button"
+                    onClick={stat.onClick}
+                    title={stat.title}
+                    className="stat-card group cursor-pointer text-left transition-colors hover:bg-surface-3"
+                  >
                     <HugeiconsIcon icon={stat.icon} className="stat-card-mark" />
-                    <span className="metric-label">{stat.label}</span>
+                    <span className="metric-label flex items-center justify-between gap-1">
+                      <span>{stat.label}</span>
+                      <HugeiconsIcon icon={ArrowRight01Icon} className="h-3.5 w-3.5 shrink-0 opacity-0 transition-opacity group-hover:opacity-70" />
+                    </span>
                     <span className="metric-value">{stat.value}</span>
-                  </div>
+                  </button>
                 ))}
               </div>
 
@@ -568,45 +601,33 @@ export function ServicesView({
             </div>
 
             <div className="space-y-4">
-              <div className="surface-card flex flex-col gap-3 p-4">
-                <span className="caption">{tx('Unified gateway', '统一网关')}</span>
-                <code className="truncate font-mono text-[14px] text-ink">
-                  {state.gateway.base_url.replace('http://', '')}
-                </code>
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-                  <span className="flex items-center gap-1.5 text-[14px] text-ink-3">
-                    <span className={`h-1.5 w-1.5 rounded-full ${healthyCount > 0 ? 'bg-accent' : 'bg-line-2'}`} />
-                    {`${healthyCount}/${readyServices.length} ${tx('online', '在线')}`}
-                  </span>
-                  <span className="text-[14px] text-ink-3">
-                    {`${state.gateway.models?.length ?? 0} ${tx('models', '个模型')}`}
-                  </span>
+              <div className="surface-card flex h-full flex-col justify-between gap-4 p-5">
+                <div className="space-y-2.5">
+                  <span className="caption">{tx('Deployed services', '已部署服务')}</span>
+                  <p className="text-[14px] leading-relaxed text-ink-2">
+                    {availableNodesCount === 0
+                      ? tx('Connect a compute node first; the local engine and free cloud tiers need no account.', '先接入算力节点：本机引擎与免费云卡均无需账号。')
+                      : tx(`${availableNodesCount} compute nodes are ready for a deployment.`, `已检测到 ${availableNodesCount} 个算力节点，可立即部署。`)}
+                  </p>
+                  <p className="text-[14px] text-ink-3">
+                    {tx(
+                      'All deployed text, vision, and image models route automatically through your local /v1 gateway.',
+                      '部署后的对话、视觉与生图模型都会自动汇入本机 /v1 统一网关。',
+                    )}
+                  </p>
                 </div>
-                <button type="button" className="btn btn-outline self-start" onClick={onOpenGatewayModal}>
-                  <HugeiconsIcon icon={SquareLock01Icon} className="h-4 w-4" />
-                  {tx('Keys & routing', '密钥与路由')}
-                </button>
-              </div>
-
-              <div className="surface-card flex flex-col gap-3 p-4">
-                <span className="caption">{tx('Deployed services', '已部署服务')}</span>
-                <p className="text-[14px] text-ink-3">
-                  {availableNodesCount === 0
-                    ? tx('Connect a compute node first; the local engine and free cloud tiers need no account.', '先接入算力节点：本机引擎与免费云卡均无需账号。')
-                    : tx(`${availableNodesCount} compute nodes are ready for a deployment.`, `已检测到 ${availableNodesCount} 个算力节点，可立即部署。`)}
-                </p>
-                <div className="flex flex-wrap gap-2">
+                <div className="flex flex-wrap gap-2 pt-1">
                   <button
                     type="button"
                     className="btn btn-primary"
                     onClick={() => onOpenDeploy(undefined, availableNodesCount === 0 ? 'local' : 'library')}
                   >
                     <HugeiconsIcon icon={Package01Icon} className="h-4 w-4" />
-                    {tx('Deploy a model', '部署模型')}
+                    {tx('Deploy Model', '部署模型')}
                   </button>
                   <button type="button" className="btn btn-outline" onClick={onOpenCompute}>
                     <HugeiconsIcon icon={CpuIcon} className="h-4 w-4" />
-                    {tx('Connect compute', '接入算力')}
+                    {tx('Connect Compute', '接入算力')}
                   </button>
                 </div>
               </div>

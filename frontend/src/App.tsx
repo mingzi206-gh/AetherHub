@@ -43,7 +43,7 @@ export default function App() {
     },
     deploy: {
       title: tx('Deploy Model', '部署模型'),
-      subtitle: tx('Configure model, context window, and compute target with live VRAM budgeting', '双栏配置模型、上下文与算力节点，显存实时联动'),
+      subtitle: tx('Configure model, context window, and compute node with live VRAM budgeting', '同屏配置模型、上下文与算力节点，右侧显存与推荐显卡实时联动'),
     },
     compute: {
       title: tx('Compute Nodes', '算力节点'),
@@ -315,11 +315,11 @@ export default function App() {
           setNavOpen(false);
         }}
         data-active={active}
-        className="rail-item group"
+        className={`rail-item group ${navCollapsed ? 'justify-center px-0' : ''}`}
       >
-        <span className="flex min-w-0 items-center gap-3">
+        <span className={`flex min-w-0 items-center ${navCollapsed ? 'justify-center' : 'gap-2.5'}`}>
           <span className="rail-icon">
-            <HugeiconsIcon icon={Icon} size={22} />
+            <HugeiconsIcon icon={Icon} size={17} />
           </span>
           {!navCollapsed && <span className="truncate">{item.label}</span>}
         </span>
@@ -401,27 +401,40 @@ export default function App() {
       >
         {/* Brand */}
         <div
-          className={`mb-10 flex h-9 items-center gap-2 px-1.5 ${
+          className={`mb-5 flex h-8 items-center gap-2 px-1.5 ${
             navCollapsed ? 'justify-center' : 'justify-between'
           }`}
         >
           {!navCollapsed && (
-            <span className="font-display text-[26px] font-semibold leading-none tracking-[-0.03em] text-ink">AetherHub</span>
+            <span className="inline-flex min-w-0 items-center gap-2">
+              <img
+                src="/favicon.svg"
+                alt="AetherHub"
+                className="block h-6 w-6 shrink-0 rounded-[7px]"
+              />
+              <span className="truncate font-sans text-[15.5px] font-semibold leading-6 tracking-[-0.015em] text-ink">
+                AetherHub
+              </span>
+            </span>
           )}
           <button
             type="button"
             onClick={toggleNavCollapsed}
-            className="btn btn-quiet size-8 shrink-0"
+            className="btn btn-quiet size-7 shrink-0 !p-0"
             title={navCollapsed ? tx('Expand sidebar', '展开侧边栏') : tx('Collapse sidebar', '折叠侧边栏')}
             aria-label={navCollapsed ? tx('Expand sidebar', '展开侧边栏') : tx('Collapse sidebar', '折叠侧边栏')}
             aria-expanded={!navCollapsed}
           >
-            <HugeiconsIcon icon={SidebarLeftIcon} size={18} className="text-ink-2" />
+            {navCollapsed ? (
+              <img src="/favicon.svg" alt="AetherHub" className="block h-6 w-6 rounded-[7px]" />
+            ) : (
+              <HugeiconsIcon icon={SidebarLeftIcon} size={16} className="text-ink-3" />
+            )}
           </button>
         </div>
 
         {/* Navigation */}
-        <nav className="flex flex-1 flex-col gap-4">{navItems.map(renderNavItem)}</nav>
+        <nav className="flex flex-1 flex-col gap-1">{navItems.map(renderNavItem)}</nav>
 
         {renderShellControls()}
       </aside>
@@ -435,15 +448,17 @@ export default function App() {
               <div className="scrim absolute inset-0" onClick={() => setNavOpen(false)} />
               <div className="absolute top-0 left-0 flex h-full w-[264px] max-w-[84vw] flex-col bg-surface px-3 py-4">
                 <div className="mb-4 flex items-center justify-between px-1.5">
-                  <span className="flex items-center gap-2.5">
-                    <span className="solid flex h-8 w-8 items-center justify-center rounded-[11px]">
-                      <HugeiconsIcon icon={Layers01Icon} className="h-4 w-4" />
-                    </span>
-                    <span className="font-display text-[15px] font-semibold text-ink">AetherHub</span>
+                  <span className="inline-flex items-center gap-2">
+                    <img
+                      src="/favicon.svg"
+                      alt="AetherHub"
+                      className="block h-6 w-6 shrink-0 rounded-[7px]"
+                    />
+                    <span className="font-sans text-[15px] font-semibold leading-6 tracking-[-0.015em] text-ink">AetherHub</span>
                   </span>
                   <button
                     type="button"
-                    className="btn btn-quiet size-9"
+                    className="btn btn-quiet size-9 !p-0"
                     onClick={() => setNavOpen(false)}
                     aria-label={tx('Close navigation', '关闭导航')}
                   >
@@ -471,11 +486,11 @@ export default function App() {
             </div>
           )}
 
-          <header className="flex shrink-0 flex-wrap items-start justify-between gap-3 px-4 pt-4 pb-3 sm:px-7 sm:pt-6 lg:flex-nowrap">
+          <header className="flex shrink-0 flex-wrap items-start justify-between gap-3 px-4 pt-4 pb-2.5 sm:px-7 sm:pt-5 lg:flex-nowrap">
             <div className="flex min-w-0 items-start gap-2">
               <button
                 type="button"
-                className="btn btn-quiet size-10 shrink-0 lg:hidden"
+                className="btn btn-quiet size-10 shrink-0 !p-0 lg:hidden"
                 onClick={() => setNavOpen(true)}
                 aria-label={tx('Open navigation', '打开导航')}
                 aria-expanded={navOpen}
@@ -497,7 +512,7 @@ export default function App() {
                 </button>
               )}
                 <h1 className="page-title">{viewMeta[view].title}</h1>
-                <p className="page-sub mt-1.5 hidden max-w-[720px] opacity-60 sm:block">{viewMeta[view].subtitle}</p>
+                <p className="page-sub mt-1 hidden max-w-[720px] sm:block">{viewMeta[view].subtitle}</p>
               </div>
             </div>
 
@@ -597,12 +612,17 @@ export default function App() {
 
       {/* Deploy flow: a modal workbench over the current view */}
       {state && view === 'deploy' && (
-        <div className="fixed inset-0 z-40 flex items-start justify-center overflow-y-auto p-3 sm:p-6">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={viewMeta.deploy.title}
+          className="fixed inset-0 z-40 flex items-center justify-center overflow-y-auto p-3 sm:p-6"
+        >
           <div
             className="scrim absolute inset-0"
             onClick={() => setView(deployReturnView === 'deploy' ? 'services' : deployReturnView)}
           />
-          <div className="surface-card relative z-10 flex w-full max-w-[1240px] flex-col p-4 sm:p-6 lg:h-[92dvh] lg:overflow-hidden">
+          <div className="surface-card relative z-10 flex w-full max-w-[1160px] flex-col p-4 sm:p-5 lg:max-h-[90dvh] lg:overflow-hidden">
             <div className="mb-4 flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <h2 className="page-title">{viewMeta.deploy.title}</h2>
@@ -610,11 +630,11 @@ export default function App() {
               </div>
               <button
                 type="button"
-                className="btn btn-quiet size-10 shrink-0"
+                className="btn btn-quiet size-9 shrink-0 !p-0 text-ink-2 hover:text-ink"
                 onClick={() => setView(deployReturnView === 'deploy' ? 'services' : deployReturnView)}
                 aria-label={tx('Close deploy', '关闭部署')}
               >
-                <HugeiconsIcon icon={Cancel01Icon} className="h-5 w-5" />
+                <HugeiconsIcon icon={Cancel01Icon} size={20} />
               </button>
             </div>
             <div className="min-h-0 flex-1">
@@ -666,18 +686,6 @@ export default function App() {
           onNotify={notify}
         />
       </ErrorBoundary>
-
-      {/* Design credit: bottom-left of the work area, beside the sidebar */}
-      <a
-        href="https://vspcoderz.tech"
-        target="_blank"
-        rel="noreferrer noopener"
-        className={`fixed bottom-3 z-20 text-[14px] text-ink-4 transition hover:text-ink-2 ${
-          navCollapsed ? 'left-3 lg:left-[80px]' : 'left-3 lg:left-[222px]'
-        }`}
-      >
-        UI/UX By Vspz
-      </a>
 
       {/* Minimal Floating Toast */}
       {toast && (
