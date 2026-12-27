@@ -1,7 +1,9 @@
 """Kaggle platform integration: auth, notebook lifecycle, preparation, and graceful shutdown."""
 import contextlib
+from datetime import datetime, timezone
 import io
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -13,6 +15,181 @@ from gateway import Attention, Stopped, atomic_json, session
 import model_catalog as catalog
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _parse_iso_expired(raw_ts) -> bool:
+    text = str(raw_ts or '').strip()
+    if not text:
+        return False
+    try:
+        dt = datetime.fromisoformat(text.replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt <= datetime.now(timezone.utc)
+    except ValueError:
+        return False
+
+
+def _inspect_kaggle_json_file(path: Path, *, kind_hint: str = ''):
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    refresh_tok = str(data.get('refresh_token') or '').strip()
+    access_tok = str(data.get('access_token') or data.get('token') or '').strip()
+    username = str(data.get('username') or '').strip()
+    key = str(data.get('key') or '').strip()
+    if refresh_tok or access_tok:
+        expired = (not refresh_tok) and _parse_iso_expired(data.get('access_token_expiration'))
+        source = kind_hint or ('credentials_json' if path.name == 'credentials.json' else 'oauth_json')
+        return {
+            'configured': True,
+            'source': source,
+            'via': 'kaggle_oauth',
+            'username': username,
+            'path': str(path),
+            'has_refresh_token': bool(refresh_tok),
+            'has_access_token': bool(access_tok),
+            'expired': expired,
+        }
+    if username and key:
+        return {
+            'configured': True,
+            'source': kind_hint or 'kaggle_json',
+            'via': 'kaggle_json',
+            'username': username,
+            'path': str(path),
+            'has_refresh_token': False,
+            'has_access_token': False,
+            'expired': False,
+        }
+    return None
+
+
+def discover_kaggle_credentials(config=None, *, home_dir=None, root=ROOT) -> dict:
+    """Discover Kaggle credentials across env vars, ~/.kaggle/credentials.json (kaggle>=2.2.5), kaggle.json, and AetherHub private files."""
+    env_token = os.environ.get('KAGGLE_API_TOKEN', '').strip()
+    env_user = os.environ.get('KAGGLE_USERNAME', '').strip()
+    env_key = os.environ.get('KAGGLE_KEY', '').strip()
+    if env_token:
+        return {
+            'configured': True,
+            'source': 'env_token',
+            'via': 'env',
+            'username': env_user,
+            'path': None,
+            'has_refresh_token': False,
+            'has_access_token': True,
+            'expired': False,
+        }
+    if env_user and env_key:
+        return {
+            'configured': True,
+            'source': 'env_legacy',
+            'via': 'env',
+            'username': env_user,
+            'path': None,
+            'has_refresh_token': False,
+            'has_access_token': False,
+            'expired': False,
+        }
+
+    cfg = config if isinstance(config, dict) else {}
+    target_home = Path(home_dir) if home_dir is not None else Path.home()
+    candidate_dirs: list[tuple[Path, str]] = []
+    env_cfg_dir = os.environ.get('KAGGLE_CONFIG_DIR', '').strip()
+    if env_cfg_dir:
+        candidate_dirs.append((Path(env_cfg_dir), ''))
+    candidate_dirs.append((target_home / '.kaggle', ''))
+
+    data_root = Path(cfg.get('workbench_root') or root)
+    if cfg.get('kaggle_root'):
+        candidate_dirs.append((Path(cfg['kaggle_root']), 'private_credentials'))
+    candidate_dirs.append((data_root / 'private' / 'kaggle', 'private_credentials'))
+
+    seen_dirs: set[Path] = set()
+    for folder, hint in candidate_dirs:
+        try:
+            resolved = folder.resolve()
+        except OSError:
+            resolved = folder
+        if resolved in seen_dirs or not folder.is_dir():
+            continue
+        seen_dirs.add(resolved)
+        # 1) kaggle>=2.2.5 OAuth credentials.json
+        info = _inspect_kaggle_json_file(folder / 'credentials.json', kind_hint=hint or 'credentials_json')
+        if info is not None:
+            return info
+        # 2) Legacy kaggle.json
+        info = _inspect_kaggle_json_file(folder / 'kaggle.json', kind_hint=hint or 'kaggle_json')
+        if info is not None:
+            return info
+        # 3) Plain access_token file
+        tok_file = folder / 'access_token'
+        if tok_file.is_file():
+            try:
+                if tok_file.read_text(encoding='utf8').strip():
+                    return {
+                        'configured': True,
+                        'source': hint or 'access_token',
+                        'via': 'kaggle_oauth',
+                        'username': '',
+                        'path': str(tok_file),
+                        'has_refresh_token': False,
+                        'has_access_token': True,
+                        'expired': False,
+                    }
+            except OSError:
+                pass
+        # 4) oauth.json or *oauth*.json (excluding pending handshake state)
+        for cand in sorted(folder.glob('*oauth*.json')):
+            if cand.name == 'kaggle-oauth-pending.json':
+                continue
+            info = _inspect_kaggle_json_file(cand, kind_hint=hint or 'oauth_json')
+            if info is not None:
+                return info
+
+    # 5) AetherHub private standalone credential files
+    priv_dir = data_root / 'private'
+    explicit_cred = cfg.get('kaggle_credentials')
+    private_files = ([Path(explicit_cred)] if explicit_cred else []) + [
+        priv_dir / 'kaggle-credentials.json',
+        priv_dir / 'kaggle-auth.json',
+    ]
+    for p in private_files:
+        info = _inspect_kaggle_json_file(p, kind_hint='private_credentials')
+        if info is not None:
+            return info
+
+    return {
+        'configured': False,
+        'source': '',
+        'via': '',
+        'username': '',
+        'path': None,
+        'has_refresh_token': False,
+        'has_access_token': False,
+        'expired': False,
+    }
+
+
+def has_kaggle_credentials(config=None, *, home_dir=None, root=ROOT) -> bool:
+    return bool(discover_kaggle_credentials(config, home_dir=home_dir, root=root).get('configured'))
+
+
+def kaggle_auth_status(config=None, *, home_dir=None, root=ROOT) -> dict:
+    info = discover_kaggle_credentials(config, home_dir=home_dir, root=root)
+    configured = bool(info.get('configured'))
+    expired = bool(info.get('expired'))
+    return {
+        **info,
+        'authenticated': configured and not expired,
+        'login': ('expired' if expired else 'ready') if configured else 'unconfigured',
+    }
 
 
 def launch_kaggle_login():
@@ -34,8 +211,57 @@ def _check_cancel(cancel, message='已取消后续模型接入操作。'):
         raise Stopped(message)
 
 
+def _authenticate_from_discovered_file(api, cred: dict) -> bool:
+    path_str = cred.get('path')
+    if not path_str:
+        return False
+    cred_path = Path(path_str)
+    if not cred_path.is_file():
+        return False
+    if not isinstance(getattr(api, 'config_values', None), dict):
+        api.config_values = {}
+    # Prefer KaggleCredentials.load() for kaggle>=2.2.5 credentials.json at custom/private paths.
+    try:
+        from kaggle.api import kaggle_api_extended as kae
+        creds_cls = getattr(kae, 'KaggleCredentials', None)
+        if creds_cls is not None and cred.get('via') == 'kaggle_oauth' and hasattr(api, 'build_kaggle_client'):
+            with api.build_kaggle_client() as kaggle_client:
+                creds = creds_cls.load(client=kaggle_client, file_path=str(cred_path))
+                if creds is not None:
+                    token = creds.get_access_token()
+                    if token:
+                        api.config_values[getattr(api, 'CONFIG_NAME_TOKEN', 'token')] = token
+                        user = creds.get_username() or cred.get('username') or ''
+                        if user:
+                            api.config_values[getattr(api, 'CONFIG_NAME_USER', 'username')] = user
+                        api._authenticated = True
+                        return True
+    except Exception:
+        pass
+    try:
+        data = json.loads(cred_path.read_text(encoding='utf8'))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    token = str(data.get('access_token') or data.get('token') or '').strip()
+    user = str(data.get('username') or cred.get('username') or '').strip()
+    key = str(data.get('key') or '').strip()
+    if token and not cred.get('expired'):
+        api.config_values[getattr(api, 'CONFIG_NAME_TOKEN', 'token')] = token
+        if user:
+            api.config_values[getattr(api, 'CONFIG_NAME_USER', 'username')] = user
+        api._authenticated = True
+        return True
+    if user and key:
+        api.config_values[getattr(api, 'CONFIG_NAME_USER', 'username')] = user
+        api.config_values[getattr(api, 'CONFIG_NAME_KEY', 'key')] = key
+        api._authenticated = True
+        return True
+    return False
+
+
 def kaggle_api(config):
-    import os
     ssl_ca = os.environ.get('SSL_CERT_FILE', '').strip()
     if ssl_ca and Path(ssl_ca).is_file() and not os.environ.get('REQUESTS_CA_BUNDLE'):
         os.environ['REQUESTS_CA_BUNDLE'] = ssl_ca
@@ -44,12 +270,24 @@ def kaggle_api(config):
     except ImportError:
         raise Attention('当前环境未安装 kaggle SDK，请执行 `pip install "aetherhub[kaggle]"` 或升级至最新版 `uvx aetherhub`。') from None
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        api = KaggleApi()
+        authenticated = False
         try:
-            api = KaggleApi()
             api.authenticate()
-            return api
+            authenticated = True
         except (Exception, SystemExit):
+            cred = discover_kaggle_credentials(config)
+            if cred.get('configured') and _authenticate_from_discovered_file(api, cred):
+                authenticated = True
+        if not authenticated:
             raise Attention('Kaggle 尚未登录。请通过 Agent 引导登录（aetherhub_auth_flow）或执行 `aetherhub auth kaggle --start` 完成后重试。') from None
+        if not api.get_config_value('username'):
+            cred = discover_kaggle_credentials(config)
+            if cred.get('username'):
+                if not isinstance(getattr(api, 'config_values', None), dict):
+                    api.config_values = {}
+                api.config_values[getattr(api, 'CONFIG_NAME_USER', 'username')] = cred['username']
+        return api
 
 
 def kernel_state(value):
@@ -331,9 +569,28 @@ def prepare_kaggle(
         emit('提交工作台专用的私有 Kaggle 双 T4 任务，使用账号 GPU 配额。')
         response = api.kernels_push(str(folder), timeout='8400', acc='NvidiaTeslaT4')
         ref = pushed_ref_fn(response, ref, api, cancel)
+        meta_changed = False
         if metadata['id'] != ref:
             metadata['id'] = ref
+            meta_changed = True
+        pushed_kid = _positive_int(_extract_field(response, ('kernel_id', 'kernelId')))
+        pushed_sid = _positive_int(_extract_field(response, ('kernel_session_id', 'kernelSessionId', 'session_id', 'sessionId')))
+        pushed_ver = _positive_int(_extract_field(response, ('version_number', 'versionNumber')))
+        if pushed_kid is not None:
+            metadata['kernel_id'] = pushed_kid
+            value['kernel_id'] = pushed_kid
+            meta_changed = True
+        if pushed_sid is not None:
+            metadata['kernel_session_id'] = pushed_sid
+            value['kernel_session_id'] = pushed_sid
+            meta_changed = True
+        if pushed_ver is not None:
+            metadata['version_number'] = pushed_ver
+            value['version_number'] = pushed_ver
+            meta_changed = True
+        if meta_changed:
             atomic_json(folder / 'kernel-metadata.json', metadata)
+            atomic_json(target, value)
     else:
         emit('复用工作台任务，当前状态：' + status + '。')
     deadline = time.monotonic() + 1800
@@ -459,45 +716,275 @@ def prepare_kaggle(
     raise Attention(f'Kaggle 仍未就绪，任务已保留{diag}。请检查 Active Events 与配额，再继续准备。')
 
 
-def stop_kaggle(config, record, emit, cancel, *, kaggle_api_fn=None, kernel_state_fn=None, session_fn=None, root=ROOT):
+def _positive_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        num = int(value.strip())
+        return num if num > 0 else None
+    return None
+
+
+def _extract_field(obj, names):
+    if obj is None:
+        return None
+    for name in names:
+        val = obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+        if val is not None and val != '' and val != 0:
+            return val
+    return None
+
+
+def cancel_kaggle_kernel_session(
+    api,
+    ref,
+    *,
+    session_id=None,
+    kernel_id=None,
+    raw_status=None,
+    emit=None,
+) -> dict:
+    """Cancel a running/queued Kaggle kernel session via kagglesdk native cancel_kernel_session with graceful fallback."""
+    if not hasattr(api, 'build_kaggle_client'):
+        return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': None}
+
+    target_session_id = (
+        _positive_int(session_id)
+        or _positive_int(_extract_field(raw_status, ('kernel_session_id', 'kernelSessionId', 'session_id', 'sessionId', 'id')))
+        or _positive_int(kernel_id)
+    )
+
+    try:
+        from kagglesdk.kernels.types.kernels_api_service import ApiCancelKernelSessionRequest
+    except (ImportError, AttributeError):
+        return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': target_session_id}
+
+    try:
+        with api.build_kaggle_client() as kaggle_client:
+            kernels_ns = getattr(kaggle_client, 'kernels', None)
+            kernels_client = getattr(kernels_ns, 'kernels_api_client', None)
+            cancel_fn = getattr(kernels_client, 'cancel_kernel_session', None)
+            if not callable(cancel_fn):
+                return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': target_session_id}
+
+            if target_session_id is None and isinstance(ref, str) and '/' in ref:
+                owner, _, slug = ref.partition('/')
+                get_kernel_fn = getattr(kernels_client, 'get_kernel', None)
+                if callable(get_kernel_fn):
+                    try:
+                        from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+                        get_req = ApiGetKernelRequest()
+                        get_req.user_name = owner
+                        get_req.kernel_slug = slug
+                        k_resp = get_kernel_fn(get_req)
+                        k_meta = _extract_field(k_resp, ('metadata',))
+                        target_session_id = _positive_int(
+                            _extract_field(
+                                k_meta,
+                                ('kernel_session_id', 'kernelSessionId', 'current_kernel_session_id', 'session_id', 'id'),
+                            )
+                        )
+                    except Exception:
+                        pass
+
+            if target_session_id is None and hasattr(api, 'kernels_list'):
+                try:
+                    items = api.kernels_list(mine=True, page=1, page_size=100) or []
+                    for item in items:
+                        item_ref = str(_extract_field(item, ('ref',)) or '')
+                        if item_ref.lower() == str(ref or '').lower():
+                            target_session_id = _positive_int(
+                                _extract_field(item, ('kernel_session_id', 'kernelSessionId', 'session_id', 'id'))
+                            )
+                            if target_session_id is not None:
+                                break
+                except Exception:
+                    pass
+
+            if target_session_id is None:
+                return {'attempted': False, 'cancelled': False, 'reason': 'missing_session_id', 'session_id': None}
+
+            req = ApiCancelKernelSessionRequest()
+            req.kernel_session_id = target_session_id
+            resp = cancel_fn(req)
+            err_msg = str(_extract_field(resp, ('error_message', 'errorMessage', 'error')) or '').strip()
+            if err_msg:
+                return {
+                    'attempted': True,
+                    'cancelled': False,
+                    'reason': 'api_error',
+                    'session_id': target_session_id,
+                    'error': err_msg[:200],
+                }
+            return {
+                'attempted': True,
+                'cancelled': True,
+                'reason': 'ok',
+                'session_id': target_session_id,
+            }
+    except (ImportError, AttributeError):
+        return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': target_session_id}
+    except Exception as exc:
+        return {
+            'attempted': True,
+            'cancelled': False,
+            'reason': 'exception',
+            'session_id': target_session_id,
+            'error': str(exc)[:200],
+        }
+
+
+def stop_kaggle(
+    config,
+    record,
+    emit,
+    cancel,
+    *,
+    kaggle_api_fn=None,
+    kernel_state_fn=None,
+    session_fn=None,
+    cancel_session_fn=None,
+    root=ROOT,
+):
     api_fn = kaggle_api_fn or kaggle_api
     state_fn = kernel_state_fn or kernel_state
     session_factory = session_fn or session
-    connection = json.loads(Path(record['connection_file']).read_text(encoding='utf8'))
+    cancel_fn = cancel_session_fn or cancel_kaggle_kernel_session
+
+    connection = {}
+    conn_file = record.get('connection_file')
+    if conn_file and Path(conn_file).is_file():
+        connection = json.loads(Path(conn_file).read_text(encoding='utf8'))
     metadata = Path(
         connection.get('kernel_metadata')
         or record.get('kernel_metadata')
         or (Path(config.get('workbench_root', root)) / 'private/language-options/kaggle-worker/kernel-metadata.json')
     )
-    ref = json.loads(metadata.read_text(encoding='utf8'))['id']
+    meta_data = json.loads(metadata.read_text(encoding='utf8')) if metadata.is_file() else {}
+    ref = str(connection.get('kernel_ref') or meta_data.get('id') or '').strip()
+    if not ref or '/' not in ref:
+        raise Attention('缺少 Kaggle 任务标识（kernel_ref），无法确认停止目标。')
     api = api_fn(config)
-    if ref.split('/')[0] != api.get_config_value('username'):
+    owner = str(api.get_config_value('username') or '').strip()
+    if not owner or ref.split('/')[0].lower() != owner.lower():
         raise Attention('Kaggle任务不属于当前授权账号，未停止。')
-    status = state_fn(api.kernels_status(ref))
+    raw_status = api.kernels_status(ref)
+    status = state_fn(raw_status)
     if status in {'COMPLETE', 'ERROR', 'CANCELLED', 'CANCELED'}:
         return {'state': 'already_stopped', 'kernel_status': status}
-    client = session_factory()
-    headers = {'Authorization': 'Bearer ' + connection['api_key']}
-    base = connection['base_url'].rstrip('/')
-    response = client.get(base + '/workbench/lifecycle', headers=headers, timeout=12)
-    if response.status_code == 404:
-        raise Attention('该旧Kaggle任务尚无关闭接口；请在Active Events结束本工作台任务。下次恢复后将支持正常退出；未停止其他Notebook。')
-    response.raise_for_status()
-    if response.json().get('project') != 'ai-workbench':
-        raise Attention('Kaggle关闭接口归属不符，未发送停止请求。')
-    response = client.post(base + '/workbench/shutdown', headers=headers, json={}, timeout=12)
-    response.raise_for_status()
-    emit('已请求Kaggle脚本正常结束，等待平台确认释放GPU。')
-    for _ in range(30):
-        if cancel.wait(3):
-            raise Stopped('已取消等待；Kaggle停止请求仍可能继续完成。')
-        status = state_fn(api.kernels_status(ref))
-        if status == 'COMPLETE':
-            return {
-                'state': 'stopped',
-                'kernel_status': status,
-                'cache': 'Temporary model cache will be downloaded again',
-            }
-        if status in {'ERROR', 'CANCELLED', 'CANCELED'}:
-            raise Attention('Kaggle任务已结束，但不是正常完成；请在平台检查输出保存情况。')
-    raise Attention('Kaggle停止请求已发出，平台仍未确认结束；未标记GPU已关闭。')
+
+    saved_session_id = (
+        _positive_int(connection.get('kernel_session_id'))
+        or _positive_int(record.get('kernel_session_id'))
+        or _positive_int(meta_data.get('kernel_session_id'))
+    )
+    saved_kernel_id = (
+        _positive_int(connection.get('kernel_id'))
+        or _positive_int(record.get('kernel_id'))
+        or _positive_int(meta_data.get('kernel_id'))
+        or _positive_int(meta_data.get('id_no'))
+    )
+
+    graceful_requested = False
+    graceful_error = ''
+    base = str(connection.get('base_url') or '').rstrip('/')
+    api_key = str(connection.get('api_key') or '').strip()
+    if base and api_key:
+        client = session_factory()
+        try:
+            headers = {'Authorization': 'Bearer ' + api_key}
+            response = client.get(base + '/workbench/lifecycle', headers=headers, timeout=12)
+            if response.status_code == 404:
+                graceful_error = '该旧Kaggle任务尚无HTTP关闭接口'
+            else:
+                response.raise_for_status()
+                if response.json().get('project') != 'ai-workbench':
+                    raise Attention('Kaggle关闭接口归属不符，未发送停止请求。')
+                shutdown_resp = client.post(base + '/workbench/shutdown', headers=headers, json={}, timeout=12)
+                shutdown_resp.raise_for_status()
+                graceful_requested = True
+                emit('已请求Kaggle脚本正常结束，等待平台确认释放GPU。')
+        except Attention:
+            raise
+        except Exception as exc:
+            graceful_error = f'HTTP关闭通道不可达（{exc.__class__.__name__}）'
+        finally:
+            if hasattr(client, 'close'):
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    def _try_native_cancel():
+        res = cancel_fn(
+            api,
+            ref,
+            session_id=saved_session_id,
+            kernel_id=saved_kernel_id,
+            raw_status=raw_status,
+            emit=emit,
+        )
+        if res.get('cancelled'):
+            emit('已调用 Kaggle 官方接口 cancel_kernel_session 取消远端会话，等待平台确认释放 GPU。')
+        return res
+
+    native_cancel_res = None
+    if graceful_requested:
+        for attempt in range(30):
+            if cancel.wait(3):
+                raise Stopped('已取消等待；Kaggle停止请求仍可能继续完成。')
+            raw_status = api.kernels_status(ref)
+            status = state_fn(raw_status)
+            if status in {'COMPLETE', 'CANCELLED', 'CANCELED'}:
+                out = {
+                    'state': 'stopped',
+                    'kernel_status': status,
+                    'cache': 'Temporary model cache will be downloaded again',
+                }
+                if native_cancel_res and native_cancel_res.get('cancelled'):
+                    out['method'] = 'cancel_kernel_session'
+                    out['session_id'] = native_cancel_res.get('session_id')
+                return out
+            if status == 'ERROR':
+                if native_cancel_res and native_cancel_res.get('cancelled'):
+                    return {
+                        'state': 'stopped',
+                        'kernel_status': status,
+                        'method': 'cancel_kernel_session',
+                        'session_id': native_cancel_res.get('session_id'),
+                    }
+                raise Attention('Kaggle任务已结束，但不是正常完成；请在平台检查输出保存情况。')
+            if attempt == 9 and native_cancel_res is None:
+                emit('Kaggle 优雅停机超时未退出，正在自动升级调用 cancel_kernel_session 取消远端会话…')
+                native_cancel_res = _try_native_cancel()
+        raise Attention('Kaggle停止请求已发出，平台仍未确认结束；未标记GPU已关闭。')
+
+    # Tunnel absent/dead/404 or queued: directly call kagglesdk native cancel_kernel_session.
+    native_cancel_res = _try_native_cancel()
+    if native_cancel_res.get('cancelled'):
+        for _ in range(30):
+            if cancel.wait(3):
+                raise Stopped('已取消等待；Kaggle取消请求仍可能继续完成。')
+            raw_status = api.kernels_status(ref)
+            status = state_fn(raw_status)
+            if status in {'COMPLETE', 'CANCELLED', 'CANCELED', 'ERROR'}:
+                return {
+                    'state': 'stopped',
+                    'kernel_status': status,
+                    'method': 'cancel_kernel_session',
+                    'session_id': native_cancel_res.get('session_id'),
+                    'cache': 'Temporary model cache will be downloaded again',
+                }
+        raise Attention('已调用 Kaggle cancel_kernel_session 取消会话，平台仍未确认结束；请在 Active Events 核对。')
+
+    reason = native_cancel_res.get('reason')
+    if reason == 'sdk_unsupported':
+        detail = '当前 kagglesdk 版本不支持 cancel_kernel_session，请升级 kaggle/kagglesdk 或在 Active Events 手动停止'
+    elif reason == 'missing_session_id':
+        detail = '未能解析该任务的 kernel_session_id，请在 Active Events 手动停止'
+    else:
+        detail = f"cancel_kernel_session 未能完成（{native_cancel_res.get('error') or reason}），请在 Active Events 核对"
+    prefix = (graceful_error + '；') if graceful_error else ''
+    raise Attention(f'{prefix}{detail}；未停止其他 Notebook。')

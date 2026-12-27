@@ -10,11 +10,10 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def _replica_python(config):
-    replica_root = Path(config.get('colab_replica_root', str(ROOT.parent / 'colab-replica'))).resolve()
-    venv_py = replica_root / '.venv/Scripts/python.exe'
-    if venv_py.is_file():
-        return str(venv_py), replica_root
-    return sys.executable, replica_root
+    from compute import colab as _colab
+
+    venv_py, replica_root = _colab._replica_venv_python(config, root=ROOT)
+    return (venv_py or sys.executable), replica_root
 
 
 def deploy_colab_webapp(config, identity, row, spec, emit, cancel, *, command_fn=None):
@@ -28,11 +27,16 @@ def deploy_colab_webapp(config, identity, row, spec, emit, cancel, *, command_fn
 
     from compute import colab as _colab
     c_opts = _colab.colab_settings(config)
+    account = (
+        (row or {}).get('colab_account')
+        or config.get('colab_a100_account')
+        or config.get('colab_account')
+    )
     atomic_json(
         control_path,
         {
             'replica_root': str(replica_root),
-            'account': row.get('colab_account') or config.get('colab_a100_account') or config.get('colab_account'),
+            'account': account,
             'deployment_id': f"{spec['provider']}:{spec['id']}",
             'remote_root': f"/content/{spec['slug']}",
             'worker_script': str((ROOT / spec['worker_script']).resolve()),
@@ -51,6 +55,7 @@ def deploy_colab_webapp(config, identity, row, spec, emit, cancel, *, command_fn
     res = json.loads(result_path.read_text(encoding='utf8'))
     ui_url = res['ui_url']
     acc_label = res.get('accelerator') or 'GPU'
+    resolved_account = res.get('colab_account') or res.get('account') or account
     return {
         'ui_url': ui_url,
         'bridge_base': ui_url,
@@ -60,6 +65,7 @@ def deploy_colab_webapp(config, identity, row, spec, emit, cancel, *, command_fn
         'colab_endpoint': res.get('endpoint'),
         'colab_runtime_id': res.get('runtime_id'),
         'colab_accelerator': res.get('accelerator'),
+        'colab_account': resolved_account,
         'colab_deployment_id': f"{spec['provider']}:{spec['id']}",
         'remote_root': f"/content/{spec['slug']}",
     }
@@ -74,11 +80,17 @@ def stop_colab_webapp(config, service, emit, cancel, *, command_fn=None):
     result_path = ctrl_dir / f"{service.get('id', 'svc')}.result.json"
     result_path.unlink(missing_ok=True)
 
+    account = (
+        (service or {}).get('colab_account')
+        or (service or {}).get('account')
+        or config.get('colab_a100_account')
+        or config.get('colab_account')
+    )
     atomic_json(
         control_path,
         {
             'replica_root': str(replica_root),
-            'account': config.get('colab_a100_account') or config.get('colab_account'),
+            'account': account,
             'deployment_id': service.get('colab_deployment_id') or 'colab-a100:colab-h3-comfy',
             'runtime_id': service.get('colab_runtime_id'),
             'result_file': str(result_path),

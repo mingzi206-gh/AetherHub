@@ -349,31 +349,32 @@ class CloudTaskTokenInjectionAndArtifactPullTests(unittest.TestCase):
                 colab_registry=fake_reg,
                 colab_io_fn=fake_colab_io,
             )
-            sub = mgr.submit_task(target='colab', command='run', artifact_dir='/content/out', local_pull_dir=str(dest))
-            tid = sub['task']['task_id']
+            with mock.patch.dict(os.environ, {'AETHERHUB_ARTIFACT_EXPORT_ROOTS': str(dest)}):
+                sub = mgr.submit_task(target='colab', command='run', artifact_dir='/content/out', local_pull_dir=str(dest))
+                tid = sub['task']['task_id']
 
-            # First pull downloads S01.mp4 and ignores ../evil.mp4
-            p1 = mgr.pull_artifacts(tid)
-            self.assertTrue(p1['ok'])
-            self.assertEqual(p1['pulled_now_count'], 1)
-            self.assertEqual(p1['skipped_existing'], 0)
-            self.assertTrue((dest / 'S01.mp4').is_file())
-            self.assertFalse((root / 'evil.mp4').exists())
+                # First pull downloads S01.mp4 and ignores ../evil.mp4
+                p1 = mgr.pull_artifacts(tid)
+                self.assertTrue(p1['ok'])
+                self.assertEqual(p1['pulled_now_count'], 1)
+                self.assertEqual(p1['skipped_existing'], 0)
+                self.assertTrue((dest / 'S01.mp4').is_file())
+                self.assertFalse((root / 'evil.mp4').exists())
 
-            # Second pull with no new artifacts skips S01.mp4 completely
-            p2 = mgr.pull_artifacts(tid)
-            self.assertEqual(p2['pulled_now_count'], 0)
-            self.assertEqual(p2['skipped_existing'], 1)
+                # Second pull with no new artifacts skips S01.mp4 completely
+                p2 = mgr.pull_artifacts(tid)
+                self.assertEqual(p2['pulled_now_count'], 0)
+                self.assertEqual(p2['skipped_existing'], 1)
 
-            # New artifact S02.mp4 finishes -> pulls ONLY S02.mp4 incrementally!
-            remote_artifacts.append(
-                {'rel_path': 'S02.mp4', 'remote_path': '/content/out/S02.mp4', 'size_bytes': 10, 'ready': True}
-            )
-            p3 = mgr.pull_artifacts(tid)
-            self.assertEqual(p3['pulled_now_count'], 1)
-            self.assertEqual(p3['skipped_existing'], 1)
-            self.assertEqual(p3['total_pulled'], 2)
-            self.assertEqual(fetched_calls, ['/content/out/S01.mp4', '/content/out/S02.mp4'])
+                # New artifact S02.mp4 finishes -> pulls ONLY S02.mp4 incrementally!
+                remote_artifacts.append(
+                    {'rel_path': 'S02.mp4', 'remote_path': '/content/out/S02.mp4', 'size_bytes': 10, 'ready': True}
+                )
+                p3 = mgr.pull_artifacts(tid)
+                self.assertEqual(p3['pulled_now_count'], 1)
+                self.assertEqual(p3['skipped_existing'], 1)
+                self.assertEqual(p3['total_pulled'], 2)
+                self.assertEqual(fetched_calls, ['/content/out/S01.mp4', '/content/out/S02.mp4'])
 
 
 if __name__ == '__main__':

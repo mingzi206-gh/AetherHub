@@ -941,6 +941,17 @@ def _select_download_proxy(url):
     return requests.utils.select_proxy(url, system_proxies())
 
 
+def _radeon_remote_processes_for_engine(engine_id):
+    eng = str(engine_id or 'llama.cpp').strip().lower()
+    if eng == 'llama.cpp':
+        return [['server.pid', 'runtime/llama-server'], ['worker.pid', 'radeon-amd-worker.py']]
+    if eng == 'strata':
+        return [['server.pid', 'runtime/terminal/serve/server.py'], ['worker.pid', 'radeon-amd-worker.py']]
+    if eng == 'vllm':
+        return [['server.pid', 'module:vllm.entrypoints.openai.api_server'], ['worker.pid', 'radeon-amd-worker.py']]
+    return [['server.pid', 'radeon-amd-worker.py'], ['worker.pid', 'radeon-amd-worker.py']]
+
+
 def prepare_radeon_language(
     config,
     emit,
@@ -1154,7 +1165,7 @@ result = {'submitted': True, 'reused_worker': active}
         'remote_root': remote_root,
         'remote_script': bridge_spec['remote_script'],
         'slug': remote_name,
-        'remote_processes': [['server.pid', 'runtime/llama-server' if engine_id == 'llama.cpp' else 'radeon-amd-worker.py']],
+        'remote_processes': _radeon_remote_processes_for_engine(engine_id),
         'local_process': {
             'pid_file': bridge_info['bridge_pid_file'],
             'script': str(ROOT / 'compute/radeon_webapp_bridge.py'),
@@ -1664,10 +1675,19 @@ def stop_radeon_service(config, record, emit, cancel, *, radeon_notebook_fn=None
             raise Attention('该服务未登记有效部署目录。')
         gateway.remote = remote
         gateway.relative = remote.removeprefix('/workspace/')
-    processes = record.get('remote_processes', [('server.pid', 'runtime/llama-server')])
+    connection = {}
+    if record.get('connection_file'):
+        try:
+            connection = json.loads(Path(record['connection_file']).read_text(encoding='utf8'))
+        except (OSError, ValueError):
+            connection = {}
+    processes = (
+        record.get('remote_processes')
+        or connection.get('remote_processes')
+        or _radeon_remote_processes_for_engine(connection.get('engine') or record.get('engine') or 'llama.cpp')
+    )
     port = record.get('remote_port')
-    if port is None and record.get('connection_file'):
-        connection = json.loads(Path(record['connection_file']).read_text(encoding='utf8'))
+    if port is None and connection:
         port = connection.get('remote_port', 18081 if record['kind'] == 'language' else None)
     try:
         result = gateway.run(stop_code_fn(gateway.remote, record['kind'], processes, port), timeout=55)

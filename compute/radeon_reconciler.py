@@ -294,7 +294,7 @@ class RadeonReconciler:
         blocks_fn = getattr(self.manager, 'blocks', None)
         if callable(blocks_fn):
             try:
-                if blocks_fn({'radeon', 'global'}):
+                if blocks_fn({'radeon'}):
                     return True
             except Exception:
                 return True

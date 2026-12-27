@@ -40,12 +40,16 @@ def gpu_list():
 def owned_process():
     path = ROOT / "server.pid"
     if path.exists():
-        pid = int(path.read_text())
+        raw_pid = path.read_text().strip()
+        if not raw_pid.isdigit():
+            return None
+        pid = int(raw_pid)
         proc = Path("/proc") / str(pid) / "cmdline"
         if proc.exists():
             args = proc.read_bytes().split(b"\0")
             if (
                 str(ROOT / "runtime/bin/ollama").encode() in args
+                or str(ROOT / "runtime/llama-server").encode() in args
                 or str(ROOT / "source/ComfyUI/main.py").encode() in args
             ):
                 return pid

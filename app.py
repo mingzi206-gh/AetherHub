@@ -1,15 +1,20 @@
 """Loopback-only AetherHub v2 API, real-time SSE stream, and unified OpenAI /v1 gateway."""
 import asyncio
 import hashlib
+import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
+import socket
+import ssl
 import sys
 import time
 from urllib.parse import urlsplit
+import warnings
 
-from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector, web
 
 from bootstrap import configuration
 import aetherhub_paths
@@ -18,7 +23,7 @@ from compute import local as compute_local
 from compute import radeon_apps as compute_radeon_apps
 from compute.auth_concierge import AuthConciergeManager
 from compute.bridge_manager import BridgeManager, get_active_bridge_manager, set_active_bridge_manager
-from compute.cloud_tasks import CloudTaskManager
+from compute.cloud_tasks import ACTIVE_STAGES as CLOUD_TASK_ACTIVE_STAGES, CloudTaskManager
 from compute.colab_runtimes import ColabRuntimeRegistry
 from compute.radeon_reconciler import RadeonReconciler
 import compute_status
@@ -34,13 +39,19 @@ from routes import AppContext, register_all_routes
 import runtime_versions
 import verify as verifier
 
+log = logging.getLogger('aetherhub.app')
+
 ROOT = Path(__file__).resolve().parent
-HTTP_CLIENT_KEY = web.AppKey('http', ClientSession)
+HTTP_LOCAL_CLIENT_KEY = web.AppKey('http_local', ClientSession)
+HTTP_REMOTE_CLIENT_KEY = web.AppKey('http_remote', ClientSession)
+HTTP_CLIENT_KEY = HTTP_LOCAL_CLIENT_KEY
+REFRESH_ONCE_KEY = web.AppKey('refresh_once', object)
 BRIDGE_MANAGER_KEY = web.AppKey('bridge_manager', BridgeManager)
 RECONCILER_KEY = web.AppKey('reconciler', RadeonReconciler)
 COLAB_REGISTRY_KEY = web.AppKey('colab_registry', ColabRuntimeRegistry)
 CLOUD_TASKS_KEY = web.AppKey('cloud_tasks', CloudTaskManager)
 AUTH_CONCIERGE_KEY = web.AppKey('auth_concierge', AuthConciergeManager)
+_CLOUD_TASK_POLL_INTERVAL_SEC = 45.0
 
 
 def _save_config_file(manager, config):
@@ -50,8 +61,101 @@ def _save_config_file(manager, config):
 
 
 def _is_loopback_host(host: str) -> bool:
-    h = str(host or '').strip().lower()
-    return h in {'127.0.0.1', 'localhost', '::1', ''}
+    h = str(host or '').strip().lower().strip('[]')
+    if h in {'127.0.0.1', 'localhost', 'localhost.localdomain', '::1', ''}:
+        return True
+    if h.endswith('.localhost'):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _configure_keepalive_socket(sock):
+    raw = getattr(sock, '_sock', sock)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except (OSError, AttributeError):
+        pass
+    if sys.platform == 'win32' and hasattr(socket, 'SIO_KEEPALIVE_VALS') and hasattr(raw, 'ioctl'):
+        try:
+            raw.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 30000, 10000))
+        except (OSError, AttributeError):
+            pass
+    else:
+        for opt_name, val in (('TCP_KEEPIDLE', 30), ('TCP_KEEPALIVE', 30), ('TCP_KEEPINTVL', 10), ('TCP_KEEPCNT', 3)):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                try:
+                    raw.setsockopt(socket.IPPROTO_TCP, opt, val)
+                except (OSError, AttributeError):
+                    pass
+    return sock
+
+
+def _keepalive_socket_factory(addr_info):
+    family, sock_type, proto, *_ = addr_info
+    sock = socket.socket(family=family, type=sock_type, proto=proto)
+    return _configure_keepalive_socket(sock)
+
+
+class _KeepaliveTCPConnector(TCPConnector):
+    """TCPConnector ensuring OS-level SO_KEEPALIVE so half-open sockets fail fast after sleep/network changes."""
+
+    async def _wrap_create_connection(self, *args, **kwargs):
+        transport, proto = await super()._wrap_create_connection(*args, **kwargs)
+        if getattr(self, '_socket_factory', None) is None:
+            sock = transport.get_extra_info('socket')
+            if sock is not None:
+                _configure_keepalive_socket(sock)
+        return transport, proto
+
+
+def _resolve_custom_ca_bundle() -> str | None:
+    for env_key in ('SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE'):
+        raw = os.environ.get(env_key, '').strip()
+        if raw and Path(raw).is_file():
+            return raw
+    return None
+
+
+def _build_http_client(*, remote: bool) -> ClientSession:
+    """Create loopback-direct or proxy/CA-aware aiohttp ClientSession with TCP SO_KEEPALIVE."""
+    connector_kwargs: dict = {'enable_cleanup_closed': True}
+    if remote:
+        ca_bundle = _resolve_custom_ca_bundle()
+        if ca_bundle:
+            try:
+                connector_kwargs['ssl'] = ssl.create_default_context(cafile=ca_bundle)
+            except (OSError, ssl.SSLError) as exc:
+                log.warning('Failed to load custom CA bundle %s: %s', ca_bundle, exc)
+    with warnings.catch_warnings():
+        warnings.filterwarnings('ignore', message='enable_cleanup_closed ignored.*', category=DeprecationWarning)
+        try:
+            connector = _KeepaliveTCPConnector(socket_factory=_keepalive_socket_factory, **connector_kwargs)
+        except TypeError:
+            connector = _KeepaliveTCPConnector(**connector_kwargs)
+    return ClientSession(
+        connector=connector,
+        trust_env=bool(remote),
+        timeout=ClientTimeout(total=None, sock_connect=10, sock_read=300),
+    )
+
+
+def http_client_for_url(app: web.Application, url: str) -> ClientSession:
+    """Select the direct loopback ClientSession or the proxy/CA-aware remote ClientSession by target host."""
+    try:
+        host = (urlsplit(str(url or '')).hostname or '').strip().lower()
+    except ValueError:
+        host = ''
+    if _is_loopback_host(host):
+        if HTTP_LOCAL_CLIENT_KEY in app:
+            return app[HTTP_LOCAL_CLIENT_KEY]
+        return app[HTTP_CLIENT_KEY]
+    if HTTP_REMOTE_CLIENT_KEY in app:
+        return app[HTTP_REMOTE_CLIENT_KEY]
+    return app[HTTP_CLIENT_KEY]
 
 
 def _resolve_admin_token(config, root: Path) -> str:
@@ -253,7 +357,12 @@ def create_app(config=None, jobs=None):
         compute.invalidate()
         broadcast('state')
 
-    auth_concierge = AuthConciergeManager(config, root=manager.root, on_authenticated=_on_concierge_auth)
+    auth_concierge = AuthConciergeManager(
+        config,
+        root=manager.root,
+        on_authenticated=_on_concierge_auth,
+        status_provider=lambda: {'platforms': compute.platforms.copy()},
+    )
     app[COLAB_REGISTRY_KEY] = colab_registry
     app[CLOUD_TASKS_KEY] = cloud_tasks
     app[AUTH_CONCIERGE_KEY] = auth_concierge
@@ -265,64 +374,148 @@ def create_app(config=None, jobs=None):
             local_cache['checked_at'] = time.monotonic()
         return local_cache['snapshot']
 
-    async def refresh_loop(app):
+    cloud_task_poll_state: dict[str, float | None] = {'last_mono': None}
+
+    async def run_refresh_once(*, now_mono: float | None = None):
         loop = asyncio.get_running_loop()
-        while True:
+        ts_mono = float(time.monotonic() if now_mono is None else now_mono)
+
+        try:
+            if delivery.sync_from_disk():
+                broadcast('release')
+        except Exception as exc:
+            log.warning('refresh_loop delivery.sync_from_disk failed: %s', exc)
+
+        services_snap = {}
+        try:
+            services_snap = delivery.services_snapshot()
+        except Exception as exc:
+            log.warning('refresh_loop delivery.services_snapshot failed: %s', exc)
+
+        if not probe_state['paused']:
+            probed_services = None
             try:
-                if delivery.sync_from_disk():
-                    broadcast('release')
-            except Exception:
-                pass
-            if not probe_state['paused']:
+                services = await asyncio.to_thread(providers.probe, config)
+                for sid, info in list(services.items()):
+                    if not isinstance(info, dict):
+                        continue
+                    if info.get('ready'):
+                        failure_counts[sid] = 0
+                        info['consecutive_failures'] = 0
+                        info['unreachable'] = False
+                    else:
+                        count = failure_counts.get(sid, 0) + 1
+                        failure_counts[sid] = count
+                        info['consecutive_failures'] = count
+                        info['unreachable'] = count >= 2 or info.get('status_code') in {502, 530}
+                for stale_sid in list(failure_counts.keys()):
+                    if stale_sid not in services:
+                        failure_counts.pop(stale_sid, None)
+                probed_services = services
+            except Exception as exc:
+                health['checking'] = False
+                log.warning('refresh_loop providers.probe failed: %s', exc)
+
+            if probed_services is not None:
                 try:
-                    services = await asyncio.to_thread(providers.probe, config)
-                    for sid, info in list(services.items()):
-                        if not isinstance(info, dict):
-                            continue
-                        if info.get('ready'):
-                            failure_counts[sid] = 0
-                            info['consecutive_failures'] = 0
-                            info['unreachable'] = False
-                        else:
-                            count = failure_counts.get(sid, 0) + 1
-                            failure_counts[sid] = count
-                            info['consecutive_failures'] = count
-                            info['unreachable'] = count >= 2 or info.get('status_code') in {502, 530}
-                    for stale_sid in list(failure_counts.keys()):
-                        if stale_sid not in services:
-                            failure_counts.pop(stale_sid, None)
-                    services_snap = delivery.services_snapshot()
                     await loop.run_in_executor(
                         reconciler.executor,
                         reconciler.tick,
                         services_snap,
-                        services,
+                        probed_services,
                     )
-                    health.update(services=services, checked_at=time.time(), checking=False, paused=False)
-                    await asyncio.to_thread(guardian.tick, health_services=services)
-                    await asyncio.to_thread(
-                        compute_colab.ping_paid_colab_keepalive,
-                        config,
-                        services_snap,
-                        metrics_snapshot=metrics.snapshot(),
-                        health_services=services,
-                        delivery=delivery,
-                    )
-                    await asyncio.to_thread(
-                        colab_registry.tick_leases,
-                        active_task_endpoints=cloud_tasks.active_colab_endpoints(),
-                    )
-                    await refresh_local(force=False)
+                except Exception as exc:
+                    log.warning('refresh_loop reconciler.tick failed: %s', exc)
+
+                health.update(services=probed_services, checked_at=time.time(), checking=False, paused=False)
+
+            current_health_services = probed_services if probed_services is not None else (health.get('services') or {})
+            try:
+                await asyncio.to_thread(guardian.tick, health_services=current_health_services)
+            except Exception as exc:
+                log.warning('refresh_loop guardian.tick failed: %s', exc)
+
+            try:
+                await refresh_local(force=False)
+            except Exception as exc:
+                log.warning('refresh_loop refresh_local failed: %s', exc)
+
+            if probed_services is not None:
+                try:
                     broadcast('health')
                 except Exception:
-                    health['checking'] = False
-            else:
-                health.update(checking=False, paused=True)
+                    pass
+        else:
+            health.update(checking=False, paused=True)
+
+        # Throttled background cloud task poll (~45s): always runs even when status probes are paused,
+        # so finished Colab background tasks transition to terminal state and release paid leases.
+        try:
+            last_poll = cloud_task_poll_state['last_mono']
+            if last_poll is None or (ts_mono - last_poll) >= _CLOUD_TASK_POLL_INTERVAL_SEC:
+                tasks_list = await asyncio.to_thread(cloud_tasks.list_tasks, limit=50)
+                active_tids = [
+                    str(t['task_id'])
+                    for t in (tasks_list or [])
+                    if isinstance(t, dict) and t.get('task_id') and t.get('stage') in CLOUD_TASK_ACTIVE_STAGES
+                ]
+                if active_tids:
+                    cloud_task_poll_state['last_mono'] = ts_mono
+                    any_terminal = False
+                    for tid in active_tids:
+                        try:
+                            polled = await asyncio.to_thread(cloud_tasks.poll_task, tid, tail_lines=1)
+                            stage_after = (
+                                (polled.get('task') or {}).get('stage')
+                                if isinstance(polled, dict)
+                                else None
+                            )
+                            if stage_after and stage_after not in CLOUD_TASK_ACTIVE_STAGES:
+                                any_terminal = True
+                        except Exception as exc:
+                            log.warning('refresh_loop cloud_tasks.poll_task(%s) failed: %s', tid, exc)
+                    if any_terminal:
+                        try:
+                            broadcast('state')
+                        except Exception:
+                            pass
+        except Exception as exc:
+            log.warning('refresh_loop cloud_tasks background poll failed: %s', exc)
+
+        # Paid Colab safety valve & keepalive: isolated and ALWAYS runs even when probes are paused.
+        try:
+            await asyncio.to_thread(
+                compute_colab.ping_paid_colab_keepalive,
+                config,
+                services_snap,
+                metrics_snapshot=metrics.snapshot(),
+                health_services=health.get('services') or {},
+                delivery=delivery,
+            )
+        except Exception as exc:
+            log.warning('refresh_loop ping_paid_colab_keepalive failed: %s', exc)
+
+        # Colab warm-lease dead-man's switch: isolated and ALWAYS runs even when probes are paused.
+        try:
+            active_endpoints = await asyncio.to_thread(cloud_tasks.active_colab_endpoints)
+            await asyncio.to_thread(
+                colab_registry.tick_leases,
+                active_task_endpoints=active_endpoints,
+            )
+        except Exception as exc:
+            log.warning('refresh_loop colab_registry.tick_leases failed: %s', exc)
+
+    app[REFRESH_ONCE_KEY] = run_refresh_once
+
+    async def refresh_loop(app):
+        while True:
+            await run_refresh_once()
             await asyncio.sleep(8)
 
     async def lifecycle(app):
         loop_ref['loop'] = asyncio.get_running_loop()
-        app[HTTP_CLIENT_KEY] = ClientSession(timeout=ClientTimeout(total=None, sock_connect=10, sock_read=300))
+        app[HTTP_LOCAL_CLIENT_KEY] = _build_http_client(remote=False)
+        app[HTTP_REMOTE_CLIENT_KEY] = _build_http_client(remote=True)
         await asyncio.to_thread(bridge_mgr.cleanup_stale_pid_files)
         bridge_mgr.start()
         set_active_bridge_manager(bridge_mgr)
@@ -337,7 +530,10 @@ def create_app(config=None, jobs=None):
         await asyncio.gather(task, return_exceptions=True)
         await compute.close()
         auth_concierge.shutdown()
-        await app[HTTP_CLIENT_KEY].close()
+        for client_key in (HTTP_LOCAL_CLIENT_KEY, HTTP_REMOTE_CLIENT_KEY):
+            sess = app.get(client_key)
+            if sess is not None and not sess.closed:
+                await sess.close()
         reconciler.shutdown(wait=False)
         if get_active_bridge_manager() is bridge_mgr:
             set_active_bridge_manager(None)
@@ -460,6 +656,7 @@ def create_app(config=None, jobs=None):
         cloud_tasks=cloud_tasks,
         auth_concierge=auth_concierge,
     )
+    ctx.http_client_for_url = http_client_for_url
     register_all_routes(app, ctx)
 
     async def favicon_svg(request):

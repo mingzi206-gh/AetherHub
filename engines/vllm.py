@@ -211,6 +211,19 @@ def main():
                 args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
             )
         (ROOT / 'server.pid').write_text(str(process.pid), encoding='utf8')
+        (ROOT / 'server.meta.json').write_text(
+            json.dumps(
+                {
+                    'pid': process.pid,
+                    'engine': 'vllm',
+                    'module': 'vllm.entrypoints.openai.api_server',
+                    'port': port,
+                    'model': cfg['alias'],
+                },
+                ensure_ascii=False,
+            ),
+            encoding='utf8',
+        )
 
         base = f'http://127.0.0.1:{port}'
         for _ in range(360):

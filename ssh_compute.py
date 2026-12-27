@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+import textwrap
+import threading
 import time
 import zipfile
 
@@ -38,13 +40,11 @@ def command(alias):
     ]
 
 
-def remote(alias, code, timeout=25):
-    import textwrap
-
+def remote_raw(alias, code, timeout=25):
     try:
         child = subprocess.run(
             [*command(alias), "python3 -"],
-            input=textwrap.dedent(code).encode(),
+            input=textwrap.dedent(code).encode("utf8"),
             capture_output=True,
             timeout=timeout,
             creationflags=FLAGS,
@@ -55,7 +55,199 @@ def remote(alias, code, timeout=25):
         if child.returncode == 255:
             raise Attention("SSH 登录失败。请先在终端用 ssh 登录同一主机，确认主机指纹并配置密钥登录。")
         raise Attention("远端操作失败，请检查 Linux、Python 3.11+、NVIDIA 驱动及主目录写权限。")
-    return json.loads(child.stdout.decode().strip())
+    return child.stdout.decode("utf8", errors="replace")
+
+
+def remote(alias, code, timeout=25):
+    raw = remote_raw(alias, code, timeout=timeout).strip()
+    if not raw:
+        raise Attention("远端 SSH 命令未返回预期的 JSON 输出。")
+    try:
+        return json.loads(raw)
+    except ValueError:
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if lines:
+            try:
+                return json.loads(lines[-1])
+            except ValueError:
+                pass
+        raise Attention(f"远端 SSH 返回格式异常（非有效 JSON）：{raw[:180]}")
+
+
+def stream_remote_file(
+    alias,
+    remote_path,
+    local_dest,
+    *,
+    allowed_root=None,
+    timeout=600,
+    chunk_size=1024 * 1024,
+):
+    """Stream a remote regular file over SSH stdout directly to local_dest via atomic .part -> replace.
+
+    Verifies remote symlink rejection and realpath containment inside allowed_root before reading.
+    """
+    remote_path_str = str(remote_path or "").strip()
+    if not remote_path_str or "\x00" in remote_path_str:
+        raise Attention("无效的远端文件路径。")
+    allowed_root_str = str(allowed_root or "").strip()
+    if "\x00" in allowed_root_str:
+        raise Attention("无效的远端产物根目录。")
+
+    dest_path = Path(local_dest)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest_path.with_name(dest_path.name + ".part")
+
+    remote_script = (
+        f"REMOTE_PATH = {repr(remote_path_str)}\n"
+        f"ALLOWED_ROOT = {repr(allowed_root_str)}\n"
+        f"CHUNK_SIZE = {max(4096, int(chunk_size or 1024 * 1024))}\n"
+        + textwrap.dedent(
+            """\
+            import os, pathlib, stat, sys
+            remote_p = pathlib.Path(REMOTE_PATH).expanduser()
+            if remote_p.is_symlink():
+                sys.stderr.write("symlink_rejected\\n")
+                raise SystemExit(21)
+            real_target = pathlib.Path(os.path.realpath(str(remote_p)))
+            if ALLOWED_ROOT:
+                root_p = pathlib.Path(ALLOWED_ROOT).expanduser()
+                if root_p.is_symlink():
+                    sys.stderr.write("symlink_rejected\\n")
+                    raise SystemExit(21)
+                real_root = pathlib.Path(os.path.realpath(str(root_p)))
+                try:
+                    rel = real_target.relative_to(real_root)
+                except ValueError:
+                    sys.stderr.write("outside_artifact_dir\\n")
+                    raise SystemExit(22)
+                if not rel.parts:
+                    sys.stderr.write("outside_artifact_dir\\n")
+                    raise SystemExit(22)
+                cur = remote_p
+                while True:
+                    if cur.is_symlink():
+                        sys.stderr.write("symlink_rejected\\n")
+                        raise SystemExit(21)
+                    if cur == cur.parent or os.path.realpath(str(cur)) == str(real_root):
+                        break
+                    cur = cur.parent
+            try:
+                st = os.lstat(str(real_target))
+            except OSError:
+                sys.stderr.write("file_not_found\\n")
+                raise SystemExit(24)
+            if stat.S_ISLNK(st.st_mode):
+                sys.stderr.write("symlink_rejected\\n")
+                raise SystemExit(21)
+            if not stat.S_ISREG(st.st_mode):
+                sys.stderr.write("not_regular_file\\n")
+                raise SystemExit(23)
+            out = sys.stdout.buffer
+            with open(str(real_target), "rb") as fh:
+                while True:
+                    buf = fh.read(CHUNK_SIZE)
+                    if not buf:
+                        break
+                    out.write(buf)
+            out.flush()
+            """
+        )
+    )
+
+    try:
+        proc = subprocess.Popen(
+            [*command(alias), "python3 -"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=FLAGS,
+        )
+    except OSError as error:
+        raise Attention("SSH 未安装或启动失败，请检查主机和网络。") from error
+
+    timed_out = threading.Event()
+    stderr_buf = bytearray()
+
+    def _drain_stderr():
+        assert proc.stderr is not None
+        try:
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                if len(stderr_buf) < 65536:
+                    stderr_buf.extend(chunk[: max(0, 65536 - len(stderr_buf))])
+        except Exception:
+            pass
+
+    def _on_timeout():
+        timed_out.set()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+    timer = threading.Timer(max(1.0, float(timeout or 600)), _on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    written = 0
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        try:
+            proc.stdin.write(remote_script.encode("utf8"))
+            proc.stdin.close()
+        except OSError:
+            pass
+        read_size = max(4096, int(chunk_size or 1024 * 1024))
+        with part_path.open("wb") as out_fh:
+            while True:
+                chunk = proc.stdout.read(read_size)
+                if not chunk:
+                    break
+                out_fh.write(chunk)
+                written += len(chunk)
+        rc = proc.wait(timeout=15)
+        stderr_thread.join(timeout=5)
+        if timed_out.is_set():
+            raise Attention(f"SSH 产物拉取超时（>{timeout}s）：{remote_path_str}")
+        if rc != 0:
+            err_text = stderr_buf.decode("utf8", errors="replace").strip()
+            if rc == 255:
+                raise Attention("SSH 登录失败。请先在终端用 ssh 登录同一主机，确认主机指纹并配置密钥登录。")
+            if rc == 21 or "symlink_rejected" in err_text:
+                raise Attention(f"拒绝拉取远端软链接产物：{remote_path_str}")
+            if rc == 22 or "outside_artifact_dir" in err_text:
+                raise Attention(f"拒绝拉取越出任务产物目录的远端文件：{remote_path_str}")
+            if rc == 23 or "not_regular_file" in err_text:
+                raise Attention(f"远端产物不是普通文件：{remote_path_str}")
+            if rc == 24 or "file_not_found" in err_text:
+                raise Attention(f"远端产物不存在：{remote_path_str}")
+            raise Attention(f"SSH 产物拉取失败（exit {rc}）：{err_text[:180] or remote_path_str}")
+        part_path.replace(dest_path)
+        return written
+    except BaseException:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    finally:
+        timer.cancel()
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 def inspect(alias):

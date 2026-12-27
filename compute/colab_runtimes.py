@@ -28,11 +28,50 @@ ESTIMATED_CCU_PER_HOUR: dict[str, float] = {
     'CPU': 0.1,
 }
 HIGH_BURN_ACCELS = frozenset({'G4', 'H100', 'A100', 'L4', 'V100'})
+DEFAULT_PAID_HARD_TTL_MINUTES = 120.0
 CHURN_WINDOW_SEC = 1800.0        # 30-minute sliding window for anti-churn detection
 CHURN_ELEVATED_COUNT = 2         # 2 assign/unassign events in 30m -> warn & prefer warm reuse
 CHURN_COOLDOWN_COUNT = 3         # >=3 events in 30m -> Colab T4-jail risk, trigger cooldown
 CHURN_COOLDOWN_SEC = 1500.0      # 25-minute cooldown before allowing fresh churn on same account
 CHURN_RETENTION_SEC = 7200.0     # Keep 2 hours of churn history in ledger
+
+
+def _is_paid_colab_accelerator(accel: str | None) -> bool:
+    """Return True for paid/high-burn Colab accelerators (everything except free T4 / CPU)."""
+    name = str(accel or '').strip().upper()
+    if not name or name in {'T4', 'CPU', 'NONE'}:
+        return False
+    return True
+
+
+def _is_remote_gone_response(res: dict | None) -> bool:
+    """Return True when a remote unassign/keepalive response indicates the runtime no longer exists."""
+    if not isinstance(res, dict):
+        return False
+    if res.get('gone') is True:
+        return True
+    status = res.get('status') if res.get('status') is not None else res.get('status_code')
+    if status == 404:
+        return True
+    reason_text = str(res.get('reason') or res.get('error') or '').strip().lower()
+    if any(
+        tok in reason_text
+        for tok in (
+            '404',
+            'not_found',
+            'not found',
+            'gone',
+            'already_released',
+            'already released',
+            'no_endpoint',
+            'no assignment',
+            'does not exist',
+        )
+    ):
+        return True
+    if res.get('ok') is True and res.get('released') is False and not reason_text:
+        return True
+    return False
 
 
 def _chmod_private(path: Path) -> None:
@@ -147,7 +186,28 @@ with sess:
             cli.unassign(endpoint)
             print(json.dumps({'ok': True, 'released': True, 'account': account, 'endpoint': endpoint}))
         except Exception as exc:
-            print(json.dumps({'ok': False, 'released': False, 'account': account, 'endpoint': endpoint, 'reason': type(exc).__name__}))
+            status = getattr(exc, 'status_code', None) or getattr(exc, 'status', None)
+            resp = getattr(exc, 'response', None)
+            if status is None and resp is not None:
+                status = getattr(resp, 'status_code', None)
+            msg = str(exc or '').lower()
+            is_gone = (status == 404) or ('404' in msg) or ('not found' in msg) or ('no assignment' in msg) or ('does not exist' in msg)
+            if not is_gone:
+                try:
+                    live_eps = {str(getattr(a, 'endpoint', '') or '').strip() for a in cli.list_assignments()}
+                    if endpoint not in live_eps:
+                        is_gone = True
+                except Exception:
+                    pass
+            print(json.dumps({
+                'ok': bool(is_gone),
+                'released': False,
+                'gone': bool(is_gone),
+                'status': status,
+                'account': account,
+                'endpoint': endpoint,
+                'reason': 'already_gone' if is_gone else type(exc).__name__,
+            }))
     elif action == 'keepalive':
         url = f'https://colab.research.google.com/tun/m/{endpoint}/keep-alive/?authuser=0'
         try:
@@ -528,6 +588,8 @@ class ColabRuntimeRegistry:
         reserve_min = max(0.0, min(float(reserve_minutes or 0.0), 720.0))
         ep = rt['endpoint']
         acc = rt['account']
+        accel_upper = str(rt.get('accelerator') or 'GPU').upper()
+        is_paid_card = _is_paid_colab_accelerator(accel_upper)
 
         with self._lock:
             existing = self._leases.get(ep) or {}
@@ -538,6 +600,9 @@ class ColabRuntimeRegistry:
                 hard_ttl_at = (now + hard_min * 60.0) if hard_min > 0 else 0.0
             else:
                 hard_ttl_at = float(existing.get('hard_ttl_at') or 0.0)
+                if hard_ttl_at <= 0.0 and is_paid_card:
+                    default_hard = min(720.0, max(DEFAULT_PAID_HARD_TTL_MINUTES, reserve_min))
+                    hard_ttl_at = now + default_hard * 60.0
             lease_policy = 'sliding_warm' if (sliding_idle_minutes is not None or hard_ttl_at > 0) else str(existing.get('lease_policy') or 'standard')
             lease = {
                 'account': acc,
@@ -606,6 +671,34 @@ class ColabRuntimeRegistry:
             self._save_store_locked()
             return self._format_lease(lease, now)
 
+    def _prune_dead_lease(self, ep: str, account: str = '', accel: str = 'GPU') -> bool:
+        """Atomically remove a locally tracked lease whose remote runtime is already gone."""
+        with self._lock:
+            removed = self._leases.pop(ep, None) is not None
+            self._last_keepalive_ts.pop(ep, None)
+            self._scan_cache = None
+            if removed:
+                self._save_store_locked()
+                self._record_alert_locked(
+                    'colab_runtime_gone',
+                    f'远端 Colab {accel} 运行时（{ep}）已消失或被回收，已自动清理本地失效租约。',
+                    account=account,
+                    endpoint=ep,
+                    accelerator=accel,
+                    reason='already_gone',
+                )
+        if removed:
+            if self.delivery is not None:
+                ep_to_sid, _ = self._managed_endpoint_map()
+                sid = ep_to_sid.get(ep)
+                if sid:
+                    try:
+                        self.delivery.dismiss_service(sid)
+                    except Exception:
+                        pass
+            self.broadcast('state')
+        return removed
+
     def unassign_runtime(
         self,
         *,
@@ -638,8 +731,9 @@ class ColabRuntimeRegistry:
 
         res = self._run_helper('unassign', {'account': target_acc, 'endpoint': target_ep})
         released = bool(res.get('released'))
+        already_gone = (not released) and _is_remote_gone_response(res)
 
-        # Clean up local lease & managed service entry if released
+        # Clean up local lease & managed service entry if released or confirmed gone remotely
         churn_info = None
         if released:
             churn_info = self.record_churn_event(target_acc, 'unassign', accel)
@@ -668,17 +762,37 @@ class ColabRuntimeRegistry:
                     except Exception:
                         pass
             self.broadcast('state')
+        elif already_gone:
+            self._prune_dead_lease(target_ep, target_acc, accel)
 
         return {
-            'ok': bool(res.get('ok')),
+            'ok': bool(res.get('ok')) or already_gone,
             'released': released,
+            'gone': already_gone or bool(res.get('gone')),
+            'pruned': already_gone,
             'account': target_acc,
             'account_label': _account_label(target_acc),
             'endpoint': target_ep,
             'accelerator': accel,
-            'reason': reason if released else (res.get('reason') or 'unassign_failed'),
+            'reason': reason if released else ('already_gone' if already_gone else (res.get('reason') or 'unassign_failed')),
             'churn': churn_info,
         }
+
+    def _safe_auto_unassign(self, *, account: str, endpoint: str, reason: str, action: str) -> dict:
+        """Execute auto-unassign for one lease without allowing an error to starve subsequent leases."""
+        try:
+            res = self.unassign_runtime(account=account, endpoint=endpoint, reason=reason)
+            return {'endpoint': endpoint, 'action': action, **res}
+        except Exception as exc:
+            return {
+                'endpoint': endpoint,
+                'account': account,
+                'action': 'auto_unassign_error',
+                'trigger': reason,
+                'ok': False,
+                'released': False,
+                'reason': type(exc).__name__,
+            }
 
     def tick_leases(
         self,
@@ -703,26 +817,40 @@ class ColabRuntimeRegistry:
             acc = lease.get('account', '')
             if not acc:
                 continue
+            accel = str(lease.get('accelerator') or 'GPU')
             auto_unassign = bool(lease.get('auto_unassign', True))
             hard_ttl_at = float(lease.get('hard_ttl_at') or 0.0)
 
             # Absolute dead-man's switch: hard TTL ALWAYS enforces teardown even if a remote job hung!
             if auto_unassign and hard_ttl_at > 0 and now >= hard_ttl_at:
-                res = self.unassign_runtime(account=acc, endpoint=ep, reason='hard_ttl_expired')
-                actions.append({'endpoint': ep, 'action': 'auto_unassign_hard_ttl_expired', **res})
+                actions.append(
+                    self._safe_auto_unassign(
+                        account=acc,
+                        endpoint=ep,
+                        reason='hard_ttl_expired',
+                        action='auto_unassign_hard_ttl_expired',
+                    )
+                )
                 continue
 
             if ep in active_set:
-                # Sliding warm lease: reset idle clock while a detached cloud task is actively running
-                self.touch_activity(ep)
                 last_ka = self._last_keepalive_ts.get(ep, 0.0)
                 if (now - last_ka) >= keepalive_interval_sec:
                     try:
                         ka = self._run_helper('keepalive', {'account': acc, 'endpoint': ep})
                         self._last_keepalive_ts[ep] = now
+                        if ka.get('gone'):
+                            self._prune_dead_lease(ep, acc, accel)
+                            actions.append({'endpoint': ep, 'action': 'pruned_gone', **ka})
+                            continue
+                        self.touch_activity(ep)
                         actions.append({'endpoint': ep, 'action': 'keepalive_active_task', **ka})
                     except Exception as exc:
+                        self.touch_activity(ep)
                         actions.append({'endpoint': ep, 'action': 'keepalive_error', 'reason': type(exc).__name__})
+                else:
+                    # Sliding warm lease: reset idle clock while a detached cloud task is actively running
+                    self.touch_activity(ep)
                 continue
 
             expires_at = float(lease.get('expires_at') or 0.0)
@@ -730,13 +858,25 @@ class ColabRuntimeRegistry:
             idle_sec = int(lease.get('idle_release_sec') or 0)
 
             if auto_unassign and expires_at > 0 and now >= expires_at:
-                res = self.unassign_runtime(account=acc, endpoint=ep, reason='reservation_expired')
-                actions.append({'endpoint': ep, 'action': 'auto_unassign_reservation_expired', **res})
+                actions.append(
+                    self._safe_auto_unassign(
+                        account=acc,
+                        endpoint=ep,
+                        reason='reservation_expired',
+                        action='auto_unassign_reservation_expired',
+                    )
+                )
                 continue
 
             if auto_unassign and idle_sec > 0 and (now - last_act) >= idle_sec:
-                res = self.unassign_runtime(account=acc, endpoint=ep, reason='idle_timeout')
-                actions.append({'endpoint': ep, 'action': 'auto_unassign_idle_timeout', **res})
+                actions.append(
+                    self._safe_auto_unassign(
+                        account=acc,
+                        endpoint=ep,
+                        reason='idle_timeout',
+                        action='auto_unassign_idle_timeout',
+                    )
+                )
                 continue
 
             # Keep reserved/adopted runtime warm so Colab doesn't drop it before handoff
@@ -746,10 +886,7 @@ class ColabRuntimeRegistry:
                     ka = self._run_helper('keepalive', {'account': acc, 'endpoint': ep})
                     self._last_keepalive_ts[ep] = now
                     if ka.get('gone'):
-                        with self._lock:
-                            self._leases.pop(ep, None)
-                            self._save_store_locked()
-                        self.broadcast('state')
+                        self._prune_dead_lease(ep, acc, accel)
                         actions.append({'endpoint': ep, 'action': 'pruned_gone', **ka})
                     else:
                         actions.append({'endpoint': ep, 'action': 'keepalive_reserved', **ka})

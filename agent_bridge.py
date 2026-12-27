@@ -3,9 +3,11 @@ and zero-config launchers (`aetherhub run claude` / `aetherhub run codex`).
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import subprocess
@@ -49,11 +51,91 @@ def load_logo_svg() -> str:
     )
 
 
-def _is_transient_uvx_env(executable: Path) -> bool:
-    parts = [p.lower() for p in executable.parts]
-    has_uv_cache = ('uv' in parts and 'cache' in parts) or any('uv-cache' in p for p in parts)
-    has_archive = any(p.startswith('archive') or p == 'environments-v2' for p in parts)
-    return has_uv_cache and has_archive
+_UV_CACHE_DIR_NAMES = frozenset({'cache', '.cache', 'caches', 'uv-cache'})
+_UV_ARCHIVE_SEG_RE = re.compile(r'^(?:archive(?:-v\d+)?|environments-v\d+)$')
+
+
+def _normalize_posix_like(raw: str | Path) -> str:
+    text = str(raw or '').strip()
+    if not text:
+        return ''
+    if text.startswith('~'):
+        try:
+            text = str(Path(text).expanduser())
+        except Exception:
+            pass
+    norm = posixpath.normpath(text.replace('\\', '/'))
+    # Normalize Windows drive letter case (e.g. C:/... -> c:/...)
+    if len(norm) >= 2 and norm[1] == ':' and norm[0].isalpha():
+        norm = norm[0].lower() + norm[1:]
+    return norm
+
+
+def _is_path_under(path: str | Path, ancestor: str | Path) -> bool:
+    anc_raw = str(ancestor or '').strip()
+    path_raw = str(path or '').strip()
+    if not anc_raw or not path_raw:
+        return False
+
+    anc_norm = _normalize_posix_like(anc_raw).rstrip('/')
+    path_norm = _normalize_posix_like(path_raw)
+    if anc_norm and (path_norm == anc_norm or path_norm.startswith(anc_norm + '/')):
+        return True
+    if anc_norm and (path_norm.lower() == anc_norm.lower() or path_norm.lower().startswith(anc_norm.lower() + '/')):
+        return True
+
+    try:
+        p_res = Path(path_raw).expanduser().resolve()
+        a_res = Path(anc_raw).expanduser().resolve()
+        return p_res == a_res or p_res.is_relative_to(a_res)
+    except Exception:
+        return False
+
+
+def _is_transient_uvx_env(executable: str | Path, *, env: Mapping[str, str] | None = None) -> bool:
+    raw = str(executable or '').strip()
+    if not raw:
+        return False
+    parts = [p.lower() for p in re.split(r'[\\/]+', raw) if p and p != '.']
+    has_archive = any(
+        _UV_ARCHIVE_SEG_RE.match(p) or p.startswith('archive') or p == 'environments-v2'
+        for p in parts
+    )
+    has_cache = any(p in _UV_CACHE_DIR_NAMES or 'uv-cache' in p or 'uv_cache' in p for p in parts)
+    has_uv = ('uv' in parts) or any('uv-cache' in p or 'uv_cache' in p for p in parts)
+    if has_uv and has_cache and has_archive:
+        return True
+
+    env_map = os.environ if env is None else env
+    uv_cache_dir = str(env_map.get('UV_CACHE_DIR') or '').strip()
+    if uv_cache_dir and has_archive and _is_path_under(raw, uv_cache_dir):
+        return True
+    xdg_cache_home = str(env_map.get('XDG_CACHE_HOME') or '').strip()
+    if xdg_cache_home and has_archive and 'uv' in parts and _is_path_under(raw, xdg_cache_home):
+        return True
+
+    # Fallback: explicit uv/archive-v0 or uv/environments-v2 transient cache structure
+    if 'uv' in parts and any(re.fullmatch(r'archive-v\d+', p) or p == 'environments-v2' for p in parts):
+        return True
+    return False
+
+
+def resolve_mcp_env(
+    *,
+    executable: str | Path | None = None,
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return environment variables to persist in Agent MCP configs (AETHERHUB_HOME when custom or uvx transient)."""
+    env_map = os.environ if env is None else env
+    explicit_home = str(env_map.get('AETHERHUB_HOME') or '').strip()
+    if explicit_home:
+        return {'AETHERHUB_HOME': explicit_home}
+    raw_exe = executable if executable is not None else sys.executable
+    if _is_transient_uvx_env(raw_exe, env=env_map):
+        user_home = Path(home).expanduser() if home is not None else Path.home()
+        return {'AETHERHUB_HOME': str((user_home / '.aetherhub').resolve())}
+    return {}
 
 
 def resolve_mcp_command(
@@ -62,17 +144,18 @@ def resolve_mcp_command(
     executable: str | Path | None = None,
     code_root: Path | None = None,
     which_fn=None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[str, list[str]]:
     """Return a reliable (command, args) pair for launching aetherhub-mcp across OSes and install modes."""
     clean_url = mcp_server.validate_loopback_url(url)
     which = which_fn or shutil.which
-    exe_path = Path(executable or sys.executable).resolve()
+    raw_exe = executable if executable is not None else sys.executable
+    exe_path = Path(raw_exe).resolve()
     root = Path(code_root or ROOT).resolve()
 
-    if _is_transient_uvx_env(exe_path):
-        uvx_bin = which('uvx')
-        if uvx_bin:
-            return uvx_bin, ['--from', 'aetherhub', 'aetherhub-mcp', '--url', clean_url]
+    if _is_transient_uvx_env(raw_exe, env=env) or _is_transient_uvx_env(exe_path, env=env):
+        uvx_bin = which('uvx') or 'uvx'
+        return uvx_bin, ['--from', 'aetherhub', 'aetherhub-mcp', '--url', clean_url]
 
     if not aetherhub_paths.is_site_packages_install(root):
         return str(exe_path), ['-B', '-X', 'utf8', str((root / 'mcp_server.py').resolve()), '--url', clean_url]
@@ -106,7 +189,14 @@ def _atomic_write_text(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
-def _merge_json_mcp_server(path: Path, command: str, args: list[str], *, remove: bool = False) -> dict:
+def _merge_json_mcp_server(
+    path: Path,
+    command: str,
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    remove: bool = False,
+) -> dict:
     data: dict = {}
     if path.is_file():
         raw = path.read_text(encoding='utf8').strip()
@@ -131,7 +221,9 @@ def _merge_json_mcp_server(path: Path, command: str, args: list[str], *, remove:
         _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + '\n')
         return {'path': str(path), 'changed': True}
 
-    desired = {'command': command, 'args': list(args)}
+    desired: dict = {'command': command, 'args': list(args)}
+    if env:
+        desired['env'] = dict(env)
     if servers.get('aetherhub') == desired:
         return {'path': str(path), 'changed': False}
     _backup_if_exists(path)
@@ -163,7 +255,14 @@ def _strip_toml_section(text: str, section_name: str) -> str:
     return (cleaned + '\n') if cleaned else ''
 
 
-def _merge_codex_toml(path: Path, command: str, args: list[str], *, remove: bool = False) -> dict:
+def _merge_codex_toml(
+    path: Path,
+    command: str,
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    remove: bool = False,
+) -> dict:
     existing = path.read_text(encoding='utf8') if path.is_file() else ''
     if remove and not existing:
         return {'path': str(path), 'changed': False}
@@ -184,6 +283,9 @@ def _merge_codex_toml(path: Path, command: str, args: list[str], *, remove: bool
         f'command = {json.dumps(command, ensure_ascii=False)}\n'
         f'args = [{args_toml}]\n'
     )
+    if env:
+        env_lines = [f'{k} = {json.dumps(str(v), ensure_ascii=False)}' for k, v in sorted(env.items())]
+        block += '\n[mcp_servers.aetherhub.env]\n' + '\n'.join(env_lines) + '\n'
     next_text = (stripped.rstrip() + '\n\n' + block) if stripped.strip() else block
     # Strict validation before touching the user's config.toml
     parsed = tomllib.loads(next_text)
@@ -228,11 +330,22 @@ def install_agent(
     *,
     url: str = 'http://127.0.0.1:18090',
     home: Path | None = None,
+    executable: str | Path | None = None,
+    code_root: Path | None = None,
+    which_fn=None,
+    env: Mapping[str, str] | None = None,
 ) -> dict:
     """Install AetherHub MCP + SKILL.md (or Antigravity plugin) for one or all local coding agents."""
     user_home = Path(home).expanduser() if home is not None else Path.home()
     clean_url = mcp_server.validate_loopback_url(url)
-    command, args = resolve_mcp_command(clean_url)
+    command, args = resolve_mcp_command(
+        clean_url,
+        executable=executable,
+        code_root=code_root,
+        which_fn=which_fn,
+        env=env,
+    )
+    mcp_env = resolve_mcp_env(executable=executable, home=user_home, env=env)
     skill_md = load_skill_markdown()
     logo_svg = load_logo_svg()
 
@@ -272,9 +385,12 @@ def install_agent(
                 plugin_dir / 'plugin.json',
                 json.dumps(plugin_manifest, ensure_ascii=False, indent=2) + '\n',
             )
+            ag_server_cfg: dict = {'command': command, 'args': args}
+            if mcp_env:
+                ag_server_cfg['env'] = dict(mcp_env)
             _atomic_write_text(
                 plugin_dir / 'mcp_config.json',
-                json.dumps({'mcpServers': {'aetherhub': {'command': command, 'args': args}}}, ensure_ascii=False, indent=2) + '\n',
+                json.dumps({'mcpServers': {'aetherhub': ag_server_cfg}}, ensure_ascii=False, indent=2) + '\n',
             )
             _atomic_write_text(plugin_dir / 'assets' / 'logo.svg', logo_svg)
             plugin_skill = _install_skill_file(plugin_dir / 'skills', skill_md)
@@ -285,15 +401,15 @@ def install_agent(
                 'note': 'Open Antigravity Customizations/Plugins to enable the AetherHub plugin if newly added.',
             }
         elif agent == 'claude':
-            mcp_res = _merge_json_mcp_server(user_home / '.claude.json', command, args)
+            mcp_res = _merge_json_mcp_server(user_home / '.claude.json', command, args, env=mcp_env)
             skill_path = _install_skill_file(user_home / '.claude' / 'skills', skill_md)
             results['claude'] = {'installed': True, 'mcp': mcp_res, 'skill': skill_path}
         elif agent == 'codex':
-            mcp_res = _merge_codex_toml(user_home / '.codex' / 'config.toml', command, args)
+            mcp_res = _merge_codex_toml(user_home / '.codex' / 'config.toml', command, args, env=mcp_env)
             skill_path = _install_skill_file(user_home / '.codex' / 'skills', skill_md)
             results['codex'] = {'installed': True, 'mcp': mcp_res, 'skill': skill_path}
         elif agent == 'cursor':
-            mcp_res = _merge_json_mcp_server(user_home / '.cursor' / 'mcp.json', command, args)
+            mcp_res = _merge_json_mcp_server(user_home / '.cursor' / 'mcp.json', command, args, env=mcp_env)
             results['cursor'] = {'installed': True, 'mcp': mcp_res, 'skill': universal_skill}
         elif agent == 'skills':
             results['skills'] = {'installed': True, 'skill': universal_skill}
@@ -303,6 +419,7 @@ def install_agent(
         'url': clean_url,
         'mcp_command': command,
         'mcp_args': args,
+        'mcp_env': mcp_env,
         'universal_skill': universal_skill,
         'targets': results,
     }

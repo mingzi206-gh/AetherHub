@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 import threading
 import urllib.request
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 
@@ -22,10 +22,21 @@ HF_ENDPOINTS = (
     ('huggingface.co', 'https://huggingface.co'),
     ('hf-mirror.com', 'https://hf-mirror.com'),
 )
+HF_OFFICIAL_HOSTS = frozenset({'huggingface.co', 'www.huggingface.co'})
 HF_HOSTS = {'huggingface.co', 'www.huggingface.co', 'hf-mirror.com'}
 MODELSCOPE_HOSTS = {'modelscope.cn', 'www.modelscope.cn', 'modelscope.ai', 'www.modelscope.ai'}
 SUPPORTED_MODEL_HOSTS = HF_HOSTS | MODELSCOPE_HOSTS
 MODELSCOPE_API_BASE = 'https://www.modelscope.cn'
+
+
+def _is_official_hf_url(url):
+    parsed = urlsplit(str(url or ''))
+    return parsed.scheme.lower() == 'https' and (parsed.hostname or '').lower() in HF_OFFICIAL_HOSTS
+
+
+def _is_official_modelscope_url(url):
+    parsed = urlsplit(str(url or ''))
+    return parsed.scheme.lower() == 'https' and (parsed.hostname or '').lower() in MODELSCOPE_HOSTS
 
 QUANT_PATTERNS = (
     ('IQ1_S', 1.6), ('IQ1_M', 1.8),
@@ -304,12 +315,16 @@ def inspect_hf_space(raw_input, mirror_preference='auto', http_client=None, conf
     use_system_proxy = http_client is None
     hf_token = _resolve_hub_tokens(config, allow_env=use_system_proxy).get('hf_token') or None
     with (session() if use_system_proxy else nullcontext(http_client)) as client:
-        for label, base_url in endpoints:
+        for idx, (label, base_url) in enumerate(endpoints):
             try:
-                response = _metadata_response(client, base_url + api_path, use_system_proxy, auth_token=hf_token)
+                ep_token = hf_token if _is_official_hf_url(base_url) else None
+                response = _metadata_response(client, base_url + api_path, use_system_proxy, auth_token=ep_token)
                 if response.status_code == 404:
                     raise Attention(f'未找到 Hugging Face Space：{space_id}，请确认名称正确且为公开 Space。')
                 if response.status_code in {401, 403}:
+                    if not ep_token and hf_token and idx + 1 < len(endpoints):
+                        errors.append(f'{label}: HTTP {response.status_code}')
+                        continue
                     raise Attention(f'Space {space_id} 为私有或受限访问，请先配置 Hugging Face 访问令牌（HF Token）。')
                 if response.status_code in {429, 502, 503, 504}:
                     errors.append(f'{label}: HTTP {response.status_code}')
@@ -414,18 +429,57 @@ def _metadata_proxy(url):
     return requests.utils.select_proxy(url, system_proxies())
 
 
+def _get_with_auth_redirect_guard(client, url, options, proxy=None):
+    call_opts = dict(options)
+    if proxy:
+        call_opts['proxies'] = {'https': proxy}
+    headers = call_opts.get('headers') or {}
+    if not isinstance(client, requests.Session) or 'Authorization' not in headers:
+        return client.get(url, **call_opts)
+
+    cur_url = url
+    cur_headers = dict(headers)
+    is_hf_origin = _is_official_hf_url(url)
+    is_ms_origin = _is_official_modelscope_url(url)
+    base_opts = {k: v for k, v in call_opts.items() if k != 'headers'}
+    base_opts['allow_redirects'] = False
+    resp = None
+    for _ in range(5):
+        resp = client.get(cur_url, headers=cur_headers, **base_opts)
+        status = getattr(resp, 'status_code', None)
+        resp_headers = getattr(resp, 'headers', None) or {}
+        location = resp_headers.get('Location') or resp_headers.get('location')
+        if status in {301, 302, 303, 307, 308} and location:
+            next_url = urljoin(cur_url, str(location))
+            close_fn = getattr(resp, 'close', None)
+            if callable(close_fn):
+                close_fn()
+            next_headers = dict(cur_headers)
+            keep_auth = (
+                (is_hf_origin and _is_official_hf_url(next_url))
+                or (is_ms_origin and _is_official_modelscope_url(next_url))
+            )
+            if not keep_auth:
+                next_headers.pop('Authorization', None)
+            cur_url = next_url
+            cur_headers = next_headers
+            continue
+        return resp
+    return resp
+
+
 def _metadata_response(client, url, use_system_proxy, auth_token=None):
     headers = {'Accept': 'application/json'}
-    if auth_token:
+    if auth_token and (_is_official_hf_url(url) or _is_official_modelscope_url(url)):
         headers['Authorization'] = 'Bearer ' + str(auth_token)
     options = {'timeout': (6, 15), 'headers': headers}
     proxy = _metadata_proxy(url) if use_system_proxy else None
     if proxy:
         try:
-            return client.get(url, proxies={'https': proxy}, **options)
+            return _get_with_auth_redirect_guard(client, url, options, proxy=proxy)
         except (requests.ConnectionError, requests.Timeout, requests.exceptions.InvalidProxyURL):
             pass
-    return client.get(url, **options)
+    return _get_with_auth_redirect_guard(client, url, options, proxy=None)
 
 
 def _fetch_modelscope_payload(parsed, http_client=None, config=None):
@@ -535,12 +589,16 @@ def _fetch_model_payload(parsed, mirror_preference='auto', http_client=None, con
     use_system_proxy = http_client is None
     hf_token = _resolve_hub_tokens(config, allow_env=use_system_proxy).get('hf_token') or None
     with (session() if use_system_proxy else nullcontext(http_client)) as client:
-        for label, base_url in endpoints:
+        for idx, (label, base_url) in enumerate(endpoints):
             try:
-                response = _metadata_response(client, base_url + api_path, use_system_proxy, auth_token=hf_token)
+                ep_token = hf_token if _is_official_hf_url(base_url) else None
+                response = _metadata_response(client, base_url + api_path, use_system_proxy, auth_token=ep_token)
                 if response.status_code == 404:
                     raise Attention(f'未找到仓库 {repository}，请确认仓库名称正确且为公开仓库。')
                 if response.status_code in {401, 403}:
+                    if not ep_token and hf_token and idx + 1 < len(endpoints):
+                        errors.append(f'{label}: HTTP {response.status_code}')
+                        continue
                     raise Attention(f'仓库 {repository} 需要受限访问权限（Gated/Private），请在模型库配置 Hugging Face Token 后重试。')
                 if response.status_code in {429, 502, 503, 504}:
                     errors.append(f'{label}: HTTP {response.status_code}' + ('（请求过于频繁）' if response.status_code == 429 else ''))
@@ -709,7 +767,8 @@ def _search_hf_companion_repos(base_name, mirror_preference='auto', http_client=
     with (session() if use_system_proxy else nullcontext(http_client)) as client:
         for _, base_url in endpoints:
             try:
-                resp = _metadata_response(client, base_url + api_path, use_system_proxy, auth_token=hf_token)
+                ep_token = hf_token if _is_official_hf_url(base_url) else None
+                resp = _metadata_response(client, base_url + api_path, use_system_proxy, auth_token=ep_token)
                 if resp.status_code != 200:
                     continue
                 items = resp.json()

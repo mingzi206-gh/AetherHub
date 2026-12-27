@@ -1316,19 +1316,17 @@ def _cli_doctor(config, data_dir, *, as_json=False):
     except requests.RequestException:
         server_running = False
 
-    from compute import modelscope as compute_ms
+    from compute import kaggle as compute_kaggle, modelscope as compute_ms
     radeon_rcc_ok = radeon_rcc.has_rcc_credential(config, root=data_path)
     radeon_cookie_ok = secret_store(config, 'radeon').path.is_file()
     ms_token_ok = compute_ms.has_modelscope_access_token(config, root=data_path)
     ms_image_cookie = Path(config.get('image_root') or (data_path / 'private/modelscope-image')) / 'private/modelscope-login.dpapi.json'
     ms_cookie_ok = ms_image_cookie.is_file() or secret_store(config, 'modelscope').path.is_file()
-    kaggle_dir = Path.home() / '.kaggle'
-    kaggle_ok = (
-        (kaggle_dir / 'kaggle.json').is_file()
-        or (kaggle_dir / 'oauth.json').is_file()
-        or (kaggle_dir / 'access_token').is_file()
-        or any(kaggle_dir.glob('*oauth*.json')) if kaggle_dir.is_dir() else False
-    ) or bool(os.environ.get('KAGGLE_API_TOKEN'))
+    kaggle_st = compute_kaggle.kaggle_auth_status(config, root=data_path)
+    if kaggle_st.get('configured'):
+        kaggle_label = 'expired' if kaggle_st.get('expired') else 'configured'
+    else:
+        kaggle_label = 'unconfigured'
     colab_dir = Path.home() / '.config' / 'colab-cli'
     colab_tokens = sorted(p.name for p in colab_dir.glob('token*.json')) if colab_dir.is_dir() else []
 
@@ -1360,7 +1358,7 @@ def _cli_doctor(config, data_dir, *, as_json=False):
             'radeon': 'rcc' if radeon_rcc_ok else ('cookie' if radeon_cookie_ok else 'unconfigured'),
             'modelscope': 'token (auto-refresh)' if ms_token_ok else ('cookie' if ms_cookie_ok else 'unconfigured'),
             'colab': f'{len(colab_tokens)} account(s)' if colab_tokens else 'unconfigured',
-            'kaggle': 'configured' if kaggle_ok else 'unconfigured',
+            'kaggle': kaggle_label,
         },
         'mcp_config': {
             'mcpServers': {

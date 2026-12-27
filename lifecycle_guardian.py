@@ -272,7 +272,7 @@ class LifecycleGuardian:
             cur = self.delivery.data['services'].get(sid)
             if not cur or cur.get('status') != 'ready' or cur.get('drain_stop_triggered'):
                 return False
-            if self.manager.blocks({machine, 'global'}):
+            if self.manager.blocks({machine}):
                 return False
             row = self.delivery.find_service_row(sid)
             if row is None and machine != 'local-gpu' and cur.get('kind') != 'webapp':
@@ -391,9 +391,32 @@ class LifecycleGuardian:
                     continue
 
                 reason = 'expiring_or_degraded' if retirable else 'no_healthy_primary'
-                submitted = self.delivery.submit({'rows': [chosen]})
+                try:
+                    submitted = self.delivery.submit({'rows': [chosen]})
+                except Exception as exc:
+                    self.active_handovers[alias] = {
+                        'batch_id': '',
+                        'standby_machine': chosen['machine'],
+                        'standby_model': chosen['model'],
+                        'triggered_at': round(ts_now, 2),
+                        'reason': reason,
+                        'error': str(exc)[:240],
+                    }
+                    self._record_event(
+                        alias,
+                        'spawn_standby_failed',
+                        f"触发热备接力失败（{chosen['machine']} / {chosen['model']}）：{exc}",
+                        ts=ts_now,
+                    )
+                    changed = True
+                    continue
+                batch_id = (
+                    str(submitted.get('id') or submitted.get('batch_id') or '')
+                    if isinstance(submitted, dict)
+                    else ''
+                )
                 self.active_handovers[alias] = {
-                    'batch_id': submitted['id'],
+                    'batch_id': batch_id,
                     'standby_machine': chosen['machine'],
                     'standby_model': chosen['model'],
                     'triggered_at': round(ts_now, 2),

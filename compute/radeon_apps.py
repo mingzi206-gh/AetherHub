@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
 import requests
 
@@ -346,6 +347,27 @@ def ensure_local_bridge(config, spec, emit, *, cancel=None):
     raise Attention(f"等待本机 Radeon 桥接（:{spec['local_port']}）就绪超时。")
 
 
+_HF_OFFICIAL_HOSTS = frozenset({'huggingface.co', 'www.huggingface.co'})
+_HF_TOKEN_ENV_KEYS = ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'HF_HUB_TOKEN')
+
+
+def is_official_hf_endpoint(endpoint):
+    parsed = urlsplit(str(endpoint or '').strip())
+    return parsed.scheme.lower() == 'https' and (parsed.hostname or '').lower() in _HF_OFFICIAL_HOSTS
+
+
+def sanitize_hf_mirror_env(env):
+    """Strip official HF tokens whenever HF_ENDPOINT targets a third-party mirror such as hf-mirror.com."""
+    out = dict(env or {})
+    endpoint = str(out.get('HF_ENDPOINT') or '').strip() or 'https://hf-mirror.com'
+    out['HF_ENDPOINT'] = endpoint
+    if not is_official_hf_endpoint(endpoint):
+        for key in _HF_TOKEN_ENV_KEYS:
+            out.pop(key, None)
+        out['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
+    return out
+
+
 def _generic_space_runner_code(spec, weight_dir):
     return (
         f'SPACE_DIR = {repr(spec["remote_root"] + "/space")}\n'
@@ -356,6 +378,7 @@ def _generic_space_runner_code(spec, weight_dir):
 import os
 from pathlib import Path
 import sys
+from urllib.parse import urlsplit
 
 space = Path(SPACE_DIR)
 shims = Path(SHIM_DIR)
@@ -372,11 +395,17 @@ os.chdir(space)
 env = dict(os.environ)
 old_pp = env.get('PYTHONPATH', '')
 env['PYTHONPATH'] = str(shims) + (':' + old_pp if old_pp else '')
+hf_endpoint = str(env.get('HF_ENDPOINT') or '').strip() or 'https://hf-mirror.com'
+parsed_ep = urlsplit(hf_endpoint)
+is_official_hf = (
+    parsed_ep.scheme.lower() == 'https'
+    and (parsed_ep.hostname or '').lower() in {'huggingface.co', 'www.huggingface.co'}
+)
 env.update({
     'HF_HOME': WEIGHT_DIR,
     'HUGGINGFACE_HUB_CACHE': WEIGHT_DIR + '/hub',
     'TORCH_HOME': WEIGHT_DIR + '/torch',
-    'HF_ENDPOINT': env.get('HF_ENDPOINT', 'https://hf-mirror.com'),
+    'HF_ENDPOINT': hf_endpoint,
     'GRADIO_SERVER_NAME': '127.0.0.1',
     'GRADIO_SERVER_PORT': str(PORT),
     'STREAMLIT_SERVER_ADDRESS': '127.0.0.1',
@@ -384,6 +413,10 @@ env.update({
     'PORT': str(PORT),
     'PYTORCH_HIP_ALLOC_CONF': 'expandable_segments:True',
 })
+if not is_official_hf:
+    for _tok_key in ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'HF_HUB_TOKEN'):
+        env.pop(_tok_key, None)
+    env['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
 Path(WEIGHT_DIR).mkdir(parents=True, exist_ok=True)
 entry = space / 'app.py'
 if not entry.is_file():
@@ -405,11 +438,22 @@ def _diffusers_image_runner_code(spec, weight_dir, stream_offload=True):
         + r'''"""Managed Diffusers Gradio WebUI launcher for arbitrary HF image models on Radeon Cloud."""
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 Path(WEIGHT_DIR).mkdir(parents=True, exist_ok=True)
 os.environ.setdefault('HF_HOME', WEIGHT_DIR)
 os.environ.setdefault('HUGGINGFACE_HUB_CACHE', WEIGHT_DIR + '/hub')
-os.environ.setdefault('HF_ENDPOINT', 'https://hf-mirror.com')
+hf_endpoint = str(os.environ.get('HF_ENDPOINT') or '').strip() or 'https://hf-mirror.com'
+os.environ['HF_ENDPOINT'] = hf_endpoint
+parsed_ep = urlsplit(hf_endpoint)
+is_official_hf = (
+    parsed_ep.scheme.lower() == 'https'
+    and (parsed_ep.hostname or '').lower() in {'huggingface.co', 'www.huggingface.co'}
+)
+if not is_official_hf:
+    for _tok_key in ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'HF_HUB_TOKEN'):
+        os.environ.pop(_tok_key, None)
+    os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
 os.environ.setdefault('PYTORCH_HIP_ALLOC_CONF', 'expandable_segments:True')
 
 import gradio as gr
@@ -417,10 +461,11 @@ import torch
 from diffusers import AutoPipelineForText2Image, DiffusionPipeline
 
 dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+hf_token_arg = None if is_official_hf else False
 try:
-    pipe = AutoPipelineForText2Image.from_pretrained(REPO_ID, torch_dtype=dtype, trust_remote_code=True)
+    pipe = AutoPipelineForText2Image.from_pretrained(REPO_ID, torch_dtype=dtype, trust_remote_code=True, token=hf_token_arg)
 except Exception:
-    pipe = DiffusionPipeline.from_pretrained(REPO_ID, torch_dtype=dtype, trust_remote_code=True)
+    pipe = DiffusionPipeline.from_pretrained(REPO_ID, torch_dtype=dtype, trust_remote_code=True, token=hf_token_arg)
 
 if torch.cuda.is_available():
     if OFFLOAD and hasattr(pipe, 'enable_model_cpu_offload'):

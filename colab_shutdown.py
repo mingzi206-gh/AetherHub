@@ -25,7 +25,7 @@ for root in [Path(TARGET)]:
    if active:os.kill(pid,signal.SIGTERM)
   except (OSError,ValueError):pass
  child_pids=[]
- for pn in ('cloudflared.pid','server.pid'):
+ for pn in ('tunnel_watchdog.pid','cloudflared.pid','server.pid'):
   pf=root/pn
   if pf.is_file():
    try:

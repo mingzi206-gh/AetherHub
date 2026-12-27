@@ -11,14 +11,19 @@ behind a single discover / start / poll / complete state machine:
 """
 from __future__ import annotations
 
+import base64
+from datetime import datetime, timezone
+import hashlib
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import random
+import re
 import secrets
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -26,12 +31,15 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
+import requests
+
 from compute import auth_sync as compute_auth_sync
 from compute import builtin_browser
 from compute import colab as compute_colab
+from compute import kaggle as compute_kaggle
 from compute import modelscope as compute_ms
 from compute import radeon_rcc as compute_radeon_rcc
-from gateway import Attention
+from gateway import Attention, browser_cookies, session
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -272,10 +280,343 @@ def _desktop_qr_available() -> bool:
     return bool(builtin_browser.is_available() or _has_local_chromium())
 
 
-def _discover_colab_accounts(config: dict, *, root: Path | str = ROOT) -> list[str]:
+_PROVIDER_PLATFORM_KEYS: dict[str, tuple[str, ...]] = {
+    'radeon': ('radeon',),
+    'colab': ('colab-t4', 'colab-a100'),
+    'kaggle': ('kaggle',),
+    'modelscope': ('modelscope-amd', 'modelscope-nvidia'),
+}
+_EXPIRED_LOGIN_STATES = frozenset({'expired', 'invalid', 'revoked', 'denied'})
+_DEVTOOLS_WS_PATH_RE = re.compile(r'/devtools/browser/[\w-]+')
+
+
+def _parse_expiry_timestamp(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val <= 0:
+            return None
+        return val / 1000.0 if val > 1e12 else val
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+        if num <= 0:
+            return None
+        return num / 1000.0 if num > 1e12 else num
+    except ValueError:
+        pass
+    try:
+        iso = text[:-1] + '+00:00' if text.endswith(('Z', 'z')) else text
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _is_record_expired(record: dict[str, Any], *, now: float) -> bool:
+    if record.get('expired') is True:
+        return True
+    status = str(record.get('status') or '').strip().lower()
+    if status in _EXPIRED_LOGIN_STATES:
+        return True
+    for key in ('expires_at', 'expiry', 'expiration', 'expires', 'exp'):
+        exp_ts = _parse_expiry_timestamp(record.get(key))
+        if exp_ts is not None and exp_ts <= now:
+            return True
+    return False
+
+
+def _is_jwt_expired(token: str, *, now: float) -> bool:
+    parts = str(token or '').strip().split('.')
+    if len(parts) != 3:
+        return False
+    try:
+        seg = parts[1]
+        seg += '=' * (-len(seg) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(seg.encode('ascii')).decode('utf8'))
+        if isinstance(payload, dict):
+            exp_ts = _parse_expiry_timestamp(payload.get('exp'))
+            if exp_ts is not None and exp_ts <= now:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _platform_status_indicates_expired(provider: str, platform_statuses: dict[str, Any] | None) -> bool:
+    if not isinstance(platform_statuses, dict):
+        return False
+    platforms = platform_statuses.get('platforms') if isinstance(platform_statuses.get('platforms'), dict) else platform_statuses
+    keys = _PROVIDER_PLATFORM_KEYS.get(provider, (provider,))
+    states: list[str] = []
+    for k in keys:
+        snap = platforms.get(k)
+        if isinstance(snap, dict):
+            st = str(snap.get('login') or '').strip().lower()
+            if st:
+                states.append(st)
+    if not states:
+        return False
+    if 'ready' in states:
+        return False
+    return any(st in _EXPIRED_LOGIN_STATES for st in states)
+
+
+def _cookie_store_state(config: dict, path: Path, *, provider: str, now: float) -> tuple[bool, str]:
+    """Validate a saved DPAPI/POSIX cookie store or JSON cookie file without trusting mere file existence."""
+    if not path.is_file():
+        return False, 'unconfigured'
+    try:
+        if path.stat().st_size <= 2:
+            return False, 'invalid'
+        raw = json.loads(path.read_text(encoding='utf8'))
+    except (OSError, ValueError):
+        return False, 'invalid'
+
+    cookies: Any = None
+    if isinstance(raw, dict):
+        if _is_record_expired(raw, now=now):
+            return False, 'expired'
+        if 'encrypted' in raw or 'encoded' in raw:
+            try:
+                core = compute_ms.load_image_core(config)
+                store = core.LoginStore(path.parent.parent)
+                store.path = path
+                cookies = store.load()
+            except Exception:
+                return False, 'expired'
+        elif isinstance(raw.get('cookies'), list):
+            cookies = raw['cookies']
+        else:
+            return False, 'invalid'
+    elif isinstance(raw, list):
+        cookies = raw
+    else:
+        return False, 'invalid'
+
+    if not isinstance(cookies, list) or not cookies:
+        return False, 'invalid'
+
+    if provider == 'modelscope':
+        session_cookie = next(
+            (c for c in cookies if isinstance(c, dict) and str(c.get('name') or '') == 'm_session_id'),
+            None,
+        )
+        if session_cookie is not None:
+            if not str(session_cookie.get('value') or '').strip():
+                return False, 'invalid'
+            for k in ('expires_at', 'expiry', 'expires'):
+                exp_ts = _parse_expiry_timestamp(session_cookie.get(k))
+                if exp_ts is not None and exp_ts <= now:
+                    return False, 'expired'
+            return True, 'ready'
+
+    exp_timestamps: list[float] = []
+    valid_cookie_count = 0
+    for c in cookies:
+        if not isinstance(c, dict):
+            continue
+        if str(c.get('name') or '').strip() and str(c.get('value') or '').strip():
+            valid_cookie_count += 1
+        for k in ('expires_at', 'expiry', 'expires'):
+            exp_ts = _parse_expiry_timestamp(c.get(k))
+            if exp_ts is not None:
+                exp_timestamps.append(exp_ts)
+                break
+    if valid_cookie_count == 0:
+        return False, 'invalid'
+    if exp_timestamps and all(ts <= now for ts in exp_timestamps):
+        return False, 'expired'
+    return True, 'ready'
+
+
+def _modelscope_token_state(config: dict, *, data_dir: Path, now: float) -> tuple[bool, str]:
+    tok_path = compute_ms.modelscope_token_path(config, root=data_dir)
+    if tok_path.is_file():
+        try:
+            raw_text = tok_path.read_text(encoding='utf8').strip()
+            if raw_text.startswith('{'):
+                data = json.loads(raw_text)
+                if isinstance(data, dict) and _is_record_expired(data, now=now):
+                    # Only fall back if a fresh env override token is explicitly set
+                    env_tok = (
+                        os.environ.get('MODELSCOPE_API_TOKEN', '').strip()
+                        or os.environ.get('MODELSCOPE_SDK_TOKEN', '').strip()
+                    )
+                    if not env_tok:
+                        return False, 'expired'
+        except (OSError, ValueError):
+            pass
+    if compute_ms.has_modelscope_access_token(config, root=data_dir):
+        return True, 'ready'
+    return False, 'unconfigured'
+
+
+def _modelscope_token_fingerprint(config: dict, *, data_dir: Path) -> str:
+    tok_path = compute_ms.modelscope_token_path(config, root=data_dir)
+    if not tok_path.is_file():
+        return ''
+    try:
+        raw = tok_path.read_bytes()
+        return hashlib.sha256(raw).hexdigest()
+    except OSError:
+        return ''
+
+
+def _is_colab_token_valid(path: Path, *, now: float) -> bool:
+    try:
+        data = json.loads(path.read_text(encoding='utf8'))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if data.get('expired') is True:
+        return False
+    status = str(data.get('status') or '').strip().lower()
+    if status in _EXPIRED_LOGIN_STATES:
+        return False
+    refresh_tok = str(data.get('refresh_token') or '').strip()
+    if refresh_tok:
+        return True
+    access_tok = str(data.get('token') or data.get('access_token') or '').strip()
+    if not access_tok:
+        return False
+    for key in ('expires_at', 'expiry', 'expiration', 'expires', 'exp'):
+        exp_ts = _parse_expiry_timestamp(data.get(key))
+        if exp_ts is not None and exp_ts <= now:
+            return False
+    return True
+
+
+def _next_available_colab_label(existing_labels: set[str] | list[str]) -> str:
+    existing = {str(x).strip() for x in existing_labels if str(x).strip()}
+    idx = 1
+    while f'account{idx}' in existing:
+        idx += 1
+    return f'account{idx}'
+
+
+def _close_browser_process(proc: Any, *, timeout: float = 5.0) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=timeout)
+        return
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
+def launch_modelscope_chromium_browser(
+    data_dir: Path,
+    *,
+    browser_finder: Callable[[], Path | None] | None = None,
+    popen_fn: Callable[..., Any] | None = None,
+) -> tuple[Any, Path]:
+    """Phase 1 (non-desktop): launch a dedicated Chromium process ONCE and return (Popen, profile_dir)."""
+    finder = browser_finder
+    if finder is None:
+        from compute.radeon import _find_chromium_browser
+        finder = _find_chromium_browser
+    browser = finder()
+    if browser is None:
+        raise Attention('未找到可用的本机 Chrome / Edge / Chromium 浏览器，请改用上方 Access Token 粘贴登录。')
+
+    profile = Path(data_dir) / 'private' / 'modelscope-browser'
+    profile.mkdir(parents=True, exist_ok=True)
+    # Remove stale DevToolsActivePort from any previous exited browser session so we never read a dead port
+    (profile / 'DevToolsActivePort').unlink(missing_ok=True)
+
+    launcher = popen_fn or subprocess.Popen
+    try:
+        proc = launcher([
+            str(browser),
+            '--user-data-dir=' + str(profile),
+            '--remote-debugging-port=0',
+            '--no-first-run',
+            '--no-default-browser-check',
+            'https://www.modelscope.cn/my/mynotebook',
+        ])
+    except Exception as exc:
+        raise Attention(f'无法启动专用魔搭登录浏览器窗口：{exc}') from exc
+    return proc, profile
+
+
+def poll_modelscope_chromium_cookies(
+    profile: Path,
+    config: dict,
+    *,
+    session_fn: Callable[[], Any] | None = None,
+    browser_cookies_fn: Callable[..., list[dict]] | None = None,
+    load_image_core_fn: Callable[[dict], Any] | None = None,
+) -> bool:
+    """Phase 2 (non-desktop): pure read-only DevToolsActivePort cookie poll + ModelScope verification."""
+    marker = Path(profile) / 'DevToolsActivePort'
+    if not marker.is_file():
+        return False
+    try:
+        lines = marker.read_text(encoding='utf8', errors='replace').splitlines()
+        if len(lines) < 2:
+            return False
+        port, ws_path = lines[0].strip(), lines[1].strip()
+        if not port.isdigit() or not _DEVTOOLS_WS_PATH_RE.fullmatch(ws_path):
+            return False
+        http_factory = session_fn or session
+        with http_factory() as client:
+            version = client.get(f'http://127.0.0.1:{port}/json/version', timeout=2).json()
+        if not str((version or {}).get('webSocketDebuggerUrl') or '').endswith(ws_path):
+            return False
+        cookies_reader = browser_cookies_fn or browser_cookies
+        cookies = cookies_reader(
+            'ws://127.0.0.1:' + port + ws_path,
+            ['https://www.modelscope.cn/', 'https://modelscope.cn/'],
+            {'www.modelscope.cn', 'modelscope.cn'},
+        )
+        if not cookies:
+            return False
+        core = (load_image_core_fn or compute_ms.load_image_core)(config)
+        ms_client = core.ModelScopeClient(config['image_root'], cookies=cookies)
+        ms_client.notebooks()
+        ms_client.save_login()
+        return True
+    except (Attention, OSError, ValueError, requests.RequestException):
+        return False
+    except Exception:
+        return False
+
+
+def _discover_colab_accounts(
+    config: dict,
+    *,
+    root: Path | str = ROOT,
+    include_invalid: bool = False,
+    now: float | None = None,
+) -> list[str]:
     accounts: list[str] = []
     seen: set[str] = set()
     dirs: list[Path] = []
+    cur = time.time() if now is None else float(now)
     try:
         _, replica_root = compute_colab._replica_venv_python(config, root=root)
         from compute.colab_runtime import resolve_colab_helpers
@@ -291,22 +632,87 @@ def _discover_colab_accounts(config: dict, *, root: Path | str = ROOT) -> list[s
             continue
         for p in sorted(d.glob('token.*.json')):
             if p.is_file() and p.name not in seen:
+                if not include_invalid and not _is_colab_token_valid(p, now=cur):
+                    continue
                 seen.add(p.name)
                 stem = p.name[len('token.'):-len('.json')]
                 accounts.append(stem)
     return accounts
 
 
-def _discover_kaggle_credential(*, home_dir: Path | None = None) -> tuple[bool, str]:
-    target_home = Path(home_dir) if home_dir is not None else Path.home()
-    k_dir = target_home / '.kaggle'
-    if (k_dir / 'kaggle.json').is_file():
-        return True, 'kaggle_json'
-    if (k_dir / 'access_token').is_file():
-        return True, 'kaggle_oauth'
-    if (os.environ.get('KAGGLE_USERNAME') and os.environ.get('KAGGLE_KEY')) or os.environ.get('KAGGLE_API_TOKEN'):
-        return True, 'env'
-    return False, ''
+def _is_kaggle_record_valid(info: dict[str, Any], *, now: float) -> bool:
+    """Apply strict expiry validation on top of compute.kaggle.discover_kaggle_credentials()."""
+    if not isinstance(info, dict) or not info.get('configured') or info.get('expired'):
+        return False
+
+    via = str(info.get('via') or '').strip()
+    source = str(info.get('source') or '').strip()
+    if via == 'env':
+        if source == 'env_token':
+            env_tok = str(os.environ.get('KAGGLE_API_TOKEN') or '').strip()
+            return bool(env_tok) and not _is_jwt_expired(env_tok, now=now)
+        return bool(os.environ.get('KAGGLE_USERNAME') and os.environ.get('KAGGLE_KEY'))
+
+    raw_path = info.get('path')
+    if not raw_path:
+        return True
+    cred_path = Path(str(raw_path))
+    if not cred_path.is_file():
+        return False
+    try:
+        raw_text = cred_path.read_text(encoding='utf8').strip()
+    except OSError:
+        return False
+    if not raw_text:
+        return False
+
+    if raw_text.startswith('{'):
+        try:
+            data = json.loads(raw_text)
+        except ValueError:
+            return False
+        if not isinstance(data, dict):
+            return False
+        if data.get('expired') is True:
+            return False
+        if str(data.get('status') or '').strip().lower() in _EXPIRED_LOGIN_STATES:
+            return False
+        refresh_tok = str(data.get('refresh_token') or '').strip()
+        if refresh_tok:
+            return True
+        for key in ('access_token_expiration', 'expires_at', 'expiry', 'expiration', 'expires', 'exp'):
+            exp_ts = _parse_expiry_timestamp(data.get(key))
+            if exp_ts is not None and exp_ts <= now:
+                return False
+        access_tok = str(data.get('access_token') or data.get('token') or '').strip()
+        if access_tok:
+            return not _is_jwt_expired(access_tok, now=now)
+        if str(data.get('username') or '').strip() and str(data.get('key') or '').strip():
+            return True
+        return bool(str(data.get('key') or '').strip())
+
+    # Plain access_token or JWT file
+    return not _is_jwt_expired(raw_text, now=now)
+
+
+def _discover_kaggle_credential(
+    *,
+    home_dir: Path | None = None,
+    config: dict | None = None,
+    root: Path | str | None = None,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    cur = time.time() if now is None else float(now)
+    if root is not None:
+        eff_root: Path | str = root
+    elif home_dir is not None and not config:
+        eff_root = Path(home_dir)
+    else:
+        eff_root = _data_root(config, ROOT)
+    info = compute_kaggle.discover_kaggle_credentials(config, home_dir=home_dir, root=eff_root)
+    if not _is_kaggle_record_valid(info, now=cur):
+        return False, ''
+    return True, str(info.get('via') or info.get('source') or 'kaggle_oauth')
 
 
 def discover_providers(
@@ -315,39 +721,54 @@ def discover_providers(
     root: Path | str = ROOT,
     auto_refresh_modelscope: bool = False,
     home_dir: Path | None = None,
+    platform_statuses: dict[str, Any] | None = None,
+    now: float | None = None,
 ) -> dict[str, Any]:
-    """Safely discover already-configured credentials across all 4 cloud GPU providers."""
+    """Safely discover already-configured, non-expired credentials across all 4 cloud GPU providers."""
     data_dir = _data_root(config, root)
     display_ok = has_local_display()
     webview_ok = builtin_browser.is_available()
+    cur = time.time() if now is None else float(now)
 
     # 1. Radeon Cloud (48GB)
-    rad_rcc = compute_radeon_rcc.has_rcc_credential(config, root=data_dir)
+    rad_expired_live = _platform_status_indicates_expired('radeon', platform_statuses)
+    rad_rcc = compute_radeon_rcc.has_rcc_credential(config, root=data_dir, now=cur)
     rad_cookie_file = data_dir / 'private' / 'radeon-login.dpapi.json'
-    rad_cookie = rad_cookie_file.is_file() and rad_cookie_file.stat().st_size > 2
-    rad_ok = bool(rad_rcc or rad_cookie)
+    rad_cookie, _ = _cookie_store_state(config, rad_cookie_file, provider='radeon', now=cur)
+    rad_ok = (not rad_expired_live) and bool(rad_rcc or rad_cookie)
 
     # 2. Google Colab (15GB free T4 + Pro+)
-    colab_accounts = _discover_colab_accounts(config, root=data_dir)
-    colab_ok = len(colab_accounts) > 0
+    colab_expired_live = _platform_status_indicates_expired('colab', platform_statuses)
+    colab_accounts = _discover_colab_accounts(config, root=data_dir, now=cur)
+    colab_ok = (not colab_expired_live) and len(colab_accounts) > 0
 
     # 3. Kaggle (30GB Dual T4)
-    kg_ok, kg_via = _discover_kaggle_credential(home_dir=home_dir)
+    kg_expired_live = _platform_status_indicates_expired('kaggle', platform_statuses)
+    kg_ok_local, kg_via = _discover_kaggle_credential(
+        home_dir=home_dir,
+        config=config,
+        root=data_dir,
+        now=cur,
+    )
+    kg_ok = (not kg_expired_live) and bool(kg_ok_local)
 
     # 4. ModelScope (192GB AMD + 24GB NVIDIA)
-    ms_tok = compute_ms.has_modelscope_access_token(config, root=data_dir)
+    ms_expired_live = _platform_status_indicates_expired('modelscope', platform_statuses)
+    ms_tok, _ = _modelscope_token_state(config, data_dir=data_dir, now=cur)
     ms_cookie_file = Path(config.get('image_root') or (data_dir / 'private' / 'modelscope-image')) / 'private' / 'modelscope-login.dpapi.json'
-    ms_cookie = ms_cookie_file.is_file() and ms_cookie_file.stat().st_size > 2
+    ms_cookie, _ = _cookie_store_state(config, ms_cookie_file, provider='modelscope', now=cur)
     ms_refreshed = False
     if ms_tok and not ms_cookie and auto_refresh_modelscope:
         ms_refreshed = bool(compute_ms.refresh_modelscope_session_from_token(config, root=data_dir))
         ms_cookie = ms_refreshed
-    ms_ok = bool(ms_tok or ms_cookie)
+        if not ms_refreshed:
+            ms_tok = False
+    ms_ok = (not ms_expired_live) and bool(ms_tok or ms_cookie)
 
     providers = {
         'radeon': {
             'authenticated': rad_ok,
-            'via': 'rcc' if rad_rcc else ('cookie' if rad_cookie else ''),
+            'via': ('rcc' if rad_rcc else ('cookie' if rad_cookie else '')) if rad_ok else '',
             'free_vram_gb': PROVIDER_FREE_VRAM_GB['radeon'],
             'recommended_mode': 'device_link',
         },
@@ -360,13 +781,13 @@ def discover_providers(
         },
         'kaggle': {
             'authenticated': kg_ok,
-            'via': kg_via,
+            'via': kg_via if kg_ok else '',
             'free_vram_gb': PROVIDER_FREE_VRAM_GB['kaggle'],
             'recommended_mode': 'loopback' if display_ok else 'remote_code',
         },
         'modelscope': {
             'authenticated': ms_ok,
-            'via': 'access_token' if ms_tok else ('cookie' if ms_cookie else ''),
+            'via': ('access_token' if ms_tok else ('cookie' if ms_cookie else '')) if ms_ok else '',
             'auto_refreshed': ms_refreshed,
             'free_vram_gb': PROVIDER_FREE_VRAM_GB['modelscope'],
             'recommended_mode': 'local_vault' if display_ok else 'cli_or_qr',
@@ -620,6 +1041,10 @@ class AuthConciergeManager:
         clock: Callable[[], float] = time.time,
         open_browser_fn: Callable[[str], bool] | None = None,
         display_fn: Callable[[], bool] | None = None,
+        status_provider: Callable[[], dict[str, Any]] | None = None,
+        launch_ms_browser_fn: Callable[[Path], tuple[Any, Path]] | None = None,
+        poll_ms_browser_fn: Callable[[Path, dict], bool] | None = None,
+        chromium_poll_interval: float = 2.5,
     ) -> None:
         self.config = config
         self.root = Path(root)
@@ -627,6 +1052,10 @@ class AuthConciergeManager:
         self._clock = clock
         self._open_browser = open_browser_fn or safe_open_browser
         self._has_display = display_fn or has_local_display
+        self._status_provider = status_provider
+        self._launch_ms_browser = launch_ms_browser_fn or launch_modelscope_chromium_browser
+        self._poll_ms_browser = poll_ms_browser_fn or poll_modelscope_chromium_cookies
+        self._chromium_poll_interval = max(0.01, float(chromium_poll_interval))
         self._lock = threading.RLock()
         self._flows: dict[str, dict[str, Any]] = {}
 
@@ -637,6 +1066,25 @@ class AuthConciergeManager:
             except Exception:
                 pass
 
+    def _cleanup_flow_entry(self, entry: dict[str, Any] | None) -> None:
+        if not entry:
+            return
+        srv = entry.pop('_loopback_server', None)
+        if srv is not None:
+            try:
+                srv.close()
+            except Exception:
+                pass
+        stop_ev = entry.pop('_watcher_stop', None)
+        if stop_ev is not None:
+            try:
+                stop_ev.set()
+            except Exception:
+                pass
+        proc = entry.pop('_browser_proc', None)
+        if proc is not None:
+            _close_browser_process(proc)
+
     def _prune_locked(self, now: float | None = None) -> None:
         cur = float(self._clock()) if now is None else float(now)
         expired_ids = [
@@ -645,38 +1093,52 @@ class AuthConciergeManager:
         ]
         for fid in expired_ids:
             entry = self._flows.pop(fid, None)
-            if entry:
-                srv = entry.get('_loopback_server')
-                if srv is not None:
-                    try:
-                        srv.close()
-                    except Exception:
-                        pass
+            self._cleanup_flow_entry(entry)
         while len(self._flows) > MAX_FLOWS:
             oldest_id = min(self._flows.items(), key=lambda kv: float(kv[1].get('created_at') or 0.0))[0]
             old = self._flows.pop(oldest_id, None)
-            if old and old.get('_loopback_server') is not None:
-                try:
-                    old['_loopback_server'].close()
-                except Exception:
-                    pass
+            self._cleanup_flow_entry(old)
 
     def shutdown(self) -> None:
         with self._lock:
-            for entry in list(self._flows.values()):
-                srv = entry.get('_loopback_server')
-                if srv is not None:
-                    try:
-                        srv.close()
-                    except Exception:
-                        pass
+            entries = list(self._flows.values())
             self._flows.clear()
+        for entry in entries:
+            self._cleanup_flow_entry(entry)
+
+    def _current_platform_statuses(self, override: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        if isinstance(override, dict):
+            return override
+        if callable(self._status_provider):
+            try:
+                res = self._status_provider()
+                if isinstance(res, dict):
+                    return res
+            except Exception:
+                pass
+        return None
+
+    def _is_provider_marked_expired(self, provider: str, platform_status: dict[str, Any] | None = None) -> bool:
+        return _platform_status_indicates_expired(provider, self._current_platform_statuses(platform_status))
+
+    def _resolve_colab_label(self, raw_label: str | None, *, data_dir: Path, force: bool) -> str:
+        cleaned = str(raw_label or '').strip()
+        existing_all = set(_discover_colab_accounts(self.config, root=data_dir, include_invalid=True))
+        if not cleaned:
+            if force or 'account1' not in existing_all:
+                return 'account1'
+            return _next_available_colab_label(existing_all)
+        if cleaned == 'account1' and not force and 'account1' in existing_all:
+            return _next_available_colab_label(existing_all)
+        return cleaned
 
     def discover(self, *, auto_refresh_modelscope: bool = False) -> dict[str, Any]:
         return discover_providers(
             self.config,
             root=self.root,
             auto_refresh_modelscope=auto_refresh_modelscope,
+            platform_statuses=self._current_platform_statuses(),
+            now=float(self._clock()),
         )
 
     def _effective_open_browser(self, open_browser: bool | None) -> bool:
@@ -690,10 +1152,11 @@ class AuthConciergeManager:
         *,
         mode: str = 'auto',
         open_browser: bool | None = None,
-        label: str = 'account1',
+        label: str = '',
         site: str = 'china',
         server_base_url: str = '',
         force: bool = False,
+        platform_status: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         clean_provider = str(provider or '').strip().lower()
         clean_mode = str(mode or 'auto').strip().lower()
@@ -709,13 +1172,14 @@ class AuthConciergeManager:
         should_open = self._effective_open_browser(open_browser)
         data_dir = _data_root(self.config, self.root)
         base_url = str(server_base_url or f"http://127.0.0.1:{int(self.config.get('port') or 18090)}").rstrip('/')
+        live_expired = self._is_provider_marked_expired(clean_provider, platform_status)
 
         with self._lock:
             self._prune_locked(now)
 
         # ---- 1. AMD Radeon Cloud (Official RCC Device Link) ----
         if clean_provider == 'radeon':
-            if not force and compute_radeon_rcc.has_rcc_credential(self.config, root=data_dir):
+            if not force and not live_expired and compute_radeon_rcc.has_rcc_credential(self.config, root=data_dir, now=now):
                 return {
                     'ok': True,
                     'provider': 'radeon',
@@ -764,6 +1228,7 @@ class AuthConciergeManager:
 
         # ---- 2. Google Colab (Loopback OAuth zero-paste OR remote_code fallback) ----
         if clean_provider == 'colab':
+            resolved_label = self._resolve_colab_label(label, data_dir=data_dir, force=force)
             use_loopback = (clean_mode == 'loopback') or (clean_mode == 'auto' and display_ok)
             if use_loopback:
                 state = secrets.token_urlsafe(20)
@@ -802,7 +1267,7 @@ class AuthConciergeManager:
                 try:
                     res = compute_colab.start_colab_oauth(
                         self.config,
-                        label or 'account1',
+                        resolved_label,
                         root=data_dir,
                         redirect_uri=redirect_uri,
                         state=state,
@@ -848,7 +1313,7 @@ class AuthConciergeManager:
                 }
 
             # Remote / headless copy-paste fallback
-            res = compute_colab.start_colab_oauth(self.config, label or 'account1', root=data_dir)
+            res = compute_colab.start_colab_oauth(self.config, resolved_label, root=data_dir)
             fid = str(res.get('flow_id') or '')
             auth_url = str(res.get('auth_url') or '')
             with self._lock:
@@ -882,8 +1347,8 @@ class AuthConciergeManager:
 
         # ---- 3. Kaggle (Auto-reuse -> Official Loopback OAuth -> Local Vault / Remote Fallback) ----
         if clean_provider == 'kaggle':
-            kg_ok, kg_via = _discover_kaggle_credential()
-            if not force and kg_ok:
+            kg_ok, kg_via = _discover_kaggle_credential(config=self.config, root=data_dir, now=now)
+            if not force and not live_expired and kg_ok:
                 return {
                     'ok': True,
                     'provider': 'kaggle',
@@ -1030,21 +1495,32 @@ class AuthConciergeManager:
                 }
 
         # ---- 4. ModelScope (Auto-reuse -> Dual-Lane 127.0.0.1 Local Vault -> Headless CLI/QR) ----
-        ms_tok = compute_ms.has_modelscope_access_token(self.config, root=data_dir)
+        ms_tok, _ = _modelscope_token_state(self.config, data_dir=data_dir, now=now)
         ms_cookie_file = Path(self.config.get('image_root') or (data_dir / 'private' / 'modelscope-image')) / 'private' / 'modelscope-login.dpapi.json'
-        ms_cookie = ms_cookie_file.is_file() and ms_cookie_file.stat().st_size > 2
-        if not force and (ms_tok or ms_cookie):
-            if ms_tok and not ms_cookie:
-                compute_ms.refresh_modelscope_session_from_token(self.config, root=data_dir)
-            return {
-                'ok': True,
-                'provider': 'modelscope',
-                'action': 'start',
-                'status': 'authenticated',
-                'authenticated': True,
-                'via': 'access_token' if ms_tok else 'cookie',
-                'message': '魔搭 ModelScope（192G AMD + 24G NVIDIA）已处于登录状态。',
-            }
+        ms_cookie, _ = _cookie_store_state(self.config, ms_cookie_file, provider='modelscope', now=now)
+        if not force and not live_expired:
+            if ms_cookie:
+                return {
+                    'ok': True,
+                    'provider': 'modelscope',
+                    'action': 'start',
+                    'status': 'authenticated',
+                    'authenticated': True,
+                    'via': 'access_token' if ms_tok else 'cookie',
+                    'message': '魔搭 ModelScope（192G AMD + 24G NVIDIA）已处于登录状态。',
+                }
+            if ms_tok:
+                refreshed = bool(compute_ms.refresh_modelscope_session_from_token(self.config, root=data_dir))
+                if refreshed:
+                    return {
+                        'ok': True,
+                        'provider': 'modelscope',
+                        'action': 'start',
+                        'status': 'authenticated',
+                        'authenticated': True,
+                        'via': 'access_token',
+                        'message': '魔搭 ModelScope（192G AMD + 24G NVIDIA）已自动续登完成。',
+                    }
 
         use_vault = (clean_mode == 'local_vault') or (clean_mode == 'auto' and display_ok)
         if use_vault:
@@ -1054,6 +1530,7 @@ class AuthConciergeManager:
                 should_open=should_open,
                 now=now,
                 fallback_cmd='echo "<TOKEN>" | aetherhub auth modelscope --token-stdin',
+                force=force,
             )
 
         return {
@@ -1077,10 +1554,13 @@ class AuthConciergeManager:
         should_open: bool,
         now: float,
         fallback_cmd: str,
+        force: bool = False,
     ) -> dict[str, Any]:
         session_id = secrets.token_urlsafe(24)
         csrf_token = secrets.token_urlsafe(24)
         vault_url = f'{base_url}/auth/vault?session={session_id}'
+        data_dir = _data_root(self.config, self.root)
+        initial_ms_fp = _modelscope_token_fingerprint(self.config, data_dir=data_dir) if provider == 'modelscope' else ''
         with self._lock:
             self._flows[session_id] = {
                 'flow_id': session_id,
@@ -1092,6 +1572,8 @@ class AuthConciergeManager:
                 'attempts': 0,
                 'created_at': now,
                 'expires_at': now + FLOW_TTL_SEC,
+                '_force': bool(force),
+                '_initial_ms_token_fp': initial_ms_fp,
             }
         opened = self._open_browser(vault_url) if should_open else False
         return {
@@ -1171,6 +1653,8 @@ class AuthConciergeManager:
         else:
             raise Attention(f'不支持的本地安全录入平台：{provider}')
 
+        stop_ev = None
+        proc = None
         with self._lock:
             cur_entry = self._flows.get(sid)
             if cur_entry is not None:
@@ -1180,8 +1664,89 @@ class AuthConciergeManager:
                 cur_entry['via'] = 'local_vault'
                 # Invalidate CSRF immediately so single-use submission cannot be replayed
                 cur_entry['csrf_token'] = ''
+                stop_ev = cur_entry.pop('_watcher_stop', None)
+                proc = cur_entry.pop('_browser_proc', None)
+        if stop_ev is not None:
+            try:
+                stop_ev.set()
+            except Exception:
+                pass
+        if proc is not None:
+            _close_browser_process(proc)
         self._notify_authenticated(provider)
         return {'ok': True, 'authenticated': True, 'provider': provider, 'message': msg}
+
+    def _watch_chromium_login(
+        self,
+        *,
+        session_id: str,
+        proc: Any,
+        profile: Path,
+        stop_event: threading.Event,
+        on_authenticated: Callable[[], None],
+        poll_interval: float | None = None,
+        timeout_sec: float | None = None,
+    ) -> None:
+        """Pure read-only background watcher for a single launched Chromium login process."""
+        interval = self._chromium_poll_interval if poll_interval is None else max(0.01, float(poll_interval))
+        ttl = float(FLOW_TTL_SEC) if timeout_sec is None else max(0.05, float(timeout_sec))
+        deadline = time.monotonic() + ttl
+        try:
+            while time.monotonic() < deadline:
+                if stop_event.is_set():
+                    return
+                with self._lock:
+                    cur = self._flows.get(session_id)
+                    if cur is None or cur.get('authenticated'):
+                        return
+                # 1. Stop gracefully if the user closed the browser window — NEVER relaunch.
+                if proc.poll() is not None:
+                    with self._lock:
+                        cur = self._flows.get(session_id)
+                        if cur is not None and not cur.get('authenticated'):
+                            cur['status'] = 'cancelled'
+                            cur['message'] = '魔搭登录浏览器窗口已关闭，扫码登录已取消。'
+                            cur.pop('_browser_proc', None)
+                    return
+                # 2. Pure read-only DevToolsActivePort cookie poll + ModelScope verification.
+                authed = False
+                try:
+                    authed = bool(self._poll_ms_browser(profile, self.config))
+                except Exception:
+                    authed = False
+                if authed:
+                    _close_browser_process(proc)
+                    with self._lock:
+                        cur = self._flows.get(session_id)
+                        if cur is not None:
+                            cur.pop('_browser_proc', None)
+                    on_authenticated()
+                    return
+                # 3. Interruptible wait until next poll tick.
+                if stop_event.wait(interval):
+                    return
+                if proc.poll() is not None:
+                    with self._lock:
+                        cur = self._flows.get(session_id)
+                        if cur is not None and not cur.get('authenticated'):
+                            cur['status'] = 'cancelled'
+                            cur['message'] = '魔搭登录浏览器窗口已关闭，扫码登录已取消。'
+                            cur.pop('_browser_proc', None)
+                    return
+
+            # Timed out without login completion: close the launched browser cleanly.
+            _close_browser_process(proc)
+            with self._lock:
+                cur = self._flows.get(session_id)
+                if cur is not None and not cur.get('authenticated'):
+                    cur['status'] = 'expired'
+                    cur['message'] = '魔搭扫码登录超时，专用浏览器窗口已关闭。'
+                    cur.pop('_browser_proc', None)
+        finally:
+            with self._lock:
+                cur = self._flows.get(session_id)
+                if cur is not None and cur.get('_watcher_stop') is stop_event:
+                    cur.pop('_watcher_stop', None)
 
     def trigger_vault_desktop_login(self, *, session_id: str, csrf_token: str) -> dict[str, Any]:
         sid = str(session_id or '').strip()
@@ -1194,6 +1759,7 @@ class AuthConciergeManager:
             if not csrf or not secrets.compare_digest(csrf, str(entry.get('csrf_token') or '')):
                 raise Attention('安全校验令牌无效。')
             provider = str(entry['provider'])
+            existing_proc = entry.get('_browser_proc')
 
         if provider != 'modelscope':
             raise Attention('仅魔搭支持本机扫码登录窗。')
@@ -1213,39 +1779,102 @@ class AuthConciergeManager:
                     cur_entry['csrf_token'] = ''
             self._notify_authenticated('modelscope')
 
-        res = compute_ms.interactive_modelscope_login(
-            data_dir,
-            self.config,
-            on_authenticated=_on_desktop_saved,
+        # Desktop WebView2 shell path (builtin_browser available)
+        if builtin_browser.is_available():
+            res = compute_ms.interactive_modelscope_login(
+                data_dir,
+                self.config,
+                on_authenticated=_on_desktop_saved,
+            )
+            if res.get('authenticated'):
+                _on_desktop_saved()
+            return {
+                'ok': bool(res.get('ok', True)),
+                'provider': 'modelscope',
+                'via': 'desktop_webview',
+                'message': str(res.get('message') or '已弹出魔搭登录窗，完成扫码后 Agent 会自动接通！'),
+            }
+
+        # Non-desktop (uvx / headless daemon) path: two-phase single-launch + read-only watcher.
+        # If a dedicated browser window for this session is already alive, never launch a second one.
+        if existing_proc is not None:
+            try:
+                if existing_proc.poll() is None:
+                    return {
+                        'ok': True,
+                        'provider': 'modelscope',
+                        'via': 'chromium_qr',
+                        'message': '专用魔搭登录窗已打开，完成扫码后会自动同步并关闭窗口。',
+                    }
+            except Exception:
+                pass
+
+        # Phase 1: Launch dedicated Chromium browser ONCE; fail immediately without spawning watcher if launch fails.
+        try:
+            proc, profile = self._launch_ms_browser(data_dir)
+        except Attention as exc:
+            with self._lock:
+                cur_entry = self._flows.get(sid)
+                if cur_entry is not None and not cur_entry.get('authenticated'):
+                    cur_entry['status'] = 'failed'
+                    cur_entry['error'] = str(exc)
+                    cur_entry['message'] = str(exc)
+            raise
+        except Exception as exc:
+            err_msg = f'启动专用魔搭登录浏览器失败：{exc}'
+            with self._lock:
+                cur_entry = self._flows.get(sid)
+                if cur_entry is not None and not cur_entry.get('authenticated'):
+                    cur_entry['status'] = 'failed'
+                    cur_entry['error'] = err_msg
+                    cur_entry['message'] = err_msg
+            raise Attention(err_msg) from exc
+
+        stop_event = threading.Event()
+        with self._lock:
+            cur_entry = self._flows.get(sid)
+            if cur_entry is None or cur_entry.get('authenticated'):
+                _close_browser_process(proc)
+                return {
+                    'ok': True,
+                    'provider': 'modelscope',
+                    'via': 'chromium_qr',
+                    'message': '魔搭登录已完成。',
+                }
+            old_stop = cur_entry.get('_watcher_stop')
+            if old_stop is not None:
+                try:
+                    old_stop.set()
+                except Exception:
+                    pass
+            cur_entry['status'] = 'pending'
+            cur_entry['_browser_proc'] = proc
+            cur_entry['_watcher_stop'] = stop_event
+
+        # Phase 2: Pure read-only DevToolsActivePort cookie polling thread.
+        watcher = threading.Thread(
+            target=self._watch_chromium_login,
+            kwargs={
+                'session_id': sid,
+                'proc': proc,
+                'profile': profile,
+                'stop_event': stop_event,
+                'on_authenticated': _on_desktop_saved,
+            },
+            name='aetherhub-ms-qr-watch',
+            daemon=True,
         )
-        # If running headless daemon (no pywebview), interactive_modelscope_login opened a dedicated
-        # Chrome/Edge window with remote-debugging-port=0. Spawn a bounded background watcher so the
-        # user never needs a second manual click once QR login finishes!
-        if not builtin_browser.is_available() and not res.get('authenticated'):
-            def _watch_chromium_login() -> None:
-                deadline = time.monotonic() + FLOW_TTL_SEC
-                while time.monotonic() < deadline:
-                    time.sleep(2.5)
-                    with self._lock:
-                        cur = self._flows.get(sid)
-                        if cur is None or cur.get('authenticated'):
-                            return
-                    try:
-                        chk = compute_ms.interactive_modelscope_login(data_dir, self.config)
-                        if chk.get('authenticated'):
-                            _on_desktop_saved()
-                            return
-                    except Exception:
-                        continue
-            threading.Thread(target=_watch_chromium_login, name='aetherhub-ms-qr-watch', daemon=True).start()
-        elif res.get('authenticated'):
-            _on_desktop_saved()
+        with self._lock:
+            cur_entry = self._flows.get(sid)
+            if cur_entry is not None:
+                cur_entry['_watcher_thread'] = watcher
+        watcher.start()
 
         return {
-            'ok': bool(res.get('ok', True)),
+            'ok': True,
             'provider': 'modelscope',
-            'via': 'desktop_webview' if builtin_browser.is_available() else 'chromium_qr',
-            'message': str(res.get('message') or '已弹出魔搭登录窗，完成扫码后 Agent 会自动接通！'),
+            'via': 'chromium_qr',
+            'message': '已弹出专用魔搭登录窗，完成扫码后会自动同步并关闭窗口。',
         }
 
     def poll(self, flow_id: str, *, provider: str = '') -> dict[str, Any]:
@@ -1291,15 +1920,22 @@ class AuthConciergeManager:
             }
 
         # For ModelScope local_vault, also check if user logged in externally in parallel
-        if eff_provider == 'modelscope' and not entry.get('authenticated'):
-            if compute_ms.has_modelscope_access_token(self.config, root=data_dir):
-                with self._lock:
-                    if fid in self._flows:
-                        self._flows[fid]['status'] = 'authenticated'
-                        self._flows[fid]['authenticated'] = True
-                        self._flows[fid]['via'] = 'access_token'
-                        entry = dict(self._flows[fid])
-                self._notify_authenticated('modelscope')
+        if eff_provider == 'modelscope' and not entry.get('authenticated') and entry.get('status') == 'pending':
+            now = float(self._clock())
+            ms_tok_ok, _ = _modelscope_token_state(self.config, data_dir=data_dir, now=now)
+            if ms_tok_ok:
+                cur_fp = _modelscope_token_fingerprint(self.config, data_dir=data_dir)
+                init_fp = str(entry.get('_initial_ms_token_fp') or '')
+                is_forced = bool(entry.get('_force'))
+                # On forced re-auth, ignore an unchanged pre-existing token file; require a newly written token.
+                if (not is_forced) or (cur_fp and cur_fp != init_fp):
+                    with self._lock:
+                        if fid in self._flows:
+                            self._flows[fid]['status'] = 'authenticated'
+                            self._flows[fid]['authenticated'] = True
+                            self._flows[fid]['via'] = 'access_token'
+                            entry = dict(self._flows[fid])
+                    self._notify_authenticated('modelscope')
 
         return {
             'ok': True,

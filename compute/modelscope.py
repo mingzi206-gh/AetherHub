@@ -256,6 +256,7 @@ import os,signal,time,json,socket
 from pathlib import Path
 import requests
 root=Path(ROOT)
+root_resolved=root.resolve()
 if KIND=='image':
  s=requests.Session();s.trust_env=False
  try:
@@ -267,30 +268,81 @@ if KIND=='image':
   data=json.loads(status.read_text());pid=data.get('pid')
   command=Path('/proc')/str(pid)/'cmdline'
   if command.exists() and b'periodic-image.py' in command.read_bytes():raise RuntimeError('An independent periodic image worker is active; stop it explicitly first')
+def _has_port(args,port_val):
+ if not port_val:return True
+ pstr=str(port_val)
+ return any((args[i]=='--port' and i+1<len(args) and args[i+1]==pstr) or args[i]==f'--port={pstr}' for i in range(len(args)))
+def _match_module(args,mod,port_val=None):
+ if not any(args[i]=='-m' and i+1<len(args) and args[i+1]==mod for i in range(len(args))):return False
+ return _has_port(args,port_val)
+def _match_path(args,cwd,rel_path):
+ expected_path=(root/rel_path).resolve()
+ for a in args:
+  if not a or a.startswith('-'):continue
+  try:
+   cand=(Path(a) if Path(a).is_absolute() else cwd/a).resolve()
+  except OSError:
+   continue
+  if cand==expected_path:return True
+ return False
+def _matches_expected(pid,pidfile,expected,args,cwd):
+ exp=str(expected or '').strip()
+ port_check=PORT if pidfile=='server.pid' else None
+ if exp.startswith('module:'):
+  if _match_module(args,exp[len('module:'):].strip(),port_check):return True
+ else:
+  if _match_path(args,cwd,exp):return True
+  if '/' not in exp and not exp.endswith('.py') and '.' in exp:
+   if _match_module(args,exp,port_check):return True
+ if pidfile=='server.pid':
+  meta_path=root/'server.meta.json'
+  if meta_path.is_file():
+   try:
+    meta=json.loads(meta_path.read_text(encoding='utf8'))
+   except (OSError,ValueError):
+    meta=None
+   if isinstance(meta,dict) and meta.get('pid')==pid:
+    ep=meta.get('entrypoint')
+    if isinstance(ep,str) and ep.strip():
+     try:
+      ep_resolved=(root/ep).resolve()
+      if ep_resolved.is_relative_to(root_resolved) and _match_path(args,cwd,ep):return True
+     except OSError:
+      pass
+    mod=meta.get('module')
+    if isinstance(mod,str) and mod.strip():
+     if _match_module(args,mod.strip(),meta.get('port') or port_check):return True
+ return False
 result={'stopped':[],'already_stopped':[]}
+stopped_pids=set()
 for pidfile,expected in PROCESSES:
  path=root/pidfile
  if not path.exists():result['already_stopped'].append(pidfile);continue
- pid=int(path.read_text().strip())
+ raw_pid=path.read_text().strip()
+ if not raw_pid.isdigit():raise RuntimeError('Invalid managed PID')
+ pid=int(raw_pid)
  if pid<=1:raise RuntimeError('Invalid managed PID')
- command=Path('/proc')/str(pid)/'cmdline'
- if not command.exists():result['already_stopped'].append(pidfile);continue
- raw=command.read_bytes().split(b'\0')
- # ComfyUI is started with a relative main.py in the persistent project directory.
- expected_path=(root/expected).resolve()
- cwd=(Path('/proc')/str(pid)/'cwd').resolve()
- matched=any((Path(x.decode()) if Path(x.decode()).is_absolute() else cwd/x.decode()).resolve()==expected_path for x in raw if x and not x.startswith(b'-'))
- if not matched:raise RuntimeError('Recorded PID belongs to another program; left running')
+ if pid in stopped_pids:result['already_stopped'].append(pidfile);continue
  stat=Path('/proc')/str(pid)/'stat'
- identity=stat.read_text().rsplit(')',1)[1].split()[19]
+ command=Path('/proc')/str(pid)/'cmdline'
+ if not command.exists() or not stat.exists():result['already_stopped'].append(pidfile);continue
+ stat_parts=stat.read_text().rsplit(')',1)[1].split()
+ if stat_parts and stat_parts[0]=='Z':result['already_stopped'].append(pidfile);continue
+ raw=command.read_bytes().split(b'\0')
+ args=[x.decode('utf8','replace') for x in raw if x]
+ # ComfyUI is started with a relative main.py in the persistent project directory.
+ cwd=(Path('/proc')/str(pid)/'cwd').resolve()
+ if not _matches_expected(pid,pidfile,expected,args,cwd):raise RuntimeError('Recorded PID belongs to another program; left running')
+ identity=stat_parts[19]
  os.kill(pid,signal.SIGTERM)
- deadline=time.monotonic()+10
+ deadline=time.monotonic()+15
  while time.monotonic()<deadline and stat.exists():
   current=stat.read_text().rsplit(')',1)[1].split()
   if current[0]=='Z' or current[19]!=identity:break
   time.sleep(.2)
  else:
   if stat.exists():raise RuntimeError('Managed process has not exited; no forced kill was used')
+ stopped_pids.add(pid)
  result['stopped'].append(pidfile)
 if PORT:
  with socket.socket() as probe:
@@ -298,6 +350,116 @@ if PORT:
   if probe.connect_ex(('127.0.0.1',PORT))==0:raise RuntimeError('Model port is still listening; shutdown has not been confirmed')
 '''
     )
+
+
+def remote_verify_stopped_code(remote, processes, port=None):
+    """Independent post-stop verification script confirming managed PIDs exited and port is closed."""
+    return (
+        'ROOT=' + repr(remote)
+        + '\nPROCESSES=' + repr(processes)
+        + '\nPORT=' + repr(port)
+        + '\n'
+        + r'''
+import json,socket
+from pathlib import Path
+root=Path(ROOT)
+root_resolved=root.resolve()
+def _has_port(args,port_val):
+ if not port_val:return True
+ pstr=str(port_val)
+ return any((args[i]=='--port' and i+1<len(args) and args[i+1]==pstr) or args[i]==f'--port={pstr}' for i in range(len(args)))
+def _match_module(args,mod,port_val=None):
+ if not any(args[i]=='-m' and i+1<len(args) and args[i+1]==mod for i in range(len(args))):return False
+ return _has_port(args,port_val)
+def _match_path(args,cwd,rel_path):
+ expected_path=(root/rel_path).resolve()
+ for a in args:
+  if not a or a.startswith('-'):continue
+  try:
+   cand=(Path(a) if Path(a).is_absolute() else cwd/a).resolve()
+  except OSError:
+   continue
+  if cand==expected_path:return True
+ return False
+def _matches_expected(pid,pidfile,expected,args,cwd):
+ exp=str(expected or '').strip()
+ port_check=PORT if pidfile=='server.pid' else None
+ if exp.startswith('module:'):
+  if _match_module(args,exp[len('module:'):].strip(),port_check):return True
+ else:
+  if _match_path(args,cwd,exp):return True
+  if '/' not in exp and not exp.endswith('.py') and '.' in exp:
+   if _match_module(args,exp,port_check):return True
+ if pidfile=='server.pid':
+  meta_path=root/'server.meta.json'
+  if meta_path.is_file():
+   try:
+    meta=json.loads(meta_path.read_text(encoding='utf8'))
+   except (OSError,ValueError):
+    meta=None
+   if isinstance(meta,dict) and meta.get('pid')==pid:
+    ep=meta.get('entrypoint')
+    if isinstance(ep,str) and ep.strip():
+     try:
+      ep_resolved=(root/ep).resolve()
+      if ep_resolved.is_relative_to(root_resolved) and _match_path(args,cwd,ep):return True
+     except OSError:
+      pass
+    mod=meta.get('module')
+    if isinstance(mod,str) and mod.strip():
+     if _match_module(args,mod.strip(),meta.get('port') or port_check):return True
+ return False
+alive=[]
+for pidfile,expected in PROCESSES:
+ path=root/pidfile
+ if not path.exists():continue
+ raw_pid=path.read_text().strip()
+ if not raw_pid.isdigit():continue
+ pid=int(raw_pid)
+ if pid<=1:continue
+ stat=Path('/proc')/str(pid)/'stat'
+ command=Path('/proc')/str(pid)/'cmdline'
+ if not stat.exists() or not command.exists():continue
+ stat_parts=stat.read_text().rsplit(')',1)[1].split()
+ if stat_parts and stat_parts[0]=='Z':continue
+ raw=command.read_bytes().split(b'\0')
+ args=[x.decode('utf8','replace') for x in raw if x]
+ try:
+  cwd=(Path('/proc')/str(pid)/'cwd').resolve()
+ except OSError:
+  continue
+ if _matches_expected(pid,pidfile,expected,args,cwd):
+  alive.append(pidfile)
+port_open=False
+if PORT:
+ with socket.socket() as probe:
+  probe.settimeout(2)
+  port_open=probe.connect_ex(('127.0.0.1',PORT))==0
+result={'alive':alive,'port_open':port_open,'verified':(not alive and not port_open)}
+'''
+    )
+
+
+def _default_remote_processes(record, connection=None):
+    if record.get('remote_processes'):
+        return record['remote_processes']
+    conn = connection if isinstance(connection, dict) else {}
+    if conn.get('remote_processes'):
+        return conn['remote_processes']
+    if record.get('kind') == 'image':
+        return [('run/comfy.pid', 'source/ComfyUI/main.py')]
+    engine = str(conn.get('engine') or record.get('engine') or '').strip().lower()
+    if engine == 'strata':
+        return [('server.pid', 'runtime/terminal/serve/server.py'), ('worker.pid', 'engine-worker.py')]
+    if engine == 'vllm':
+        return [('server.pid', 'module:vllm.entrypoints.openai.api_server'), ('worker.pid', 'engine-worker.py')]
+    if engine in {'audio', 'media'}:
+        return [('server.pid', 'engine-worker.py'), ('worker.pid', 'engine-worker.py')]
+    if record.get('provider') == 'modelscope-nvidia':
+        if engine == 'llama.cpp':
+            return [('server.pid', 'runtime/llama-server'), ('worker.pid', 'worker.py')]
+        return [('server.pid', 'runtime/bin/ollama'), ('worker.pid', 'worker.py')]
+    return [('server.pid', 'runtime/llama-server')]
 
 
 def stop_modelscope_service(
@@ -309,28 +471,90 @@ def stop_modelscope_service(
     modelscope_target_fn=None,
     modelscope_gateway_fn=None,
     remote_stop_code_fn=None,
+    verify_stop_code_fn=None,
 ):
     target_fn = modelscope_target_fn or modelscope_target
     gateway_fn = modelscope_gateway_fn or modelscope_gateway
     stop_code_fn = remote_stop_code_fn or remote_stop_code
+    verify_code_fn = verify_stop_code_fn or remote_verify_stopped_code
     client, row, instance = target_fn(config, record)
     if row is None or row.get('Status') in {'Stopped', 'Failed', 'Deleted'}:
-        return {'state': 'already_stopped', 'instance': instance}
+        return {'state': 'already_stopped', 'instance': instance, 'verified': True}
     if row.get('Status') != 'Running':
         raise Attention('魔搭实例处于过渡状态，未强行关闭，请稍后重试。')
     gateway = gateway_fn(config, record, client, row)
-    if record['kind'] == 'image':
-        processes = [('run/comfy.pid', 'source/ComfyUI/main.py')]
-    elif record['provider'] == 'modelscope-nvidia':
-        processes = [('server.pid', 'runtime/bin/ollama'), ('worker.pid', 'worker.py')]
-    else:
-        processes = [('server.pid', 'runtime/llama-server')]
-    processes = record.get('remote_processes', processes)
     connection = json.loads(Path(record['connection_file']).read_text(encoding='utf8'))
-    port = connection.get('remote_port', 18081 if record['kind'] == 'language' else None)
+    processes = _default_remote_processes(record, connection)
+    port = connection.get('remote_port', 18081 if record['kind'] == 'language' else (8188 if record['kind'] == 'image' else None))
     result = gateway.run(stop_code_fn(gateway.remote, record['kind'], processes, port), timeout=55)
+    # Post-stop secondary verification: independently confirm managed PIDs exited and port is closed.
+    try:
+        verify = gateway.run(verify_code_fn(gateway.remote, processes, port), timeout=20)
+    except Exception:
+        # If the container itself stopped concurrently, confirm via platform API before failing.
+        try:
+            current = next((r for r in client.notebooks() if r.get('InstanceId') == instance), None)
+        except Exception:
+            current = None
+        if current is None or current.get('Status') in {'Stopped', 'Failed', 'Deleted'}:
+            result['verified'] = True
+            result['instance_status'] = current.get('Status') if current else 'Deleted'
+            result['state'] = 'stopped'
+            return result
+        raise
+    if isinstance(verify, dict) and verify.get('verified') is False:
+        alive = verify.get('alive') or []
+        port_open = bool(verify.get('port_open'))
+        raise Attention(
+            f"魔搭停服二次核验未通过（残留进程：{', '.join(alive) or '无'}，端口占用：{'是' if port_open else '否'}），未标记已停止。"
+        )
+    if callable(emit):
+        emit('魔搭模型停服二次核验通过（进程已退出且端口已释放）。')
+    result['verified'] = True
     result['state'] = 'stopped'
     return result
+
+
+def stop_modelscope_instance(
+    client,
+    instance,
+    accelerator,
+    emit=None,
+    cancel=None,
+    *,
+    verify_rounds=2,
+    max_polls=30,
+    poll_interval=3,
+):
+    """Stop a ModelScope DSW instance and require consecutive secondary status confirmations."""
+    response = client.session.put(
+        'https://modelscope.cn/api/v1/notebooks/stop',
+        json={'InstanceId': instance, 'AcceleratorType': accelerator, 'Channel': 'dsw'},
+        timeout=25,
+    )
+    response.raise_for_status()
+    if not response.json().get('Success'):
+        raise Attention('魔搭未接受停止请求，未标记GPU已关闭。')
+    if callable(emit):
+        emit('已请求停止魔搭实例，等待平台二次核验确认；/mnt/workspace中的文件保留。')
+    required_confirmations = max(1, int(verify_rounds))
+    confirmed = 0
+    last_status = None
+    for _ in range(max_polls):
+        if cancel is not None and cancel.wait(poll_interval):
+            raise Stopped('已取消等待；平台停止请求仍可能继续完成。')
+        current = next((r for r in client.notebooks() if r.get('InstanceId') == instance), None)
+        status = current.get('Status') if isinstance(current, dict) else 'Deleted'
+        last_status = status
+        if status in {'Stopped', 'Deleted'}:
+            confirmed += 1
+            if confirmed >= required_confirmations:
+                return {'instance': instance, 'state': 'stopped'}
+        else:
+            if confirmed > 0 and callable(emit):
+                emit(f'魔搭停机二次核验检测到状态回弹为 {status}，继续等待真正停止…')
+            confirmed = 0
+    raise Attention(f'停止请求已发出，平台二次核验仍未确认已停止（最近状态：{last_status or "未知"}）。')
 
 
 def release_modelscope_instance(config, record, records, emit, cancel, *, modelscope_target_fn=None, target=None):
@@ -339,6 +563,8 @@ def release_modelscope_instance(config, record, records, emit, cancel, *, models
     client, row, instance = target if target is not None else target_fn(config, record)
     # A busy/unknown service sharing this instance prevents the entire GPU stop.
     for other in records:
+        if other.get('state') == 'stopped':
+            continue
         if other['provider'] not in {'modelscope-nvidia', 'modelscope-amd'}:
             continue
         try:
@@ -353,22 +579,16 @@ def release_modelscope_instance(config, record, records, emit, cancel, *, models
         return {'instance': instance, 'state': 'already_stopped'}
     if cancel.is_set():
         raise Stopped('已取消后续GPU释放。')
-    response = client.session.put(
-        'https://modelscope.cn/api/v1/notebooks/stop',
-        json={'InstanceId': instance, 'AcceleratorType': row['AcceleratorType'], 'Channel': 'dsw'},
-        timeout=25,
+    return stop_modelscope_instance(
+        client,
+        instance,
+        row['AcceleratorType'],
+        emit=emit,
+        cancel=cancel,
+        verify_rounds=2,
+        max_polls=30,
+        poll_interval=3,
     )
-    response.raise_for_status()
-    if not response.json().get('Success'):
-        raise Attention('魔搭未接受停止请求，未标记GPU已关闭。')
-    emit('已请求停止魔搭实例，等待平台确认；/mnt/workspace中的文件保留。')
-    for _ in range(30):
-        if cancel.wait(3):
-            raise Stopped('已取消等待；平台停止请求仍可能继续完成。')
-        current = next((r for r in client.notebooks() if r.get('InstanceId') == instance), None)
-        if current and current.get('Status') == 'Stopped':
-            return {'instance': instance, 'state': 'stopped'}
-    raise Attention('停止请求已发出，平台仍未确认已停止。')
 
 
 def import_modelscope_cookie_header(config, cookie_input, *, load_image_core_fn=None):

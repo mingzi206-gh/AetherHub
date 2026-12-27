@@ -39,13 +39,21 @@ def _artifact_urls(artifact):
     return (hf_official, hf_mirror, hf_official, hf_mirror)
 
 
-_HF_AUTH_HOSTS = {'huggingface.co', 'www.huggingface.co', 'hf-mirror.com'}
+_HF_AUTH_HOSTS = {'huggingface.co', 'www.huggingface.co'}
 _MS_AUTH_HOSTS = {'modelscope.cn', 'www.modelscope.cn', 'modelscope.ai', 'www.modelscope.ai'}
 
 
+def _is_official_hf_url(url):
+    parsed = urlsplit(str(url or ''))
+    return parsed.scheme.lower() == 'https' and (parsed.hostname or '').lower() in _HF_AUTH_HOSTS
+
+
 def _auth_token_for_url(url, artifact=None):
-    """Return Bearer token only when URL host matches the token's platform."""
-    host = (urlsplit(str(url or '')).hostname or '').lower()
+    """Return Bearer token only when URL uses HTTPS on the token's official platform host."""
+    parsed = urlsplit(str(url or ''))
+    if parsed.scheme.lower() != 'https':
+        return ''
+    host = (parsed.hostname or '').lower()
     art = artifact if isinstance(artifact, dict) else {}
     if host in _HF_AUTH_HOSTS:
         tok = (
@@ -312,7 +320,12 @@ def _download_with_hf_hub(artifact, partial, size, report):
     started = time.monotonic()
     report('downloading_model', completed=0, total=size, source='hf_hub')
     try:
-        hf_tok = _auth_token_for_url('https://huggingface.co/', artifact) or None
+        hf_endpoint = (os.environ.get('HF_ENDPOINT') or 'https://huggingface.co/').strip()
+        if _is_official_hf_url(hf_endpoint):
+            hf_tok = _auth_token_for_url(hf_endpoint, artifact) or None
+        else:
+            # Explicitly disable implicit HF token lookup when HF_ENDPOINT points to a third-party mirror.
+            hf_tok = False
         downloaded = Path(hf_hub_download(
             repo_id=artifact['repository'],
             revision=artifact['revision'],

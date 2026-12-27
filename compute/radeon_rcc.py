@@ -1,6 +1,7 @@
 """Official AMD Radeon Cloud CLI (RCC) device-link auth & /api/cli/* client (zero cookies, headless-native)."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -102,24 +103,105 @@ def _load_external_rcc_cli_token() -> dict | None:
     return None
 
 
-def load_rcc_credential(config=None, root=ROOT) -> dict | None:
+def _parse_expiry_timestamp(raw) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val <= 0:
+            return None
+        return val / 1000.0 if val > 1e12 else val
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        num = float(text)
+        if num <= 0:
+            return None
+        return num / 1000.0 if num > 1e12 else num
+    except ValueError:
+        pass
+    try:
+        iso = text[:-1] + '+00:00' if text.endswith(('Z', 'z')) else text
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def is_rcc_credential_expired(cred: dict | None, *, now: float | None = None, leeway_sec: float = 0.0) -> bool:
+    """Return True if an RCC credential record is missing, explicitly invalidated, or past expires_at."""
+    if not isinstance(cred, dict):
+        return True
+    tok = str(cred.get('access_token') or '').strip()
+    if not tok or tok.startswith('rc-'):
+        return True
+    if cred.get('expired') is True:
+        return True
+    status = str(cred.get('status') or '').strip().lower()
+    if status in {'expired', 'revoked', 'invalid', 'denied'}:
+        return True
+    exp_ts = _parse_expiry_timestamp(cred.get('expires_at'))
+    if exp_ts is not None:
+        cur = time.time() if now is None else float(now)
+        if exp_ts <= cur + float(leeway_sec):
+            return True
+    return False
+
+
+def _mark_local_rcc_expired(config, token: str, *, root=ROOT, reason: str = 'token_expired') -> None:
+    path = rcc_token_path(config, root)
+    if not path.is_file():
+        return
+    try:
+        data = json.loads(path.read_text(encoding='utf8'))
+        if not isinstance(data, dict):
+            return
+        if str(data.get('access_token') or '').strip() != str(token or '').strip():
+            return
+        if data.get('expired') is True and data.get('status') == 'expired':
+            return
+        data['expired'] = True
+        data['status'] = 'expired'
+        data['expired_reason'] = str(reason or 'token_expired')
+        data['expired_at'] = int(time.time())
+        atomic_json(path, data)
+        _chmod_private(path)
+    except Exception:
+        pass
+
+
+def load_rcc_credential(
+    config=None,
+    root=ROOT,
+    *,
+    include_expired: bool = False,
+    now: float | None = None,
+) -> dict | None:
     path = rcc_token_path(config, root)
     if path.is_file():
         try:
             data = json.loads(path.read_text(encoding='utf8'))
-            tok = str((data or {}).get('access_token') or '').strip()
-            if tok and not tok.startswith('rc-'):
-                data.setdefault('base_url', RCC_SITES[DEFAULT_RCC_SITE])
-                data.setdefault('site', DEFAULT_RCC_SITE)
-                data.setdefault('source', 'aetherhub_rcc')
-                return data
+            if isinstance(data, dict):
+                tok = str(data.get('access_token') or '').strip()
+                if tok and not tok.startswith('rc-'):
+                    data.setdefault('base_url', RCC_SITES[DEFAULT_RCC_SITE])
+                    data.setdefault('site', DEFAULT_RCC_SITE)
+                    data.setdefault('source', 'aetherhub_rcc')
+                    if include_expired or not is_rcc_credential_expired(data, now=now):
+                        return data
         except (OSError, ValueError):
             pass
-    return _load_external_rcc_cli_token()
+    ext = _load_external_rcc_cli_token()
+    if ext is not None and (include_expired or not is_rcc_credential_expired(ext, now=now)):
+        return ext
+    return None
 
 
-def has_rcc_credential(config=None, root=ROOT) -> bool:
-    return load_rcc_credential(config, root) is not None
+def has_rcc_credential(config=None, root=ROOT, *, now: float | None = None) -> bool:
+    return load_rcc_credential(config, root, include_expired=False, now=now) is not None
 
 
 def save_rcc_credential(config, record: dict, *, root=ROOT) -> Path:
@@ -474,6 +556,8 @@ def rcc_probe_account_and_instance(config, *, root=ROOT, session_factory=session
     try:
         r_acc = client.get(f'{base}/api/cli/account', headers=hdr, timeout=15)
         if r_acc.status_code in {401, 403}:
+            if cred.get('source') == 'aetherhub_rcc':
+                _mark_local_rcc_expired(config, cred['access_token'], root=root, reason=f'http_{r_acc.status_code}')
             return {'authenticated': False, 'via': 'rcc', 'reason': 'token_expired'}
         if not r_acc.ok:
             return {'authenticated': False, 'via': 'rcc', 'reason': f'http_{r_acc.status_code}'}
@@ -628,6 +712,8 @@ def rcc_create_instance(
         if r.status_code == 409 and ('already' in msg.lower() or code == 'instance_already_exists'):
             return {'status': 'already_active', 'via': 'rcc', 'message': msg or '已有运行中的 Radeon Cloud 实例。'}
         if r.status_code in {401, 403}:
+            if cred.get('source') == 'aetherhub_rcc':
+                _mark_local_rcc_expired(config, cred['access_token'], root=root, reason=f'http_{r.status_code}')
             return {'status': 'auth_required', 'via': 'rcc', 'message': msg or 'Radeon Cloud RCC 令牌已失效，请重新授权。'}
         return {'status': 'error', 'via': 'rcc', 'http_status': r.status_code, 'code': code, 'message': msg or f'HTTP {r.status_code}'}
     except requests.RequestException as exc:
@@ -651,6 +737,8 @@ def rcc_open_current_instance(config, *, root=ROOT, session_factory=session) -> 
         if r.status_code in {301, 302, 303, 307, 308} and r.headers.get('Location'):
             return {'url': str(r.headers['Location']).strip(), 'via': 'rcc'}
         if r.status_code in {401, 403}:
+            if cred.get('source') == 'aetherhub_rcc':
+                _mark_local_rcc_expired(config, cred['access_token'], root=root, reason=f'http_{r.status_code}')
             raise Attention('Radeon Cloud RCC 令牌已失效，请重新运行官方链接授权。')
         if not r.ok:
             raise Attention(f'通过 RCC 获取 Radeon Notebook 地址失败（HTTP {r.status_code}）。')
@@ -695,7 +783,7 @@ def rcc_delete_instance(config, *, root=ROOT, session_factory=session) -> dict:
 def rcc_logout(config, *, root=ROOT, session_factory=session) -> dict:
     """Revoke and delete the locally saved AetherHub RCC token."""
     path = rcc_token_path(config, root)
-    cred = load_rcc_credential(config, root=root)
+    cred = load_rcc_credential(config, root=root, include_expired=True)
     if cred and cred.get('source') == 'aetherhub_rcc':
         client = session_factory()
         try:

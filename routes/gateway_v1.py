@@ -9,6 +9,8 @@ from gateway import Attention
 from routes import anthropic_compat, context_guard, images_compat, responses_compat
 
 _FAILOVER_STATUSES = {502, 503, 504, 522, 524, 530}
+_FAILOVER_COOLDOWN_SEC = 15.0
+CIRCUIT_BREAKER_KEY = web.AppKey('v1_circuit_breaker', dict)
 
 
 async def iter_sse_lines(stream, *, max_line_bytes=8 * 1024 * 1024):
@@ -94,6 +96,50 @@ def _sanitize_chat_messages(messages: list) -> list:
 
 
 def register(app, ctx):
+    unhealthy_until: dict[str, float] = {}
+    app[CIRCUIT_BREAKER_KEY] = unhealthy_until
+
+    def _http_client(url: str):
+        resolver = getattr(ctx, 'http_client_for_url', None)
+        if callable(resolver):
+            return resolver(app, url)
+        try:
+            import app as app_mod
+            if hasattr(app_mod, 'http_client_for_url'):
+                return app_mod.http_client_for_url(app, url)
+        except Exception:
+            pass
+        return app[ctx.http_client_key]
+
+    def _mark_service_unhealthy(service_id: str, *, ttl_sec: float = _FAILOVER_COOLDOWN_SEC):
+        if service_id:
+            unhealthy_until[service_id] = time.monotonic() + ttl_sec
+
+    def _clear_service_unhealthy(service_id: str):
+        if service_id:
+            unhealthy_until.pop(service_id, None)
+
+    def _order_candidates(candidates: list[dict]) -> list[dict]:
+        if len(candidates) <= 1:
+            return candidates
+        now = time.monotonic()
+        healthy = []
+        tripped = []
+        for svc in candidates:
+            sid = svc.get('id') or ''
+            exp = unhealthy_until.get(sid)
+            if exp is not None and exp <= now:
+                unhealthy_until.pop(sid, None)
+                exp = None
+            if exp is not None and exp > now:
+                tripped.append(svc)
+            else:
+                healthy.append(svc)
+        if healthy:
+            return healthy
+        tripped.sort(key=lambda s: unhealthy_until.get(s.get('id') or '', 0.0))
+        return tripped
+
     def _record_metric(**kwargs):
         if ctx.metrics is not None:
             ctx.metrics.record(**kwargs)
@@ -145,9 +191,10 @@ def register(app, ctx):
         prepared = False
         model_label = service.get(client_ids.FIELD) or service['id']
         _begin_inflight(service['id'])
+        target_url = service['base_url'].rstrip('/') + '/chat/completions'
         try:
-            async with app[ctx.http_client_key].post(
-                service['base_url'].rstrip('/') + '/chat/completions',
+            async with _http_client(target_url).post(
+                target_url,
                 json=payload,
                 headers=headers,
                 allow_redirects=False,
@@ -167,12 +214,16 @@ def register(app, ctx):
                         status=upstream.status,
                         elapsed_ms=(time.perf_counter() - started) * 1000,
                     )
+                    if upstream.status in _FAILOVER_STATUSES:
+                        _mark_service_unhealthy(service['id'])
                     return web.json_response(
                         {'error': f'上游模型返回 HTTP {upstream.status}{extra}{hint}'},
                         status=502,
                     )
                 await response.prepare(request)
                 prepared = True
+                saw_done = False
+                saw_finish = False
                 async for raw_line in iter_sse_lines(upstream.content):
                     if not raw_line.startswith(b'data:'):
                         continue
@@ -180,32 +231,15 @@ def register(app, ctx):
                     if not data_str:
                         continue
                     if data_str == b'[DONE]':
-                        elapsed = max(time.perf_counter() - started, 0.001)
-                        ttft_ms = round((first_token - started) * 1000) if first_token else round(elapsed * 1000)
-                        tps = round(token_chunks / max(elapsed - ((first_token - started) if first_token else 0), 0.05), 1)
-                        metrics = {
-                            'ttft_ms': ttft_ms,
-                            'elapsed_s': round(elapsed, 2),
-                            'chunks': token_chunks,
-                            'tps': tps,
-                        }
-                        _record_metric(
-                            service_id=service['id'],
-                            model=model_label,
-                            endpoint='/api/services/chat',
-                            status=200,
-                            elapsed_ms=elapsed * 1000,
-                            ttft_ms=ttft_ms,
-                            tps=tps,
-                        )
-                        await response.write(f'event: metrics\ndata: {json.dumps(metrics)}\n\n'.encode('utf8'))
-                        await response.write(b'data: [DONE]\n\n')
+                        saw_done = True
                         break
                     try:
                         chunk = json.loads(data_str)
                     except ValueError:
                         continue
                     choices = chunk.get('choices') or []
+                    if choices and isinstance(choices[0], dict) and choices[0].get('finish_reason'):
+                        saw_finish = True
                     delta_obj = choices[0].get('delta') if choices and isinstance(choices[0], dict) else None
                     if isinstance(delta_obj, dict):
                         # Normalize Ollama's `reasoning` field to `reasoning_content` for unified UI rendering.
@@ -216,9 +250,43 @@ def register(app, ctx):
                                 first_token = time.perf_counter()
                             token_chunks += 1
                     await response.write(b'data: ' + json.dumps(chunk, ensure_ascii=False).encode('utf8') + b'\n\n')
+                if not (saw_done or saw_finish):
+                    _record_metric(
+                        service_id=service['id'],
+                        model=model_label,
+                        endpoint='/api/services/chat',
+                        status=502,
+                        elapsed_ms=(time.perf_counter() - started) * 1000,
+                    )
+                    _mark_service_unhealthy(service['id'])
+                    err_evt = json.dumps({'error': '流式传输提前中断（上游未完成响应）'}, ensure_ascii=False)
+                    await response.write(f'event: error\ndata: {err_evt}\n\n'.encode('utf8'))
+                    await response.write_eof()
+                    return response
+                elapsed = max(time.perf_counter() - started, 0.001)
+                ttft_ms = round((first_token - started) * 1000) if first_token else round(elapsed * 1000)
+                tps = round(token_chunks / max(elapsed - ((first_token - started) if first_token else 0), 0.05), 1)
+                metrics = {
+                    'ttft_ms': ttft_ms,
+                    'elapsed_s': round(elapsed, 2),
+                    'chunks': token_chunks,
+                    'tps': tps,
+                }
+                _clear_service_unhealthy(service['id'])
+                _record_metric(
+                    service_id=service['id'],
+                    model=model_label,
+                    endpoint='/api/services/chat',
+                    status=200,
+                    elapsed_ms=elapsed * 1000,
+                    ttft_ms=ttft_ms,
+                    tps=tps,
+                )
+                await response.write(f'event: metrics\ndata: {json.dumps(metrics)}\n\n'.encode('utf8'))
+                await response.write(b'data: [DONE]\n\n')
                 await response.write_eof()
                 return response
-        except (ClientError, TimeoutError, ValueError) as exc:
+        except (ClientError, TimeoutError, ValueError, OSError) as exc:
             _record_metric(
                 service_id=service['id'],
                 model=model_label,
@@ -226,6 +294,7 @@ def register(app, ctx):
                 status=502,
                 elapsed_ms=(time.perf_counter() - started) * 1000,
             )
+            _mark_service_unhealthy(service['id'])
             if not prepared:
                 return web.json_response({'error': f'模型连接失败：{type(exc).__name__}'}, status=502)
             try:
@@ -324,6 +393,7 @@ def register(app, ctx):
         )
         if not candidates:
             return _oai_error('Model unavailable for this key', 404)
+        candidates = _order_candidates(candidates)
 
         last_err = 'Model service unavailable'
         gw_settings = ctx.delivery.get_gateway_settings()
@@ -343,10 +413,11 @@ def register(app, ctx):
             headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
             started = time.perf_counter()
             prepared = False
+            target_url = service['base_url'].rstrip('/') + '/chat/completions'
             _begin_inflight(service['id'])
             try:
-                async with app[ctx.http_client_key].post(
-                    service['base_url'].rstrip('/') + '/chat/completions',
+                async with _http_client(target_url).post(
+                    target_url,
                     json=req_payload,
                     headers=headers,
                     allow_redirects=False,
@@ -361,8 +432,10 @@ def register(app, ctx):
                             elapsed_ms=(time.perf_counter() - started) * 1000,
                         )
                         last_err = f'Model service returned HTTP {upstream.status}' + (f': {detail}' if detail else '')
-                        if has_next and upstream.status in _FAILOVER_STATUSES:
-                            continue
+                        if upstream.status in _FAILOVER_STATUSES:
+                            _mark_service_unhealthy(service['id'])
+                            if has_next:
+                                continue
                         out_status = upstream.status if 400 <= upstream.status < 500 else 502
                         err_code = 'context_length_exceeded' if ('context' in detail.lower() and out_status == 400) else None
                         return _oai_error(last_err, out_status, code=err_code)
@@ -371,6 +444,7 @@ def register(app, ctx):
                         data = await upstream.json(content_type=None)
                         data['model'] = requested_model
                         elapsed_ms = (time.perf_counter() - started) * 1000
+                        _clear_service_unhealthy(service['id'])
                         _record_metric(
                             service_id=service['id'],
                             model=requested_model,
@@ -391,33 +465,62 @@ def register(app, ctx):
                     prepared = True
                     first_token = None
                     chunks = 0
+                    saw_done_or_finish = False
                     loop_guard = context_guard.StreamLoopGuard(enabled=bool(gw_settings.get('loop_guard_enabled', True)))
                     async for line in iter_sse_lines(upstream.content):
                         loop_tripped = False
-                        if line.startswith(b'data:') and line[5:].strip() not in (b'', b'[DONE]'):
-                            try:
-                                part = json.loads(line[5:])
-                                part['model'] = requested_model
-                                choices = part.get('choices') or []
-                                delta = choices[0].get('delta') if choices and isinstance(choices[0], dict) else None
-                                if isinstance(delta, dict) and (delta.get('content') or delta.get('reasoning_content') or delta.get('reasoning')):
-                                    if first_token is None:
-                                        first_token = time.perf_counter()
-                                    chunks += 1
-                                    piece = str(delta.get('content') or delta.get('reasoning_content') or delta.get('reasoning') or '')
-                                    if loop_guard.feed(piece):
-                                        choices[0]['finish_reason'] = 'length'
-                                        loop_tripped = True
-                                line = b'data: ' + json.dumps(part, ensure_ascii=False).encode('utf8') + b'\n'
-                            except ValueError:
-                                pass
+                        if line.startswith(b'data:'):
+                            raw_data = line[5:].strip()
+                            if raw_data == b'[DONE]':
+                                saw_done_or_finish = True
+                            elif raw_data:
+                                try:
+                                    part = json.loads(raw_data)
+                                    part['model'] = requested_model
+                                    choices = part.get('choices') or []
+                                    if choices and isinstance(choices[0], dict):
+                                        if choices[0].get('finish_reason'):
+                                            saw_done_or_finish = True
+                                        delta = choices[0].get('delta')
+                                        if isinstance(delta, dict) and (delta.get('content') or delta.get('reasoning_content') or delta.get('reasoning')):
+                                            if first_token is None:
+                                                first_token = time.perf_counter()
+                                            chunks += 1
+                                            piece = str(delta.get('content') or delta.get('reasoning_content') or delta.get('reasoning') or '')
+                                            if loop_guard.feed(piece):
+                                                choices[0]['finish_reason'] = 'length'
+                                                loop_tripped = True
+                                                saw_done_or_finish = True
+                                    line = b'data: ' + json.dumps(part, ensure_ascii=False).encode('utf8') + b'\n'
+                                except ValueError:
+                                    pass
                         await response.write(line)
                         if loop_tripped:
                             await response.write(b'\ndata: [DONE]\n\n')
                             break
+                    if not saw_done_or_finish:
+                        _mark_service_unhealthy(service['id'])
+                        _record_metric(
+                            service_id=service['id'],
+                            model=requested_model,
+                            endpoint='/v1/chat/completions',
+                            status=502,
+                            elapsed_ms=(time.perf_counter() - started) * 1000,
+                        )
+                        err_payload = {
+                            'error': {
+                                'message': 'Upstream stream ended prematurely before completion',
+                                'type': 'server_error',
+                                'code': 'upstream_stream_eof',
+                            }
+                        }
+                        await response.write(f'event: error\ndata: {json.dumps(err_payload, ensure_ascii=False)}\n\n'.encode('utf8'))
+                        await response.write_eof()
+                        return response
                     elapsed = max(time.perf_counter() - started, 0.001)
                     ttft_ms = round((first_token - started) * 1000) if first_token else round(elapsed * 1000)
                     tps = round(chunks / max(elapsed - ((first_token - started) if first_token else 0), 0.05), 1) if chunks else None
+                    _clear_service_unhealthy(service['id'])
                     _record_metric(
                         service_id=service['id'],
                         model=requested_model,
@@ -429,7 +532,8 @@ def register(app, ctx):
                     )
                     await response.write_eof()
                     return response
-            except (ClientError, TimeoutError, ValueError):
+            except (ClientError, TimeoutError, ValueError, OSError) as exc:
+                _mark_service_unhealthy(service['id'])
                 _record_metric(
                     service_id=service['id'],
                     model=requested_model,
@@ -443,6 +547,14 @@ def register(app, ctx):
                         continue
                     return _oai_error(last_err, 502)
                 try:
+                    err_payload = {
+                        'error': {
+                            'message': f'Upstream stream interrupted ({type(exc).__name__})',
+                            'type': 'server_error',
+                            'code': 'upstream_stream_error',
+                        }
+                    }
+                    await response.write(f'event: error\ndata: {json.dumps(err_payload, ensure_ascii=False)}\n\n'.encode('utf8'))
                     await response.write_eof()
                 except Exception:
                     pass
@@ -468,6 +580,7 @@ def register(app, ctx):
         candidates = ctx.delivery.resolve_gateway_candidates(grant, requested_model, health_services)
         if not candidates:
             return _oai_error('Model unavailable for this key', 404)
+        candidates = _order_candidates(candidates)
 
         last_err = 'Model service unavailable'
         for idx, service in enumerate(candidates):
@@ -475,10 +588,11 @@ def register(app, ctx):
             req_payload = dict(payload, model=service['model'])
             headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
             started = time.perf_counter()
+            target_url = service['base_url'].rstrip('/') + '/embeddings'
             _begin_inflight(service['id'])
             try:
-                async with app[ctx.http_client_key].post(
-                    service['base_url'].rstrip('/') + '/embeddings',
+                async with _http_client(target_url).post(
+                    target_url,
                     json=req_payload,
                     headers=headers,
                     allow_redirects=False,
@@ -493,12 +607,15 @@ def register(app, ctx):
                             elapsed_ms=elapsed_ms,
                         )
                         last_err = 'Model service returned HTTP ' + str(upstream.status)
-                        if has_next and upstream.status in _FAILOVER_STATUSES:
-                            continue
+                        if upstream.status in _FAILOVER_STATUSES:
+                            _mark_service_unhealthy(service['id'])
+                            if has_next:
+                                continue
                         return _oai_error(last_err, 502)
                     data = await upstream.json(content_type=None)
                     if isinstance(data, dict):
                         data['model'] = requested_model
+                    _clear_service_unhealthy(service['id'])
                     _record_metric(
                         service_id=service['id'],
                         model=requested_model,
@@ -507,7 +624,8 @@ def register(app, ctx):
                         elapsed_ms=elapsed_ms,
                     )
                     return web.json_response(data)
-            except (ClientError, TimeoutError, ValueError):
+            except (ClientError, TimeoutError, ValueError, OSError):
+                _mark_service_unhealthy(service['id'])
                 _record_metric(
                     service_id=service['id'],
                     model=requested_model,
@@ -539,6 +657,7 @@ def register(app, ctx):
         candidates = ctx.delivery.resolve_gateway_candidates(grant, requested_model, health_services)
         if not candidates:
             return _oai_error('Model unavailable for this key', 404)
+        candidates = _order_candidates(candidates)
 
         last_err = 'Model service unavailable'
         for idx, service in enumerate(candidates):
@@ -555,7 +674,7 @@ def register(app, ctx):
                 status_code = 502
                 data = None
                 for url_idx, target_url in enumerate(urls):
-                    async with app[ctx.http_client_key].post(
+                    async with _http_client(target_url).post(
                         target_url,
                         json=req_payload,
                         headers=headers,
@@ -577,11 +696,14 @@ def register(app, ctx):
                         elapsed_ms=elapsed_ms,
                     )
                     last_err = 'Model service returned HTTP ' + str(status_code)
-                    if has_next and status_code in _FAILOVER_STATUSES:
-                        continue
+                    if status_code in _FAILOVER_STATUSES:
+                        _mark_service_unhealthy(service['id'])
+                        if has_next:
+                            continue
                     return _oai_error(last_err, 502)
                 if isinstance(data, dict):
                     data['model'] = requested_model
+                _clear_service_unhealthy(service['id'])
                 _record_metric(
                     service_id=service['id'],
                     model=requested_model,
@@ -590,7 +712,8 @@ def register(app, ctx):
                     elapsed_ms=elapsed_ms,
                 )
                 return web.json_response(data)
-            except (ClientError, TimeoutError, ValueError):
+            except (ClientError, TimeoutError, ValueError, OSError):
+                _mark_service_unhealthy(service['id'])
                 _record_metric(
                     service_id=service['id'],
                     model=requested_model,
@@ -632,6 +755,7 @@ def register(app, ctx):
         )
         if not candidates:
             return _anthropic_error('Model unavailable for this key', 404, 'not_found_error')
+        candidates = _order_candidates(candidates)
 
         last_err = 'Model service unavailable'
         gw_settings = ctx.delivery.get_gateway_settings()
@@ -651,10 +775,11 @@ def register(app, ctx):
             headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
             started = time.perf_counter()
             prepared = False
+            target_url = service['base_url'].rstrip('/') + '/chat/completions'
             _begin_inflight(service['id'])
             try:
-                async with app[ctx.http_client_key].post(
-                    service['base_url'].rstrip('/') + '/chat/completions',
+                async with _http_client(target_url).post(
+                    target_url,
                     json=oai_payload,
                     headers=headers,
                     allow_redirects=False,
@@ -669,8 +794,10 @@ def register(app, ctx):
                             elapsed_ms=(time.perf_counter() - started) * 1000,
                         )
                         last_err = f'Model service returned HTTP {upstream.status}' + (f': {detail}' if detail else '')
-                        if has_next and upstream.status in _FAILOVER_STATUSES:
-                            continue
+                        if upstream.status in _FAILOVER_STATUSES:
+                            _mark_service_unhealthy(service['id'])
+                            if has_next:
+                                continue
                         out_status = upstream.status if 400 <= upstream.status < 500 else 502
                         err_type = 'invalid_request_error' if 400 <= out_status < 500 else 'api_error'
                         return _anthropic_error(last_err, out_status, err_type)
@@ -679,6 +806,7 @@ def register(app, ctx):
                         data = await upstream.json(content_type=None)
                         converted = anthropic_compat.openai_to_anthropic_response(data, requested_model)
                         elapsed_ms = (time.perf_counter() - started) * 1000
+                        _clear_service_unhealthy(service['id'])
                         _record_metric(
                             service_id=service['id'],
                             model=requested_model,
@@ -705,6 +833,7 @@ def register(app, ctx):
                         est_input_tokens=guard_report.get('estimated_input', 0),
                         loop_guard_enabled=bool(gw_settings.get('loop_guard_enabled', True)),
                     )
+                    _clear_service_unhealthy(service['id'])
                     _record_metric(
                         service_id=service['id'],
                         model=requested_model,
@@ -716,7 +845,8 @@ def register(app, ctx):
                     )
                     await response.write_eof()
                     return response
-            except (ClientError, TimeoutError, ValueError):
+            except (ClientError, TimeoutError, ValueError, OSError) as exc:
+                _mark_service_unhealthy(service['id'])
                 _record_metric(
                     service_id=service['id'],
                     model=requested_model,
@@ -730,6 +860,15 @@ def register(app, ctx):
                         continue
                     return _anthropic_error(last_err, 502, 'api_error')
                 try:
+                    if not getattr(exc, 'emitted', False):
+                        err_evt = {
+                            'type': 'error',
+                            'error': {
+                                'type': 'api_error',
+                                'message': f'Upstream stream interrupted ({type(exc).__name__})',
+                            },
+                        }
+                        await response.write(f'event: error\ndata: {json.dumps(err_evt, ensure_ascii=False)}\n\n'.encode('utf8'))
                     await response.write_eof()
                 except Exception:
                     pass
@@ -779,6 +918,7 @@ def register(app, ctx):
         )
         if not candidates:
             return _oai_error('Model unavailable for this key', 404)
+        candidates = _order_candidates(candidates)
 
         last_err = 'Model service unavailable'
         gw_settings = ctx.delivery.get_gateway_settings()
@@ -798,10 +938,11 @@ def register(app, ctx):
             headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
             started = time.perf_counter()
             prepared = False
+            target_url = service['base_url'].rstrip('/') + '/chat/completions'
             _begin_inflight(service['id'])
             try:
-                async with app[ctx.http_client_key].post(
-                    service['base_url'].rstrip('/') + '/chat/completions',
+                async with _http_client(target_url).post(
+                    target_url,
                     json=oai_payload,
                     headers=headers,
                     allow_redirects=False,
@@ -816,8 +957,10 @@ def register(app, ctx):
                             elapsed_ms=(time.perf_counter() - started) * 1000,
                         )
                         last_err = f'Model service returned HTTP {upstream.status}' + (f': {detail}' if detail else '')
-                        if has_next and upstream.status in _FAILOVER_STATUSES:
-                            continue
+                        if upstream.status in _FAILOVER_STATUSES:
+                            _mark_service_unhealthy(service['id'])
+                            if has_next:
+                                continue
                         out_status = upstream.status if 400 <= upstream.status < 500 else 502
                         err_code = 'context_length_exceeded' if ('context' in detail.lower() and out_status == 400) else None
                         return _oai_error(last_err, out_status, code=err_code)
@@ -830,6 +973,7 @@ def register(app, ctx):
                             est_input_tokens=guard_report.get('estimated_input', 0),
                         )
                         elapsed_ms = (time.perf_counter() - started) * 1000
+                        _clear_service_unhealthy(service['id'])
                         _record_metric(
                             service_id=service['id'],
                             model=requested_model,
@@ -856,6 +1000,7 @@ def register(app, ctx):
                         est_input_tokens=guard_report.get('estimated_input', 0),
                         loop_guard_enabled=bool(gw_settings.get('loop_guard_enabled', True)),
                     )
+                    _clear_service_unhealthy(service['id'])
                     _record_metric(
                         service_id=service['id'],
                         model=requested_model,
@@ -867,7 +1012,8 @@ def register(app, ctx):
                     )
                     await response.write_eof()
                     return response
-            except (ClientError, TimeoutError, ValueError):
+            except (ClientError, TimeoutError, ValueError, OSError) as exc:
+                _mark_service_unhealthy(service['id'])
                 _record_metric(
                     service_id=service['id'],
                     model=requested_model,
@@ -881,6 +1027,20 @@ def register(app, ctx):
                         continue
                     return _oai_error(last_err, 502)
                 try:
+                    if not getattr(exc, 'emitted', False):
+                        failed_evt = {
+                            'type': 'response.failed',
+                            'response': {
+                                'object': 'response',
+                                'status': 'failed',
+                                'model': requested_model,
+                                'error': {
+                                    'code': 'upstream_stream_error',
+                                    'message': f'Upstream stream interrupted ({type(exc).__name__})',
+                                },
+                            },
+                        }
+                        await response.write(f'event: response.failed\ndata: {json.dumps(failed_evt, ensure_ascii=False)}\n\n'.encode('utf8'))
                     await response.write_eof()
                 except Exception:
                     pass
@@ -929,9 +1089,10 @@ def register(app, ctx):
         }
         headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
         started = time.perf_counter()
+        target_url = service['base_url'].rstrip('/') + '/chat/completions'
         try:
-            async with app[ctx.http_client_key].post(
-                service['base_url'].rstrip('/') + '/chat/completions',
+            async with _http_client(target_url).post(
+                target_url,
                 json=probe_payload,
                 headers=headers,
                 allow_redirects=False,
@@ -1020,15 +1181,17 @@ def register(app, ctx):
 
         if not candidates:
             return _oai_error('Visual model unavailable for this key', 404)
+        candidates = _order_candidates(candidates)
 
         last_err = 'Visual service unavailable'
         for idx, service in enumerate(candidates):
             has_next = idx + 1 < len(candidates)
             started = time.perf_counter()
+            visual_base = str(service.get('bridge_base') or service.get('ui_url') or service.get('base_url') or '')
             _begin_inflight(service['id'])
             try:
                 status, result = await images_compat.generate_on_service(
-                    app[ctx.http_client_key],
+                    _http_client(visual_base),
                     service,
                     spec,
                     ctx.root,
@@ -1045,10 +1208,13 @@ def register(app, ctx):
                 ttft_ms=elapsed_ms if status == 200 else None,
             )
             if status == 200 and isinstance(result, dict):
+                _clear_service_unhealthy(service['id'])
                 return web.json_response(result)
             last_err = str(result) if isinstance(result, str) else f'Visual service returned HTTP {status}'
-            if has_next and status in _FAILOVER_STATUSES:
-                continue
+            if status in _FAILOVER_STATUSES:
+                _mark_service_unhealthy(service['id'])
+                if has_next:
+                    continue
             return _oai_error(last_err, 504 if status == 504 else 502)
         return _oai_error(last_err, 502)
 
@@ -1081,6 +1247,7 @@ def register(app, ctx):
         candidates = ctx.delivery.resolve_gateway_candidates(grant, requested_model, health_services)
         if not candidates:
             return _oai_error('Model unavailable for this key', 404)
+        candidates = _order_candidates(candidates)
 
         from aiohttp import FormData
         last_err = 'Audio service unavailable'
@@ -1094,10 +1261,11 @@ def register(app, ctx):
                     form.add_field(key_name, str(post_data.get(key_name)))
             headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
             started = time.perf_counter()
+            target_url = service['base_url'].rstrip('/') + '/audio/transcriptions'
             _begin_inflight(service['id'])
             try:
-                async with app[ctx.http_client_key].post(
-                    service['base_url'].rstrip('/') + '/audio/transcriptions',
+                async with _http_client(target_url).post(
+                    target_url,
                     data=form,
                     headers=headers,
                     allow_redirects=False,
@@ -1112,10 +1280,13 @@ def register(app, ctx):
                             elapsed_ms=elapsed_ms,
                         )
                         last_err = 'Audio service returned HTTP ' + str(upstream.status)
-                        if has_next and upstream.status in _FAILOVER_STATUSES:
-                            continue
+                        if upstream.status in _FAILOVER_STATUSES:
+                            _mark_service_unhealthy(service['id'])
+                            if has_next:
+                                continue
                         return _oai_error(last_err, 502)
                     body_bytes = await upstream.read()
+                    _clear_service_unhealthy(service['id'])
                     _record_metric(
                         service_id=service['id'],
                         model=requested_model,
@@ -1124,7 +1295,8 @@ def register(app, ctx):
                         elapsed_ms=elapsed_ms,
                     )
                     return web.Response(body=body_bytes, content_type=upstream.content_type or 'application/json')
-            except (ClientError, TimeoutError):
+            except (ClientError, TimeoutError, OSError):
+                _mark_service_unhealthy(service['id'])
                 _record_metric(
                     service_id=service['id'],
                     model=requested_model,
@@ -1156,6 +1328,7 @@ def register(app, ctx):
         candidates = ctx.delivery.resolve_gateway_candidates(grant, requested_model, health_services)
         if not candidates:
             return _oai_error('Model unavailable for this key', 404)
+        candidates = _order_candidates(candidates)
 
         last_err = 'TTS service unavailable'
         for idx, service in enumerate(candidates):
@@ -1163,10 +1336,11 @@ def register(app, ctx):
             req_payload = dict(payload, model=service['model'])
             headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
             started = time.perf_counter()
+            target_url = service['base_url'].rstrip('/') + '/audio/speech'
             _begin_inflight(service['id'])
             try:
-                async with app[ctx.http_client_key].post(
-                    service['base_url'].rstrip('/') + '/audio/speech',
+                async with _http_client(target_url).post(
+                    target_url,
                     json=req_payload,
                     headers=headers,
                     allow_redirects=False,
@@ -1181,10 +1355,13 @@ def register(app, ctx):
                             elapsed_ms=elapsed_ms,
                         )
                         last_err = 'TTS service returned HTTP ' + str(upstream.status)
-                        if has_next and upstream.status in _FAILOVER_STATUSES:
-                            continue
+                        if upstream.status in _FAILOVER_STATUSES:
+                            _mark_service_unhealthy(service['id'])
+                            if has_next:
+                                continue
                         return _oai_error(last_err, 502)
                     audio_bytes = await upstream.read()
+                    _clear_service_unhealthy(service['id'])
                     _record_metric(
                         service_id=service['id'],
                         model=requested_model,
@@ -1193,7 +1370,8 @@ def register(app, ctx):
                         elapsed_ms=elapsed_ms,
                     )
                     return web.Response(body=audio_bytes, content_type=upstream.content_type or 'audio/wav')
-            except (ClientError, TimeoutError):
+            except (ClientError, TimeoutError, OSError):
+                _mark_service_unhealthy(service['id'])
                 _record_metric(
                     service_id=service['id'],
                     model=requested_model,
@@ -1224,6 +1402,7 @@ def register(app, ctx):
         candidates = ctx.delivery.resolve_gateway_candidates(grant, requested_model, health_services)
         if not candidates:
             return _oai_error('Model unavailable for this key', 404)
+        candidates = _order_candidates(candidates)
 
         last_err = 'Video service unavailable'
         for idx, service in enumerate(candidates):
@@ -1231,10 +1410,11 @@ def register(app, ctx):
             req_payload = dict(payload, model=service['model'])
             headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
             started = time.perf_counter()
+            target_url = service['base_url'].rstrip('/') + '/videos/generations'
             _begin_inflight(service['id'])
             try:
-                async with app[ctx.http_client_key].post(
-                    service['base_url'].rstrip('/') + '/videos/generations',
+                async with _http_client(target_url).post(
+                    target_url,
                     json=req_payload,
                     headers=headers,
                     allow_redirects=False,
@@ -1249,13 +1429,16 @@ def register(app, ctx):
                             elapsed_ms=elapsed_ms,
                         )
                         last_err = 'Video service returned HTTP ' + str(upstream.status)
-                        if has_next and upstream.status in _FAILOVER_STATUSES:
-                            continue
+                        if upstream.status in _FAILOVER_STATUSES:
+                            _mark_service_unhealthy(service['id'])
+                            if has_next:
+                                continue
                         return _oai_error(last_err, 502)
                     data = await upstream.json(content_type=None)
                     if isinstance(data, dict):
                         data['model'] = requested_model
                         data['service_id'] = service['id']
+                    _clear_service_unhealthy(service['id'])
                     _record_metric(
                         service_id=service['id'],
                         model=requested_model,
@@ -1264,7 +1447,8 @@ def register(app, ctx):
                         elapsed_ms=elapsed_ms,
                     )
                     return web.json_response(data, status=upstream.status)
-            except (ClientError, TimeoutError, ValueError):
+            except (ClientError, TimeoutError, ValueError, OSError):
+                _mark_service_unhealthy(service['id'])
                 _record_metric(
                     service_id=service['id'],
                     model=requested_model,
@@ -1291,12 +1475,14 @@ def register(app, ctx):
             candidates = ctx.delivery.resolve_gateway_candidates(grant, model_hint, health_services)
         else:
             candidates = [s for s in grant.get('services', []) if s.get('status') == 'ready' and s.get('base_url')]
+        candidates = _order_candidates(candidates)
         for service in candidates:
             headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
             qs = '?' + request.query_string if request.query_string else ''
+            target_url = service['base_url'].rstrip('/') + f'/videos/{job_id}{qs}'
             try:
-                async with app[ctx.http_client_key].get(
-                    service['base_url'].rstrip('/') + f'/videos/{job_id}{qs}',
+                async with _http_client(target_url).get(
+                    target_url,
                     headers=headers,
                     allow_redirects=False,
                 ) as upstream:
@@ -1305,7 +1491,7 @@ def register(app, ctx):
                     if 200 <= upstream.status < 300:
                         data = await upstream.json(content_type=None)
                         return web.json_response(data)
-            except (ClientError, TimeoutError, ValueError):
+            except (ClientError, TimeoutError, ValueError, OSError):
                 continue
         return _oai_error('Video job not found', 404)
 

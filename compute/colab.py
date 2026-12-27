@@ -335,6 +335,7 @@ def delete_colab_account(config, account_file: str, *, root=ROOT) -> dict:
 _KEEPALIVE_SNIPPET = r"""
 import hashlib, json, os, sys
 replica_root, wb_root, account, endpoint, runtime_id, mode, remote_root, min_ccu_str = sys.argv[1:9]
+send_ka = (sys.argv[9] != '0') if len(sys.argv) > 9 else (mode != 'ccu_check')
 min_ccu = float(min_ccu_str or '0')
 sys.path.insert(0, wb_root)
 from compute.colab_runtime import resolve_colab_helpers
@@ -344,6 +345,7 @@ _, sess = credentials(account)
 cli = Client(Prod(), sess)
 target_ep = endpoint
 target_proxy = None
+found_in_assignments = False
 try:
     assignments = cli.list_assignments()
 except Exception as exc:
@@ -356,21 +358,37 @@ for a in assignments:
     if (endpoint and ep == endpoint) or (runtime_id and rid == runtime_id) or (not endpoint and not runtime_id):
         target_ep = ep
         target_proxy = p
+        found_in_assignments = True
         break
 if not target_ep:
     print(json.dumps({'ok': False, 'reason': 'no_endpoint', 'gone': True}))
     raise SystemExit(0)
 
 if mode == 'unassign':
+    if not found_in_assignments and (endpoint or runtime_id):
+        print(json.dumps({'ok': True, 'released': True, 'gone': True, 'reason': 'already_gone', 'endpoint': target_ep}))
+        raise SystemExit(0)
     try:
         cli.unassign(target_ep)
         print(json.dumps({'ok': True, 'released': True, 'endpoint': target_ep}))
     except Exception as exc:
-        print(json.dumps({'ok': False, 'released': False, 'reason': type(exc).__name__, 'endpoint': target_ep}))
+        status = getattr(exc, 'status_code', None) or getattr(exc, 'status', None)
+        resp = getattr(exc, 'response', None)
+        if status is None and resp is not None:
+            status = getattr(resp, 'status_code', None)
+        msg = str(exc or '').lower()
+        is_gone = (status == 404) or ('404' in msg) or ('not found' in msg)
+        print(json.dumps({
+            'ok': bool(is_gone),
+            'released': bool(is_gone),
+            'gone': bool(is_gone),
+            'reason': 'already_gone' if is_gone else type(exc).__name__,
+            'endpoint': target_ep,
+        }))
     raise SystemExit(0)
 
 out = {'ok': False, 'endpoint': target_ep}
-# Check CCU floor when configured
+# Check CCU floor when configured (runs even when keepalive_enabled=False)
 if min_ccu > 0:
     try:
         usage = cli.get_consumption_user_info()
@@ -381,41 +399,50 @@ if min_ccu > 0:
             out.update(ok=True, released=True, reason='ccu_floor_reached')
             print(json.dumps(out))
             raise SystemExit(0)
-    except Exception:
-        pass
+        if mode == 'ccu_check':
+            out['ok'] = True
+    except Exception as exc:
+        if mode == 'ccu_check':
+            out['reason'] = type(exc).__name__
 
-# Layer 1: TFE tunnel keep-alive (with authuser=0 & colab-cli agent header)
-url = f'https://colab.research.google.com/tun/m/{target_ep}/keep-alive/?authuser=0'
-try:
-    r = sess.get(url, headers={'X-Colab-Tunnel': 'Google', 'X-Colab-Client-Agent': 'colab-cli'}, timeout=12)
-    out['status'] = r.status_code
-    out['ok'] = bool(r.ok)
-    if r.status_code in (401, 404):
-        out['gone'] = True
-except Exception as exc:
-    out['reason'] = type(exc).__name__
+if mode == 'ccu_check':
+    print(json.dumps(out))
+    raise SystemExit(0)
+
+# Layer 1: TFE tunnel keep-alive (only when keepalive is enabled)
+if send_ka:
+    url = f'https://colab.research.google.com/tun/m/{target_ep}/keep-alive/?authuser=0'
+    try:
+        r = sess.get(url, headers={'X-Colab-Tunnel': 'Google', 'X-Colab-Client-Agent': 'colab-cli'}, timeout=12)
+        out['status'] = r.status_code
+        out['ok'] = bool(r.ok)
+        if r.status_code in (401, 404):
+            out['gone'] = True
+    except Exception as exc:
+        out['reason'] = type(exc).__name__
 
 # Layer 2 + Layer 3: Kernel activity / proxy token refresh + lightweight execution heartbeat
-# (resets Colab 90-min frontend kernel idle reaper even when workloads run in detached subprocesses)
+# and Tunnel 530 self-heal (cf_url.txt recovery works even when keepalive is disabled)
 if mode in ('kernel', 'recover_url') and target_proxy and getattr(target_proxy, 'url', None):
     p_url = target_proxy.url.rstrip('/')
     p_tok = target_proxy.token
     hdrs = {'X-Colab-Runtime-Proxy-Token': p_tok}
     params = {'colab-runtime-proxy-token': p_tok}
-    try:
-        kr = sess.get(p_url + '/api/kernels', params=params, headers=hdrs, timeout=10)
-        out['kernels_status'] = kr.status_code
-        if kr.ok:
-            out['ok'] = True
-    except Exception:
-        pass
-    if mode == 'kernel' and callable(execute_script):
+    if send_ka:
         try:
-            execute_script(sess, p_url, p_tok, "import time; print('ka', int(time.time()))", timeout=15, filename='<aetherhub-ka>')
-            out['kernel_exec_ok'] = True
-            out['ok'] = True
-        except Exception as kexc:
-            out['kernel_exec_warn'] = type(kexc).__name__
+            kr = sess.get(p_url + '/api/kernels', params=params, headers=hdrs, timeout=10)
+            out['kernels_status'] = kr.status_code
+            if kr.ok:
+                out['ok'] = True
+        except Exception:
+            pass
+        if mode == 'kernel' and callable(execute_script):
+            try:
+                execute_script(sess, p_url, p_tok, "import time; print('ka', int(time.time()))", timeout=15, filename='<aetherhub-ka>')
+                out['kernel_exec_ok'] = True
+                out['ok'] = True
+            except Exception as kexc:
+                out['kernel_exec_warn'] = type(kexc).__name__
     # Tunnel 530 self-heal: read latest cf_url.txt via Contents API
     if mode == 'recover_url' and remote_root:
         rel = remote_root.removeprefix('/content/').strip('/')
@@ -424,8 +451,9 @@ if mode in ('kernel', 'recover_url') and target_proxy and getattr(target_proxy, 
                 cr = sess.get(f'{p_url}/api/contents/content/{rel}/cf_url.txt', params=params, headers=hdrs, timeout=10)
                 if cr.status_code == 200:
                     val = str(cr.json().get('content') or '').strip()
-                    if val.startswith('https://') and ('.trycloudflare.com' in val or '.pinggy.' in val or '.lhr.life' in val):
+                    if val.startswith('https://') and ('.trycloudflare.com' in val or '.pinggy.' in val or '.pinggy-free.' in val or '.lhr.life' in val):
                         out['cf_url'] = val
+                        out['ok'] = True
             except Exception:
                 pass
 
@@ -473,8 +501,7 @@ def ping_paid_colab_keepalive(
     if not isinstance(services, dict) or not services:
         return []
     opts = colab_settings(config)
-    if not opts['keepalive_enabled']:
-        return []
+    keepalive_enabled = bool(opts['keepalive_enabled'])
 
     now_mono = time.monotonic()
     now_wall = time.time()
@@ -487,6 +514,7 @@ def ping_paid_colab_keepalive(
             continue
         if svc.get('machine') not in {'colab-a100', 'colab-t4'}:
             continue
+        is_paid = svc.get('machine') == 'colab-a100'
         m_info = metrics_map.get(sid) if isinstance(metrics_map, dict) else None
         inflight = int((m_info or {}).get('inflight') or 0)
         last_used = (m_info or {}).get('last_used_at')
@@ -501,11 +529,15 @@ def ping_paid_colab_keepalive(
             and h_info.get('status_code') in {502, 530}
         )
         should_idle_release = bool(
-            svc.get('machine') == 'colab-a100'
+            is_paid
             and opts['idle_release_sec'] > 0
             and inflight == 0
             and idle_sec >= opts['idle_release_sec']
         )
+        needs_ccu_check = bool(is_paid and opts['min_ccu_floor'] > 0)
+
+        if not keepalive_enabled and not should_idle_release and not needs_tunnel_heal and not needs_ccu_check:
+            continue
 
         with _KEEPALIVE_LOCK:
             last = _LAST_KEEPALIVE_TS.get(sid, 0.0)
@@ -513,26 +545,27 @@ def ping_paid_colab_keepalive(
             if not should_idle_release and not needs_tunnel_heal and (now_mono - last < interval_sec):
                 continue
             _LAST_KEEPALIVE_TS[sid] = now_mono
-            mode = 'tfe'
             if should_idle_release:
                 mode = 'unassign'
             elif needs_tunnel_heal:
                 mode = 'recover_url'
+            elif not keepalive_enabled:
+                mode = 'ccu_check'
             elif now_mono - last_k >= kernel_interval_sec:
                 mode = 'kernel'
                 _LAST_KERNEL_PING_TS[sid] = now_mono
+            else:
+                mode = 'tfe'
         targets.append((sid, svc, mode))
     if not targets:
         return []
 
-    replica_root = Path(config.get('colab_replica_root', str(Path(root).parent / 'colab-replica'))).resolve()
-    venv_py = replica_root / '.venv/Scripts/python.exe'
-    if not venv_py.is_file():
-        venv_py = replica_root / '.venv/bin/python'
-    if not venv_py.is_file() or not (replica_root / '_colab_persist_drive.py').is_file():
+    venv_py, replica_root = _replica_venv_python(config, root=root)
+    if not venv_py:
         return []
 
     results = []
+    send_ka_flag = '1' if keepalive_enabled else '0'
     for sid, svc, mode in targets:
         account, endpoint, runtime_id, remote_root = _resolve_colab_service_meta(config, svc)
         floor = opts['min_ccu_floor'] if svc.get('machine') == 'colab-a100' else 0.0
@@ -541,7 +574,7 @@ def ping_paid_colab_keepalive(
                 [
                     str(venv_py), '-B', '-X', 'utf8', '-c', _KEEPALIVE_SNIPPET,
                     str(replica_root), str(Path(root).resolve()),
-                    account, endpoint, runtime_id, mode, remote_root, str(floor),
+                    account, endpoint, runtime_id, mode, remote_root, str(floor), send_ka_flag,
                 ],
                 capture_output=True,
                 text=True,
@@ -564,8 +597,8 @@ def ping_paid_colab_keepalive(
                             atomic_json(Path(conn_path), cdata)
                         except Exception:
                             pass
-            # Mark locally stopped if safety valve unassigned the GPU
-            if res.get('released') and delivery is not None:
+            # Mark locally stopped if safety valve unassigned the GPU (or confirmed already gone on unassign)
+            if (res.get('released') or (mode == 'unassign' and res.get('gone'))) and delivery is not None:
                 try:
                     delivery.dismiss_service(sid)
                 except Exception:

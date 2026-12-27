@@ -188,6 +188,165 @@ def _read_contents_text(session_obj, proxy, rel_path, timeout=20):
     return content if isinstance(content, str) else json.dumps(content)
 
 
+def _read_contents_json(session_obj, proxy, rel_path, timeout=20):
+    try:
+        resp = session_obj.request(
+            'GET',
+            proxy.url.rstrip('/') + '/api/contents/content/' + rel_path.lstrip('/'),
+            params={'colab-runtime-proxy-token': proxy.token},
+            headers={'X-Colab-Runtime-Proxy-Token': proxy.token},
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+    if getattr(resp, 'status_code', None) != 200:
+        return None
+    try:
+        content = resp.json().get('content')
+        parsed = json.loads(content) if isinstance(content, str) else content
+        return parsed if isinstance(parsed, dict) else None
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _load_adopted_leases(control):
+    """Load explicitly adopted Colab runtime endpoints/runtime_ids from control and lease ledger."""
+    endpoints = {}
+    runtime_ids = {}
+    raw_eps = (control or {}).get('adopted_endpoints')
+    if isinstance(raw_eps, list):
+        for item in raw_eps:
+            if isinstance(item, str) and item.strip():
+                endpoints[item.strip()] = {}
+            elif isinstance(item, dict):
+                ep = str(item.get('endpoint') or '').strip()
+                rid = str(item.get('runtime_id') or '').strip()
+                if ep:
+                    endpoints[ep] = dict(item)
+                if rid:
+                    runtime_ids[rid] = dict(item)
+
+    wb_root = Path((control or {}).get('workbench_root') or Path(__file__).resolve().parent)
+    lease_file = wb_root / 'private' / 'colab-runtime-leases.json'
+    if lease_file.is_file():
+        try:
+            data = json.loads(lease_file.read_text(encoding='utf8'))
+            leases = data.get('leases') if isinstance(data, dict) else None
+            if isinstance(leases, dict):
+                for ep, val in leases.items():
+                    if not isinstance(val, dict):
+                        continue
+                    clean_ep = str(ep or val.get('endpoint') or '').strip()
+                    clean_rid = str(val.get('runtime_id') or '').strip()
+                    if clean_ep:
+                        endpoints[clean_ep] = dict(val)
+                    if clean_rid:
+                        runtime_ids[clean_rid] = dict(val)
+        except Exception:
+            pass
+    return {'endpoints': endpoints, 'runtime_ids': runtime_ids}
+
+
+def _is_explicitly_adopted(adopted_info, account, assignment, runtime_id):
+    """Return True only when this exact runtime was explicitly adopted via ColabRuntimeRegistry or control."""
+    if not adopted_info:
+        return False
+    ep = str(getattr(assignment, 'endpoint', '') or '').strip()
+    if ep and ep in adopted_info.get('endpoints', {}):
+        lease = adopted_info['endpoints'][ep]
+        lease_acc = str((lease or {}).get('account') or '').strip()
+        if not lease_acc or lease_acc == account:
+            return True
+    if runtime_id and runtime_id in adopted_info.get('runtime_ids', {}):
+        lease = adopted_info['runtime_ids'][runtime_id]
+        lease_acc = str((lease or {}).get('account') or '').strip()
+        if not lease_acc or lease_acc == account:
+            return True
+    return False
+
+
+def _is_previous_deployment_active(session_obj, proxy, marker_value):
+    """Return True if an existing ai-workbench deployment on a warm runtime appears still active."""
+    prev_remote = str((marker_value or {}).get('remote_root') or '').strip()
+    prev_dep = str((marker_value or {}).get('deployment_id') or '').strip()
+    if not prev_remote:
+        return False
+    prev_rel = prev_remote.removeprefix('/content/').strip('/')
+    if not prev_rel:
+        return False
+    receipt = _read_contents_json(session_obj, proxy, f'{prev_rel}/workbench-stop-receipt.json', timeout=15)
+    if isinstance(receipt, dict) and receipt.get('model_stopped') is True:
+        if not prev_dep or receipt.get('deployment_id') == prev_dep:
+            return False
+    status = _read_contents_json(session_obj, proxy, f'{prev_rel}/status.json', timeout=15)
+    if not isinstance(status, dict):
+        return False
+    stage = str(status.get('stage') or '').strip().lower()
+    if not stage or stage in {'failed', 'stopped'}:
+        return False
+    return True
+
+
+def _build_launch_script(remote, source, artifacts_src, hub_tokens_json, port, api_key, alias, min_mib):
+    """Build remote launch script that atomically clears stale stop/status/tunnel artifacts before starting setup.py."""
+    prefix = (
+        "from pathlib import Path\n"
+        "import json,os,subprocess,sys,time,requests\n"
+        "root=Path(" + repr(remote) + ");root.mkdir(parents=True,exist_ok=True)\n"
+    )
+    body = """active=False
+pidfile=root/'setup.pid'
+if pidfile.exists():
+ try:
+  pid=int(pidfile.read_text());active=str(root/'setup.py').encode() in (Path('/proc')/str(pid)/'cmdline').read_bytes()
+ except (OSError,ValueError):pass
+ready=False
+try:
+ r=requests.get(BASE+'/v1/models',headers={'Authorization':'Bearer '+KEY},timeout=2)
+ ready=r.ok and ALIAS in [m['id'] for m in r.json().get('data',[])] and (root/'cf_url.txt').exists()
+except requests.RequestException:pass
+changed=(root/'setup.py').exists() and (root/'setup.py').read_text(encoding='utf8')!=SOURCE
+if changed and not active:ready=False
+if not active and not ready:
+ check=subprocess.run(['nvidia-smi','--query-gpu=memory.free','--format=csv,noheader,nounits'],capture_output=True,text=True,check=True)
+ if int(check.stdout.strip().splitlines()[0])<MIN_MIB:raise RuntimeError('Colab空闲显存不足；其他服务保持运行，请先检查原运行时。')
+ import socket
+ with socket.socket() as probe:
+  if probe.connect_ex(('127.0.0.1',PORT))==0:raise RuntimeError('Selected model port is occupied; existing service preserved')
+ for stale_name in ('workbench-stop-receipt.json','cf_url.txt','cf_url.tmp','status.json','status.tmp'):
+  try:
+   (root/stale_name).unlink(missing_ok=True)
+  except OSError:
+   pass
+ if ARTIFACTS_SRC:
+  (root/'model_artifacts.py').write_text(ARTIFACTS_SRC,encoding='utf8')
+ if HUB_TOKENS_JSON:
+  tp=root/'.hub-tokens.json'
+  tp.write_text(HUB_TOKENS_JSON,encoding='utf8')
+  tp.chmod(0o600)
+ (root/'setup.py').write_text(SOURCE,encoding='utf8')
+ if (root/'setup.log').exists():
+  import shutil
+  shutil.copy2(root/'setup.log',root/('setup-before-'+str(time.time_ns())+'.log'))
+ with (root/'setup.log').open('wb') as log:
+  p=subprocess.Popen([sys.executable,'-u',str(root/'setup.py')],stdout=log,stderr=log,stdin=subprocess.DEVNULL,start_new_session=True)
+ pidfile.write_text(str(p.pid))
+print('WORKBENCH_SETUP_SUBMITTED')
+"""
+    return (
+        prefix
+        + 'SOURCE=' + repr(source)
+        + '\nARTIFACTS_SRC=' + repr(artifacts_src)
+        + '\nHUB_TOKENS_JSON=' + repr(hub_tokens_json)
+        + '\nBASE=' + repr('http://127.0.0.1:' + str(port))
+        + '\nKEY=' + repr(api_key)
+        + '\nALIAS=' + repr(alias)
+        + '\nPORT=' + str(port)
+        + '\nMIN_MIB=' + str(min_mib) + '\n'
+        + body
+    )
+
+
 def main(control_file):
     control = json.loads(Path(control_file).read_text(encoding='utf8'))
     root = Path(control['replica_root']).resolve()
@@ -237,7 +396,9 @@ def main(control_file):
             raise RuntimeError(f'指定的 Colab 账号配置 {force_account} 不存在，请先授权。')
         raise RuntimeError('没有可用的 Colab 已授权账号（请添加账号或检查是否已全部暂停调度）。')
 
-    # Pre-flight all configured accounts: prefer reusable matching runtime, else highest CCU free account.
+    # Pre-flight all configured accounts: prefer reusable matching/owned/explicitly-adopted runtime,
+    # NEVER implicitly take over an unmarked personal Colab Notebook.
+    adopted_info = _load_adopted_leases(control)
     inspected_accounts = []
     chosen = None
     chosen_account = None
@@ -257,7 +418,7 @@ def main(control_file):
                 'ccu': ccu_bal,
                 'eligible_gpus': elig_gpus,
             })
-            # Check immediately if this account already has a matching reusable runtime
+            # Check immediately if this account already has a matching owned or explicitly adopted runtime
             for assignment in cand_assigns:
                 if getattr(assignment, 'accelerator', None) not in target_accels:
                     continue
@@ -281,27 +442,38 @@ def main(control_file):
                     and marker_value.get('runtime_id') == runtime_id and marker_value.get('remote_root') == remote
                 )
                 legacy_owned = is_owned_runtime(cand_sess, assignment)
-                if marked or legacy_owned or (is_high_vram and marker.status_code == 404):
-                    chosen = assignment
-                    chosen_account = cand_acc
-                    client_session = cand_sess
-                    client = cand_cli
-                    if not marked:
-                        if marker.status_code == 200 and isinstance(marker_value, dict) and (
-                                marker_value.get('project') != 'ai-workbench' or
-                                marker_value.get('deployment_id') not in (None, deployment_id) or
-                                marker_value.get('runtime_id') not in (None, runtime_id) or
-                                marker_value.get('remote_root') not in (None, remote)):
-                            raise RuntimeError('Colab运行时存在冲突归属标记，保留原状态，未修改。')
-                        ownership = {'project': 'ai-workbench', 'deployment_id': deployment_id,
-                                     'runtime_id': runtime_id, 'remote_root': remote}
-                        cand_sess.request(
-                            'PUT', proxy.url.rstrip('/') + '/api/contents/content/ai-workbench-owner.json',
-                            params={'colab-runtime-proxy-token': proxy.token},
-                            headers={'X-Colab-Runtime-Proxy-Token': proxy.token}, timeout=20,
-                            json={'type': 'file', 'format': 'text', 'content': json.dumps(ownership, separators=(',', ':'))},
-                        ).raise_for_status()
-                    break
+                explicitly_adopted = _is_explicitly_adopted(adopted_info, cand_acc, assignment, runtime_id)
+                if not (marked or legacy_owned or explicitly_adopted):
+                    continue
+                if not marked:
+                    if marker.status_code not in (200, 404):
+                        continue
+                    if marker.status_code == 200:
+                        if not isinstance(marker_value, dict) or marker_value.get('project') != 'ai-workbench':
+                            print(f'跳过存在非本工具归属标记的 Colab 运行时（{cand_acc}），保留原状态。', flush=True)
+                            continue
+                        if marker_value.get('runtime_id') not in (None, runtime_id):
+                            print(f'跳过 runtime_id 不匹配的 Colab 运行时（{cand_acc}），保留原状态。', flush=True)
+                            continue
+                        if (
+                            marker_value.get('deployment_id') not in (None, deployment_id)
+                            or marker_value.get('remote_root') not in (None, remote)
+                        ) and _is_previous_deployment_active(cand_sess, proxy, marker_value):
+                            print(f'跳过仍有活跃部署运行中的 Colab 运行时（{cand_acc}），请先停止原模型后再切换。', flush=True)
+                            continue
+                    ownership = {'project': 'ai-workbench', 'deployment_id': deployment_id,
+                                 'runtime_id': runtime_id, 'remote_root': remote}
+                    cand_sess.request(
+                        'PUT', proxy.url.rstrip('/') + '/api/contents/content/ai-workbench-owner.json',
+                        params={'colab-runtime-proxy-token': proxy.token},
+                        headers={'X-Colab-Runtime-Proxy-Token': proxy.token}, timeout=20,
+                        json={'type': 'file', 'format': 'text', 'content': json.dumps(ownership, separators=(',', ':'))},
+                    ).raise_for_status()
+                chosen = assignment
+                chosen_account = cand_acc
+                client_session = cand_sess
+                client = cand_cli
+                break
             if chosen is not None:
                 break
         except Exception as pre_err:
@@ -430,53 +602,16 @@ def main(control_file):
                                    value['api_key'], control['context'], manifest, model['alias'], port)
         artifacts_src = None
     proxy = chosen.runtime_proxy_info
-    prefix = "from pathlib import Path\nimport json,os,subprocess,sys,time,requests\nroot=Path(" + repr(remote) + ");root.mkdir(parents=True,exist_ok=True)\n"
     min_mib = 18000 if (is_high_vram and model['min_vram_gib'] > 22) else model['min_vram_gib'] * 1024
-    launch = prefix + """active=False
-pidfile=root/'setup.pid'
-if pidfile.exists():
- try:
-  pid=int(pidfile.read_text());active=str(root/'setup.py').encode() in (Path('/proc')/str(pid)/'cmdline').read_bytes()
- except (OSError,ValueError):pass
-ready=False
-try:
- r=requests.get(BASE+'/v1/models',headers={'Authorization':'Bearer '+KEY},timeout=2)
- ready=r.ok and ALIAS in [m['id'] for m in r.json().get('data',[])] and (root/'cf_url.txt').exists()
-except requests.RequestException:pass
-changed=(root/'setup.py').exists() and (root/'setup.py').read_text(encoding='utf8')!=SOURCE
-if changed and not active:ready=False
-if not active and not ready:
- check=subprocess.run(['nvidia-smi','--query-gpu=memory.free','--format=csv,noheader,nounits'],capture_output=True,text=True,check=True)
- if int(check.stdout.strip().splitlines()[0])<MIN_MIB:raise RuntimeError('Colab空闲显存不足；其他服务保持运行，请先检查原运行时。')
- import socket
- with socket.socket() as probe:
-  if probe.connect_ex(('127.0.0.1',PORT))==0:raise RuntimeError('Selected model port is occupied; existing service preserved')
- if ARTIFACTS_SRC:
-  (root/'model_artifacts.py').write_text(ARTIFACTS_SRC,encoding='utf8')
- if HUB_TOKENS_JSON:
-  tp=root/'.hub-tokens.json'
-  tp.write_text(HUB_TOKENS_JSON,encoding='utf8')
-  tp.chmod(0o600)
- (root/'setup.py').write_text(SOURCE,encoding='utf8')
- if (root/'setup.log').exists():
-  import shutil
-  shutil.copy2(root/'setup.log',root/('setup-before-'+str(time.time_ns())+'.log'))
- with (root/'setup.log').open('wb') as log:
-  p=subprocess.Popen([sys.executable,'-u',str(root/'setup.py')],stdout=log,stderr=log,stdin=subprocess.DEVNULL,start_new_session=True)
- pidfile.write_text(str(p.pid))
-print('WORKBENCH_SETUP_SUBMITTED')
-"""
-    launch = (
-        prefix
-        + 'SOURCE=' + repr(source)
-        + '\nARTIFACTS_SRC=' + repr(artifacts_src)
-        + '\nHUB_TOKENS_JSON=' + repr(json.dumps(hub_tokens) if has_tokens else '')
-        + '\nBASE=' + repr('http://127.0.0.1:' + str(port))
-        + '\nKEY=' + repr(value['api_key'])
-        + '\nALIAS=' + repr(model['alias'])
-        + '\nPORT=' + str(port)
-        + '\nMIN_MIB=' + str(min_mib) + '\n'
-        + launch[len(prefix):]
+    launch = _build_launch_script(
+        remote,
+        source,
+        artifacts_src,
+        json.dumps(hub_tokens) if has_tokens else '',
+        port,
+        value['api_key'],
+        model['alias'],
+        min_mib,
     )
     try:
         execute_script(client_session, proxy.url, proxy.token, launch, timeout=90)

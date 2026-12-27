@@ -61,9 +61,24 @@ def session():
 def atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + '.tmp')
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf8')
-    temp.replace(path)
+    temp = path.with_name(f'{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}')
+    payload = json.dumps(value, ensure_ascii=False, indent=2)
+    try:
+        temp.write_text(payload, encoding='utf8')
+        delays = (0.02, 0.05, 0.1, 0.2, 0.35)
+        for attempt in range(len(delays) + 1):
+            try:
+                temp.replace(path)
+                break
+            except PermissionError:
+                if attempt >= len(delays):
+                    raise
+                time.sleep(delays[attempt])
+    finally:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def browser_cookies(discovery, urls, domains):

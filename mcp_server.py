@@ -774,17 +774,39 @@ class AetherHubMcpServer:
                 comp = self.client.get('/api/compute/status')
                 snap = (comp.get('platforms') or {}).get(machine) or {}
                 login_state = str(snap.get('login') or '').strip().lower()
-                if login_state in {'unconfigured', 'expired'}:
+                if login_state in {'unconfigured', 'expired', 'invalid', 'revoked'}:
                     auth_prov = provider_map[machine]
+                    needs_force = login_state in {'expired', 'invalid', 'revoked'}
+                    next_action_args: dict = {
+                        'provider': auth_prov,
+                        'action': 'start',
+                        'open_browser': True,
+                    }
+                    if needs_force:
+                        next_action_args['force'] = True
                     return {
                         'submitted': False,
                         'auth_required': True,
                         'provider': auth_prov,
                         'machine': machine,
                         'login_state': login_state,
-                        'reason': f'Target cloud provider "{auth_prov}" ({machine}) is currently {login_state}.',
+                        'force': needs_force,
+                        'next_action': {
+                            'tool': 'aetherhub_auth_flow',
+                            'arguments': next_action_args,
+                        },
+                        'reason': (
+                            f'Target cloud provider "{auth_prov}" ({machine}) credentials are {login_state} '
+                            'and require forced re-authentication (force=true).'
+                            if needs_force
+                            else f'Target cloud provider "{auth_prov}" ({machine}) is currently {login_state}.'
+                        ),
                         'next_step': (
-                            f'Call aetherhub_auth_flow(provider="{auth_prov}", action="start", open_browser=true) '
+                            f'Credentials for "{auth_prov}" are {login_state} and must be forcibly re-authenticated. '
+                            f'Call aetherhub_auth_flow(provider="{auth_prov}", action="start", open_browser=true, force=true) '
+                            'to guide the user through 1-click re-sign-in, poll until authenticated, then retry aetherhub_deploy.'
+                            if needs_force
+                            else f'Call aetherhub_auth_flow(provider="{auth_prov}", action="start", open_browser=true) '
                             'to guide the user through 1-click sign-in, poll until authenticated, then retry aetherhub_deploy.'
                         ),
                     }
@@ -943,10 +965,12 @@ class AetherHubMcpServer:
             payload: dict = {
                 'provider': provider,
                 'mode': str(args.get('mode') or 'auto').strip().lower(),
-                'label': str(args.get('label') or 'account1').strip(),
                 'site': str(args.get('site') or 'china').strip().lower(),
                 'force': bool(args.get('force', False)),
             }
+            raw_label = args.get('label')
+            if isinstance(raw_label, str) and raw_label.strip():
+                payload['label'] = raw_label.strip()
             if 'open_browser' in args and args.get('open_browser') is not None:
                 payload['open_browser'] = bool(args.get('open_browser'))
             return self.client.post('/api/compute/auth/concierge/start', payload)

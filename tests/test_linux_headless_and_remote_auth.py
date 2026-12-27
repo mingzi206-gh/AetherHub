@@ -53,7 +53,7 @@ class LinuxHeadlessAndLiveBugfixTests(unittest.TestCase):
     def test_colab_stop_script_recognizes_detached_server_pid_when_setup_exited(self):
         src = colab_shutdown.stop_script('/content/ai-workbench-qwen4-16384', 23766, 'colab-t4:qwen4:16384')
         compile(src, 'colab-stop-check', 'exec')
-        self.assertIn("('cloudflared.pid','server.pid')", src)
+        self.assertIn("('tunnel_watchdog.pid','cloudflared.pid','server.pid')", src)
         self.assertIn('child_pids.append(cpid)', src)
         self.assertIn('owned_pid=True', src)
 

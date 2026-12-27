@@ -21,6 +21,29 @@ SPECS = {
         'relative': 'qwen38-hauhau-download', 'local_port': 18192, 'remote_port': 18081},
 }
 
+DEFAULT_WAIT_HEARTBEAT_SEC = 45
+TERMINAL_FAILURE_STAGES = frozenset({
+    'failed', 'error', 'crashed', 'stopped', 'exited', 'aborted',
+    'killed', 'terminated', 'cancelled', 'canceled', 'deleted',
+})
+TERMINAL_INSTANCE_STATUSES = frozenset({
+    'failed', 'error', 'crashed', 'stopped', 'stopping',
+    'exited', 'deleted', 'terminated', 'closed', 'released',
+})
+
+
+def remote_processes_for_engine(engine_id, provider):
+    eng = str(engine_id or '').strip().lower()
+    if eng == 'strata':
+        return [['server.pid', 'runtime/terminal/serve/server.py'], ['worker.pid', 'engine-worker.py']]
+    if eng == 'vllm':
+        return [['server.pid', 'module:vllm.entrypoints.openai.api_server'], ['worker.pid', 'engine-worker.py']]
+    if eng in {'audio', 'media'}:
+        return [['server.pid', 'engine-worker.py'], ['worker.pid', 'engine-worker.py']]
+    if provider == 'modelscope-nvidia':
+        return [['server.pid', 'runtime/llama-server'], ['worker.pid', 'worker.py']]
+    return [['server.pid', 'runtime/llama-server'], ['worker.pid', 'catalog-amd-worker.py']]
+
 
 def choose_notebook(rows, provider, instance=None):
     spec = SPECS[provider]
@@ -69,7 +92,15 @@ def connect(config, selection, emit):
     emit('已连接' + spec['name'] + '现有实例；未启动或切换平台实例。')
     relative = catalog.deployment(selection, config=config)['relative'] if catalog.is_new(selection) else spec['relative']
     remote = '/mnt/workspace/' + relative
-    return Notebook(gateway.state['api'], gateway.state['cookies'], relative, remote), folder
+    nb = Notebook(gateway.state['api'], gateway.state['cookies'], relative, remote)
+    nb._modelscope_meta = {
+        'config': config,
+        'provider': selection['provider'],
+        'instance_id': notebook.get('InstanceId'),
+        'accelerator': notebook.get('AcceleratorType') or spec['accelerator'],
+        'client': client,
+    }
+    return nb, folder
 
 
 def run_starter(gateway, source):
@@ -81,38 +112,206 @@ def run_starter(gateway, source):
     return gateway.run(code, timeout=90)
 
 
-def wait_state(gateway, filename, emit, cancel, complete, timeout=2400):
-    deadline = time.monotonic() + timeout
+def _format_wait_elapsed(seconds):
+    total = max(0, int(seconds))
+    mins, secs = divmod(total, 60)
+    if mins > 0:
+        return f'{mins}分{secs:02d}秒'
+    return f'{secs}秒'
+
+
+def _build_instance_hooks(gateway):
+    meta = getattr(gateway, '_modelscope_meta', None)
+    if not isinstance(meta, dict):
+        return None, None
+    client = meta.get('client')
+    instance_id = meta.get('instance_id')
+    accelerator = meta.get('accelerator')
+    config = meta.get('config') or {}
+    if client is None or not instance_id:
+        return None, None
+
+    def _instance_check():
+        rows = None
+        try:
+            rows = client.notebooks()
+        except Exception as exc:
+            if type(exc).__name__ == 'LoginRequired':
+                from compute import modelscope as compute_ms
+                if compute_ms.refresh_modelscope_session_from_token(config, root=Path(config.get('workbench_root', ROOT))):
+                    import providers
+                    core = providers.load_image_core(config)
+                    refreshed = core.ModelScopeClient(config['image_root'])
+                    meta['client'] = refreshed
+                    rows = refreshed.notebooks()
+                else:
+                    return None
+            else:
+                return None
+        if not isinstance(rows, list):
+            return None
+        row = next((r for r in rows if isinstance(r, dict) and r.get('InstanceId') == instance_id), None)
+        if row is None:
+            return 'Deleted'
+        return row.get('Status')
+
+    def _auto_stop():
+        active_client = meta.get('client') or client
+        cur_status = _instance_check()
+        if str(cur_status or '').strip().lower() in {'stopped', 'deleted'}:
+            return {'instance': instance_id, 'state': 'already_stopped'}
+        from compute import modelscope as compute_ms
+        return compute_ms.stop_modelscope_instance(
+            active_client,
+            instance_id,
+            accelerator or 'GPU',
+            emit=None,
+            cancel=None,
+            verify_rounds=2,
+            max_polls=5,
+            poll_interval=2,
+        )
+
+    return _instance_check, _auto_stop
+
+
+def _try_auto_stop_abnormal_instance(auto_stop_fn, emit, *, instance_status=None):
+    if not callable(auto_stop_fn):
+        return
+    if str(instance_status or '').strip().lower() in {'stopped', 'deleted'}:
+        return
+    emit('检测到魔搭实例或部署进入异常终态，正在尝试自动关闭异常实例…')
+    try:
+        stop_res = auto_stop_fn()
+        state = stop_res.get('state') if isinstance(stop_res, dict) else None
+        if state == 'already_stopped':
+            emit('异常魔搭实例已处于停止状态。')
+        else:
+            emit('已自动关闭异常魔搭实例。')
+    except Exception as stop_err:
+        emit(f'自动关闭异常魔搭实例未完成（{str(stop_err)[:160]}），请在魔搭控制台手动核对。')
+
+
+def wait_state(
+    gateway,
+    filename,
+    emit,
+    cancel,
+    complete,
+    timeout=2400,
+    *,
+    heartbeat_interval=DEFAULT_WAIT_HEARTBEAT_SEC,
+    instance_check_fn=None,
+    auto_stop_fn=None,
+):
+    if instance_check_fn is None and auto_stop_fn is None:
+        instance_check_fn, auto_stop_fn = _build_instance_hooks(gateway)
+    started_at = time.monotonic()
+    deadline = started_at + timeout
+    last_emit_at = started_at
+    last_instance_check = None
+    instance_check_interval = min(heartbeat_interval, 30) if heartbeat_interval else 30
     previous = None
     last_phase = None
     highest = -1
+    last_instance_status = None
+    complete_set = set(complete)
+    complete_lower = {str(c).strip().lower() for c in complete_set}
+
+    def _poll_instance_status():
+        nonlocal last_instance_status, last_instance_check
+        if not callable(instance_check_fn):
+            return None
+        last_instance_check = time.monotonic()
+        try:
+            status = instance_check_fn()
+        except Exception:
+            return None
+        if status is not None and str(status).strip():
+            last_instance_status = str(status).strip()
+            if last_instance_status.lower() in TERMINAL_INSTANCE_STATUSES:
+                _try_auto_stop_abnormal_instance(auto_stop_fn, emit, instance_status=last_instance_status)
+                raise Attention(
+                    f'魔搭实例已进入异常终态（{last_instance_status}），已提前终止等待；请检查魔搭控制台日志后重试。'
+                )
+        return last_instance_status
+
     while time.monotonic() < deadline:
         if cancel.is_set():
             raise Stopped('已取消等待，魔搭后台任务保留。')
+        now_pre = time.monotonic()
+        if callable(instance_check_fn) and (
+            last_instance_check is None or (now_pre - last_instance_check) >= instance_check_interval
+        ):
+            _poll_instance_status()
         try:
             state = gateway.read(filename, {})
         except (requests.ConnectionError, requests.Timeout):
+            _poll_instance_status()
+            now = time.monotonic()
             if previous != 'offline':
                 emit('魔搭连接暂时中断，正在重新读取原任务的进度。')
                 previous = 'offline'
-            cancel.wait(5)
+                last_emit_at = now
+            elif heartbeat_interval and (now - last_emit_at) >= heartbeat_interval:
+                inst_hint = f'（实例状态：{last_instance_status}）' if last_instance_status else ''
+                emit(f'魔搭等待进度心跳：连接重试中{inst_hint}，已等待 {_format_wait_elapsed(now - started_at)}…')
+                last_emit_at = now
+            if cancel.wait(5):
+                raise Stopped('已取消等待，魔搭后台任务保留。')
             continue
+        except (requests.HTTPError, Attention):
+            _poll_instance_status()
+            raise
+        now = time.monotonic()
+        state = state if isinstance(state, dict) else {}
         stage = state.get('stage', '准备中')
+        stage_norm = str(stage or '').strip().lower()
+        state_status = state.get('status')
+        state_status_norm = str(state_status or '').strip().lower()
+        state_inst = state.get('instance_status')
+        state_inst_norm = str(state_inst or '').strip().lower()
+        if state_inst and str(state_inst).strip():
+            last_instance_status = str(state_inst).strip()
+
         message = worker_update(state, filename)
         if state and stage != last_phase:
             last_phase, highest = stage, -1
-            deadline = time.monotonic() + timeout
+            deadline = now + timeout
         done = (message.download or {}).get('completed_bytes')
         if isinstance(done, int) and done > highest:
             highest = done
-            deadline = time.monotonic() + timeout
+            deadline = now + timeout
         if message != previous:
             emit(message)
             previous = message
-        if stage == 'failed':
-            raise Attention('魔搭模型准备未完成：' + str(state.get('error', state.get('error_type', '请检查云端日志')))[:350])
-        if stage in complete:
+            last_emit_at = now
+
+        if (
+            (stage_norm in TERMINAL_FAILURE_STAGES and stage not in complete_set and stage_norm not in complete_lower)
+            or (state_status_norm in TERMINAL_FAILURE_STAGES and state_status not in complete_set and state_status_norm not in complete_lower)
+            or (state_inst_norm in TERMINAL_INSTANCE_STATUSES)
+        ):
+            detail = (
+                state.get('error')
+                or state.get('error_type')
+                or state.get('message')
+                or f'状态变为 {state_inst or state_status or stage}'
+            )
+            _try_auto_stop_abnormal_instance(auto_stop_fn, emit, instance_status=state_inst or last_instance_status)
+            raise Attention('魔搭模型准备未完成：' + str(detail)[:350])
+
+        if stage in complete_set:
             return state
+
+        if heartbeat_interval and (now - last_emit_at) >= heartbeat_interval:
+            _poll_instance_status()
+            inst_hint = f'｜实例状态：{last_instance_status}' if last_instance_status else ''
+            emit(
+                f'魔搭等待进度心跳：当前阶段「{stage}」{inst_hint}｜已等待 {_format_wait_elapsed(now - started_at)}，仍在等待就绪…'
+            )
+            last_emit_at = now
+
         if cancel.wait(5):
             raise Stopped('已取消等待，魔搭后台任务保留。')
     raise Attention('魔搭模型仍未就绪，下载和后台任务已保留，可再次准备续接。')
@@ -408,15 +607,7 @@ def prepare_modelscope(config, emit, cancel):
              'gateway_session': str(folder / 'private/gateway-session.json'),
              'token_entry': str(folder / 'private/private-token-entry.json')}
     if catalog.is_new(selection):
-        remote_procs = (
-            [['server.pid', 'engine-worker.py'], ['worker.pid', 'engine-worker.py']]
-            if engine_id in {'strata', 'vllm', 'audio', 'media'}
-            else (
-                [['server.pid', 'runtime/llama-server'], ['worker.pid', 'worker.py']]
-                if selection['provider'] == 'modelscope-nvidia' else
-                [['server.pid', 'runtime/llama-server'], ['worker.pid', 'catalog-amd-worker.py']]
-            )
-        )
+        remote_procs = remote_processes_for_engine(engine_id, selection['provider'])
         value.update(remote_root=gateway.remote, bridge_folder=str(folder), remote_processes=remote_procs)
     file = language_options.connection_path(config, selection)
     atomic_json(file, value)

@@ -170,17 +170,23 @@ def radeon(config):
 
 
 def kaggle(config):
+    from compute import kaggle as compute_kaggle
     import language_options
     import managed_services
 
     try:
         api = language_options.kaggle_api(config)
-    except Attention:
-        return snapshot()
+    except Attention as error:
+        auth_st = compute_kaggle.kaggle_auth_status(config)
+        if not auth_st.get('configured'):
+            return snapshot('unconfigured', quota_state='unavailable')
+        if auth_st.get('expired') or '尚未登录' in str(error):
+            return snapshot('expired', quota_state='unavailable')
+        return snapshot('unknown', quota_state='unavailable')
 
     quota = None
     quota_state = 'unknown'
-    login = 'unknown'
+    login = 'ready'
     if hasattr(api, 'quota_view'):
         try:
             result = api.quota_view().gpu_quota

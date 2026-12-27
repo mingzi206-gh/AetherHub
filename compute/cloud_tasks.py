@@ -12,7 +12,7 @@ from __future__ import annotations
 import base64
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import secrets
 import subprocess
@@ -30,6 +30,13 @@ TASK_ID_RE = re.compile(r'^[a-z0-9_-]{4,40}$')
 SAFE_FILENAME_RE = re.compile(r'^[a-zA-Z0-9._-]{1,180}$')
 ACTIVE_STAGES = frozenset({'submitted', 'starting', 'downloading', 'running'})
 ALLOWED_INJECT_TOKENS = frozenset({'hf', 'modelscope'})
+_HF_OFFICIAL_HOSTS = frozenset({'huggingface.co', 'www.huggingface.co'})
+COLAB_IO_TIMEOUTS: dict[str, int] = {
+    'submit': 60,
+    'poll': 45,
+    'cancel': 45,
+    'fetch_file': 600,
+}
 
 # Self-contained stdlib-only remote runner executed detached on Colab or Linux SSH GPU hosts.
 REMOTE_TASK_RUNNER_PY = r'''#!/usr/bin/env python3
@@ -41,8 +48,10 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -121,44 +130,65 @@ def _probe_hardware():
     }
 
 
+def _is_within_dir(child, root):
+    try:
+        child.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
 def _scan_artifacts(*, final_pass=False):
     art_dir_raw = str(_ARTIFACT_CFG.get('dir') or '').strip()
     if not art_dir_raw:
         return []
     art_dir = Path(art_dir_raw).expanduser()
-    if not art_dir.is_dir():
+    if art_dir.is_symlink() or not art_dir.is_dir():
         return []
+    art_root = art_dir.resolve()
     pattern = str(_ARTIFACT_CFG.get('glob') or '*').strip() or '*'
     now = time.time()
     out = []
     try:
-        for p in sorted(art_dir.rglob('*')):
-            if not p.is_file():
-                continue
-            name = p.name
-            if name.startswith('.') or name.endswith(('.part', '.tmp', '.incomplete')):
-                continue
-            rel = p.relative_to(art_dir).as_posix()
-            if not (fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(rel, pattern)):
-                continue
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            if st.st_size <= 0:
-                continue
-            # Skip actively written files during live run unless on final pass
-            if not final_pass and (now - st.st_mtime) < 2.0:
-                continue
-            out.append({
-                'rel_path': rel,
-                'remote_path': str(p),
-                'size_bytes': int(st.st_size),
-                'mtime': round(float(st.st_mtime), 2),
-                'ready': True,
-            })
-            if len(out) >= 200:
-                break
+        for dirpath, dirnames, filenames in os.walk(str(art_root), followlinks=False):
+            cur = Path(dirpath)
+            # Never descend into hidden directories or symlinked directories
+            dirnames[:] = [
+                d for d in sorted(dirnames)
+                if not d.startswith('.') and not (cur / d).is_symlink()
+            ]
+            for name in sorted(filenames):
+                if name.startswith('.') or name.endswith(('.part', '.tmp', '.incomplete', '.aria2')):
+                    continue
+                p = cur / name
+                if p.is_symlink():
+                    continue
+                try:
+                    st = os.lstat(str(p))
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_size <= 0:
+                    continue
+                resolved_p = p.resolve()
+                if not _is_within_dir(resolved_p, art_root):
+                    continue
+                rel = resolved_p.relative_to(art_root).as_posix()
+                if not (fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(rel, pattern)):
+                    continue
+                # Skip actively written files during live run unless on final pass
+                if not final_pass and (now - st.st_mtime) < 2.0:
+                    continue
+                out.append({
+                    'rel_path': rel,
+                    'remote_path': str(resolved_p),
+                    'size_bytes': int(st.st_size),
+                    'mtime': round(float(st.st_mtime), 2),
+                    'ready': True,
+                })
+                if len(out) >= 200:
+                    return out
     except Exception:
         pass
     return out
@@ -222,6 +252,14 @@ def _ensure_aria2c():
 
 def _download_with_urllib(url, dest_path, headers, item_state):
     part_path = dest_path.with_name(dest_path.name + '.part')
+    part_aria2 = part_path.with_name(part_path.name + '.aria2')
+    if part_aria2.exists():
+        # Never sequentially append onto a sparse aria2c partial file.
+        try:
+            part_path.unlink(missing_ok=True)
+            part_aria2.unlink(missing_ok=True)
+        except OSError:
+            pass
     existing = part_path.stat().st_size if part_path.is_file() else 0
     req_headers = dict(headers or {})
     if existing > 0:
@@ -250,7 +288,7 @@ def _download_with_urllib(url, dest_path, headers, item_state):
         item_state['downloaded_bytes'] = downloaded
         if total:
             item_state['total_bytes'] = total
-    part_path.replace(dest_path)
+    os.replace(str(part_path), str(dest_path))
 
 
 def _run_downloads(downloads, workdir, use_drive_cache):
@@ -294,10 +332,14 @@ def _run_downloads(downloads, workdir, use_drive_cache):
         item_state = dl_states[idx]
         dest_path = Path(item_state['dest'])
         dest_path.parent.mkdir(parents=True, exist_ok=True)
+        part_path = dest_path.with_name(dest_path.name + '.part')
+        dest_aria2_ctrl = dest_path.with_name(dest_path.name + '.aria2')
+        part_aria2_ctrl = part_path.with_name(part_path.name + '.aria2')
         cache_key = hashlib.sha256(url.encode('utf8')).hexdigest()[:16] + '_' + dest_path.name
         cache_path = (DRIVE_CACHE_ROOT / cache_key) if drive_ok else None
 
-        if dest_path.is_file() and dest_path.stat().st_size > 0:
+        # Only reuse an existing file when no companion .aria2 control file is present.
+        if dest_path.is_file() and dest_path.stat().st_size > 0 and not dest_aria2_ctrl.exists():
             item_state['status'] = 'done'
             item_state['cached'] = True
             item_state['downloaded_bytes'] = dest_path.stat().st_size
@@ -305,7 +347,28 @@ def _run_downloads(downloads, workdir, use_drive_cache):
             _write_status(downloads=dl_states)
             continue
 
-        if cache_path is not None and cache_path.is_file() and cache_path.stat().st_size > 0:
+        if dest_aria2_ctrl.exists():
+            _log(f'Incomplete .aria2 control file found for {dest_path.name}; refusing reuse and re-downloading into .part')
+            try:
+                if aria2 and dest_path.exists() and not part_path.exists():
+                    os.replace(str(dest_path), str(part_path))
+                    os.replace(str(dest_aria2_ctrl), str(part_aria2_ctrl))
+                else:
+                    dest_path.unlink(missing_ok=True)
+                    dest_aria2_ctrl.unlink(missing_ok=True)
+            except OSError:
+                try:
+                    dest_path.unlink(missing_ok=True)
+                    dest_aria2_ctrl.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        if (
+            cache_path is not None
+            and cache_path.is_file()
+            and cache_path.stat().st_size > 0
+            and not cache_path.with_name(cache_path.name + '.aria2').exists()
+        ):
             _log(f'Restoring from Drive cache: {cache_path.name} -> {dest_path}')
             try:
                 os.symlink(str(cache_path), str(dest_path))
@@ -338,19 +401,44 @@ def _run_downloads(downloads, workdir, use_drive_cache):
                 '--console-log-level=warn',
                 '--summary-interval=10',
                 '-d', str(dest_path.parent),
-                '-o', dest_path.name,
+                '-o', part_path.name,
             ]
-            for hk, hv in headers.items():
-                cmd.extend(['--header', f'{hk}: {hv}'])
-            cmd.append(url)
-            with LOG_PATH.open('ab') as log_fh:
-                proc = subprocess.Popen(cmd, stdout=log_fh, stderr=log_fh, stdin=subprocess.DEVNULL)
-                _write_status(child_pid=proc.pid)
-                rc = proc.wait()
-            if rc != 0:
+            input_file_path = None
+            try:
+                if headers:
+                    fd, tmp_name = tempfile.mkstemp(prefix='.aria2-in-', suffix='.txt', dir=str(TASK_DIR))
+                    input_file_path = Path(tmp_name)
+                    try:
+                        os.chmod(str(input_file_path), 0o600)
+                    except OSError:
+                        pass
+                    lines = [url]
+                    for hk, hv in headers.items():
+                        clean_k = str(hk).replace('\r', '').replace('\n', '')
+                        clean_v = str(hv).replace('\r', '').replace('\n', '')
+                        lines.append(f'  header={clean_k}: {clean_v}')
+                    with os.fdopen(fd, 'w', encoding='utf8') as ifh:
+                        ifh.write('\n'.join(lines) + '\n')
+                    cmd.extend(['--input-file', str(input_file_path)])
+                else:
+                    cmd.append(url)
+                with LOG_PATH.open('ab') as log_fh:
+                    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=log_fh, stdin=subprocess.DEVNULL)
+                    _write_status(child_pid=proc.pid)
+                    rc = proc.wait()
+            finally:
+                if input_file_path is not None:
+                    try:
+                        input_file_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            if rc != 0 or not part_path.is_file() or part_path.stat().st_size <= 0 or part_aria2_ctrl.exists():
                 item_state['status'] = 'failed'
-                _write_status(downloads=dl_states)
-                raise RuntimeError(f'aria2c failed (exit {rc}) for {dest_path.name}')
+                _write_status(downloads=dl_states, child_pid=None)
+                raise RuntimeError(
+                    f'aria2c failed or incomplete (exit {rc}, ctrl={part_aria2_ctrl.exists()}) for {dest_path.name}'
+                )
+            os.replace(str(part_path), str(dest_path))
         else:
             _download_with_urllib(url, dest_path, headers, item_state)
 
@@ -362,7 +450,7 @@ def _run_downloads(downloads, workdir, use_drive_cache):
             try:
                 tmp_cache = cache_path.with_name(cache_path.name + '.tmp')
                 shutil.copy2(str(dest_path), str(tmp_cache))
-                tmp_cache.replace(cache_path)
+                os.replace(str(tmp_cache), str(cache_path))
                 _log(f'Cached {dest_path.name} to Google Drive')
             except Exception as exc:
                 _log(f'Drive cache save skipped ({type(exc).__name__})')
@@ -606,32 +694,101 @@ with sess:
         }, ensure_ascii=False))
 
     elif op == 'fetch_file':
-        from pathlib import Path
+        import os
+        from pathlib import Path, PurePosixPath
         remote_path = str(req.get('remote_path') or '').strip()
+        artifact_dir = str(req.get('artifact_dir') or '').strip()
         local_dest = Path(str(req.get('local_dest') or '').strip())
+        if not remote_path or '\x00' in remote_path or '..' in PurePosixPath(remote_path).parts:
+            print(json.dumps({'ok': False, 'error': 'invalid_remote_path'}))
+            raise SystemExit(0)
+        if artifact_dir:
+            rp = PurePosixPath(remote_path)
+            ap = PurePosixPath(artifact_dir)
+            if '..' in ap.parts or not rp.is_absolute() or not ap.is_absolute():
+                print(json.dumps({'ok': False, 'error': 'outside_artifact_dir'}))
+                raise SystemExit(0)
+            try:
+                rel_check = rp.relative_to(ap)
+            except ValueError:
+                print(json.dumps({'ok': False, 'error': 'outside_artifact_dir'}))
+                raise SystemExit(0)
+            if not rel_check.parts:
+                print(json.dumps({'ok': False, 'error': 'outside_artifact_dir'}))
+                raise SystemExit(0)
+            verify_code = (
+                'import json, os, pathlib, stat\n'
+                f'rp = pathlib.Path({repr(remote_path)}).expanduser()\n'
+                f'ap = pathlib.Path({repr(artifact_dir)}).expanduser()\n'
+                'ok = False\n'
+                'reason = "outside_artifact_dir"\n'
+                'if rp.is_symlink() or ap.is_symlink():\n'
+                '    reason = "symlink_rejected"\n'
+                'else:\n'
+                '    real_r = pathlib.Path(os.path.realpath(str(rp)))\n'
+                '    real_a = pathlib.Path(os.path.realpath(str(ap)))\n'
+                '    try:\n'
+                '        rel_p = real_r.relative_to(real_a)\n'
+                '        cur = rp\n'
+                '        sym_found = False\n'
+                '        while True:\n'
+                '            if cur.is_symlink():\n'
+                '                sym_found = True; break\n'
+                '            if cur == cur.parent or os.path.realpath(str(cur)) == str(real_a):\n'
+                '                break\n'
+                '            cur = cur.parent\n'
+                '        if sym_found:\n'
+                '            reason = "symlink_rejected"\n'
+                '        elif not rel_p.parts:\n'
+                '            reason = "outside_artifact_dir"\n'
+                '        else:\n'
+                '            st = os.lstat(str(real_r))\n'
+                '            if stat.S_ISLNK(st.st_mode):\n'
+                '                reason = "symlink_rejected"\n'
+                '            elif not stat.S_ISREG(st.st_mode):\n'
+                '                reason = "not_regular_file"\n'
+                '            else:\n'
+                '                ok = True; reason = "ok"\n'
+                '    except ValueError:\n'
+                '        reason = "outside_artifact_dir"\n'
+                'print(json.dumps({"ok": ok, "reason": reason}))\n'
+            )
+            v_out = execute_script(sess, p_url, p_tok, verify_code, timeout=15, filename='<aetherhub-task-verify>')
+            v_lines = [ln.strip() for ln in (v_out or '').splitlines() if ln.strip()]
+            v_res = json.loads(v_lines[-1]) if v_lines else {'ok': False, 'reason': 'verify_failed'}
+            if not v_res.get('ok'):
+                print(json.dumps({'ok': False, 'error': str(v_res.get('reason') or 'outside_artifact_dir')}))
+                raise SystemExit(0)
         rel = remote_path.lstrip('/')
         local_dest.parent.mkdir(parents=True, exist_ok=True)
         part = local_dest.with_name(local_dest.name + '.part')
-        # Stream raw binary directly over Colab Jupyter /files/ endpoint (no base64 RAM bloat)
-        r = sess.get(f'{p_url}/files/{rel}', params=params, headers=hdrs, stream=True, timeout=(15, 180))
-        if r.status_code == 200:
-            written = 0
-            with part.open('wb') as fh:
-                for chunk in r.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        fh.write(chunk)
-                        written += len(chunk)
-            part.replace(local_dest)
-            print(json.dumps({'ok': True, 'bytes': written, 'local_dest': str(local_dest)}))
-        else:
-            # Fallback to /api/contents/ if /files/ is unavailable
-            r2 = sess.get(f'{p_url}/api/contents/{rel}', params={**params, 'format': 'base64'}, headers=hdrs, timeout=60)
-            r2.raise_for_status()
-            data = r2.json()
-            raw = base64.b64decode(str(data.get('content') or '').encode('ascii'))
-            part.write_bytes(raw)
-            part.replace(local_dest)
-            print(json.dumps({'ok': True, 'bytes': len(raw), 'local_dest': str(local_dest)}))
+        try:
+            # Stream raw binary directly over Colab Jupyter /files/ endpoint (no base64 RAM bloat)
+            r = sess.get(f'{p_url}/files/{rel}', params=params, headers=hdrs, stream=True, timeout=(20, 300))
+            if r.status_code == 200:
+                written = 0
+                with part.open('wb') as fh:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            fh.write(chunk)
+                            written += len(chunk)
+                os.replace(str(part), str(local_dest))
+                print(json.dumps({'ok': True, 'bytes': written, 'local_dest': str(local_dest)}))
+            else:
+                # Fallback to /api/contents/ if /files/ is unavailable
+                r2 = sess.get(f'{p_url}/api/contents/{rel}', params={**params, 'format': 'base64'}, headers=hdrs, timeout=(20, 180))
+                r2.raise_for_status()
+                data = r2.json()
+                raw = base64.b64decode(str(data.get('content') or '').encode('ascii'))
+                part.write_bytes(raw)
+                os.replace(str(part), str(local_dest))
+                print(json.dumps({'ok': True, 'bytes': len(raw), 'local_dest': str(local_dest)}))
+        except Exception:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     elif op == 'cancel':
         pid = int(req.get('pid') or 0)
@@ -706,6 +863,133 @@ def _chmod_private(path: Path) -> None:
             pass
 
 
+def _is_dangerous_export_root(candidate: Path, default_root: Path) -> bool:
+    """Reject high-risk OS, credential, startup, or AetherHub source roots even if misconfigured."""
+    resolved = candidate.resolve()
+    if resolved.is_relative_to(default_root):
+        return False
+    if resolved.parent == resolved:
+        return True
+    try:
+        home = Path.home().resolve()
+        if resolved == home:
+            return True
+        ssh_dir = (home / '.ssh').resolve()
+        if resolved == ssh_dir or resolved.is_relative_to(ssh_dir):
+            return True
+    except OSError:
+        pass
+    code_root = ROOT.resolve()
+    if resolved == code_root or code_root.is_relative_to(resolved):
+        return True
+    low = str(resolved).replace('\\', '/').lower().rstrip('/')
+    if low in {'/etc', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/system', '/boot', '/root'}:
+        return True
+    if low.startswith(('/etc/', '/usr/', '/bin/', '/sbin/', '/system/', '/boot/')):
+        return True
+    if '/start menu/programs/startup' in low:
+        return True
+    win_dir = os.environ.get('SystemRoot') or os.environ.get('WINDIR') or ''
+    if win_dir:
+        try:
+            win_path = Path(win_dir).resolve()
+            if resolved == win_path or resolved.is_relative_to(win_path):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _has_parent_traversal_segment(raw_path: str) -> bool:
+    if not raw_path or '\x00' in raw_path:
+        return True
+    for seg in re.split(r'[\\/]+', raw_path):
+        if seg == '..':
+            return True
+    return False
+
+
+def _is_windows_abs_path(raw: str) -> bool:
+    return bool(re.match(r'^[A-Za-z]:[\\/]', raw or ''))
+
+
+def _normalize_remote_artifact_dir(artifact_dir: str, workdir: str = '') -> str:
+    art_raw = str(artifact_dir or '').strip()
+    wd_raw = str(workdir or '').strip()
+    if not art_raw:
+        return ''
+    if _is_windows_abs_path(art_raw):
+        return str(PureWindowsPath(art_raw))
+    if art_raw.startswith('/') or art_raw.startswith('~'):
+        return str(PurePosixPath(art_raw))
+    if _is_windows_abs_path(wd_raw):
+        return str(PureWindowsPath(wd_raw) / PureWindowsPath(art_raw.replace('/', '\\')))
+    if wd_raw:
+        return str(PurePosixPath(wd_raw) / PurePosixPath(art_raw))
+    return str(PurePosixPath(art_raw))
+
+
+def _validate_remote_artifact_path(
+    remote_path: str,
+    rel_path: str,
+    artifact_dir: str,
+    workdir: str = '',
+) -> tuple[bool, str, str]:
+    """Validate that remote_path is strictly contained inside the task's declared artifact_dir."""
+    art_norm = _normalize_remote_artifact_dir(artifact_dir, workdir)
+    if not art_norm:
+        return False, 'artifact_dir_not_configured', ''
+    if _has_parent_traversal_segment(remote_path) or _has_parent_traversal_segment(art_norm):
+        return False, 'remote_path_traversal', art_norm
+
+    rel_clean = str(rel_path or '').strip()
+    if not rel_clean or '\x00' in rel_clean or '\\' in rel_clean or rel_clean.startswith('/'):
+        return False, 'invalid_rel_path', art_norm
+    rel_posix = PurePosixPath(rel_clean)
+    if not rel_posix.parts or any(part in {'', '.', '..'} or part.startswith('~') or ':' in part for part in rel_posix.parts):
+        return False, 'invalid_rel_path', art_norm
+
+    if _is_windows_abs_path(art_norm):
+        if not _is_windows_abs_path(remote_path):
+            return False, 'remote_path_outside_artifact_dir', art_norm
+        art_w = PureWindowsPath(art_norm)
+        rem_w = PureWindowsPath(remote_path)
+        if any(p == '..' for p in rem_w.parts):
+            return False, 'remote_path_traversal', art_norm
+        try:
+            rel_actual = rem_w.relative_to(art_w)
+        except ValueError:
+            return False, 'remote_path_outside_artifact_dir', art_norm
+        if not rel_actual.parts or tuple(p.lower() for p in rel_actual.parts) != tuple(p.lower() for p in rel_posix.parts):
+            return False, 'remote_path_rel_mismatch', art_norm
+        return True, '', art_norm
+
+    # Standard POSIX path validation (Colab & Linux SSH)
+    if '\\' in remote_path:
+        return False, 'invalid_remote_path', art_norm
+    art_p = PurePosixPath(art_norm)
+    rem_p = PurePosixPath(remote_path)
+    if any(p == '..' for p in rem_p.parts):
+        return False, 'remote_path_traversal', art_norm
+    if art_p.is_absolute():
+        if not rem_p.is_absolute():
+            return False, 'remote_path_outside_artifact_dir', art_norm
+        try:
+            rel_actual = rem_p.relative_to(art_p)
+        except ValueError:
+            return False, 'remote_path_outside_artifact_dir', art_norm
+        if not rel_actual.parts or rel_actual != rel_posix:
+            return False, 'remote_path_rel_mismatch', art_norm
+        return True, '', str(art_p)
+    if art_p.parts and art_p.parts[0] == '~':
+        # Legacy SSH record before resolved_artifact_dir was stored: enforce suffix match locally + realpath remotely
+        expected_tail = art_p.parts[1:] + rel_posix.parts
+        if not rem_p.is_absolute() or len(rem_p.parts) <= len(expected_tail) or rem_p.parts[-len(expected_tail):] != expected_tail:
+            return False, 'remote_path_outside_artifact_dir', art_norm
+        return True, '', str(art_p)
+    return False, 'artifact_dir_not_absolute', art_norm
+
+
 class CloudTaskManager:
     """Manages detached cloud background tasks (Colab & SSH) with persistent ledger and lease coordination."""
 
@@ -757,24 +1041,89 @@ class CloudTaskManager:
         atomic_json(self._store_path, {'version': 1, 'tasks': self._tasks})
         _chmod_private(self._store_path)
 
-    def _colab_io(self, op: str, account: str, endpoint: str, req: dict) -> dict:
+    def _allowed_export_roots(self) -> list[Path]:
+        default_root = (self.root / 'private' / 'task-artifacts').resolve()
+        roots: list[Path] = [default_root]
+        seen = {default_root}
+        raw_entries: list[str] = []
+        env_raw = str(os.environ.get('AETHERHUB_ARTIFACT_EXPORT_ROOTS') or '').strip()
+        if env_raw:
+            raw_entries.extend(p.strip() for p in env_raw.split(os.pathsep) if p.strip())
+        cfg_roots = (self.config or {}).get('artifact_export_roots')
+        if isinstance(cfg_roots, str) and cfg_roots.strip():
+            raw_entries.extend(p.strip() for p in cfg_roots.split(os.pathsep) if p.strip())
+        elif isinstance(cfg_roots, (list, tuple)):
+            raw_entries.extend(str(p).strip() for p in cfg_roots if str(p or '').strip())
+        for entry in raw_entries:
+            if _has_parent_traversal_segment(entry):
+                continue
+            try:
+                cand = Path(entry).expanduser().resolve()
+            except OSError:
+                continue
+            if _is_dangerous_export_root(cand, default_root):
+                continue
+            if cand not in seen:
+                seen.add(cand)
+                roots.append(cand)
+        return roots
+
+    def _resolve_safe_pull_dir(self, task_id: str, dest_dir: str = '') -> tuple[Path, bool]:
+        """Resolve local pull directory within allowed export roots, blocking traversal & symlink escapes."""
+        default_root = (self.root / 'private' / 'task-artifacts').resolve()
+        task_dedicated_dir = (default_root / task_id).resolve()
+        if not task_dedicated_dir.is_relative_to(default_root):
+            raise Attention('无效的任务产物目录。')
+        raw_str = str(dest_dir or '').strip()
+        if not raw_str:
+            return task_dedicated_dir, True
+        if _has_parent_traversal_segment(raw_str):
+            raise Attention(f'拒绝使用包含上级目录遍历（..）的导出路径：{raw_str!r}')
+        raw_path = Path(raw_str).expanduser()
+        try:
+            resolved = raw_path.resolve()
+        except OSError as exc:
+            raise Attention(f'无法解析导出路径：{raw_str!r}') from exc
+        allowed_roots = self._allowed_export_roots()
+        if not any(resolved.is_relative_to(root) for root in allowed_roots):
+            raise Attention(
+                f'拒绝导出到未授权目录：{resolved}。'
+                f'仅允许默认产物目录 {default_root} 或在 AETHERHUB_ARTIFACT_EXPORT_ROOTS 中显式配置的白名单根目录。'
+            )
+        if _is_dangerous_export_root(resolved, default_root):
+            raise Attention(f'拒绝导出到高危系统或代码目录：{resolved}')
+        is_dedicated = resolved == task_dedicated_dir or resolved.is_relative_to(task_dedicated_dir)
+        return resolved, is_dedicated
+
+    def _colab_io(self, op: str, account: str, endpoint: str, req: dict, *, timeout: int | None = None) -> dict:
         if callable(self._colab_io_fn):
             return self._colab_io_fn(op, account, endpoint, req)
         venv_py, replica_root = compute_colab._replica_venv_python(self.config, root=ROOT)
         if not venv_py:
             raise Attention('未检测到 Google Colab 运行环境（需要 Python 3.12+ 并安装 `google-colab-cli`）。')
         req_b64 = base64.b64encode(json.dumps(req, ensure_ascii=False).encode('utf8')).decode('ascii')
-        proc = subprocess.run(
-            [
-                str(venv_py), '-B', '-X', 'utf8', '-c', _COLAB_IO_SNIPPET,
-                str(replica_root), str(ROOT.resolve()),
-                op, account, endpoint, req_b64,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=45,
-            creationflags=_FLAGS,
-        )
+        if timeout is not None:
+            op_timeout = max(5, int(timeout))
+        else:
+            op_timeout = int(COLAB_IO_TIMEOUTS.get(op, 60))
+            if op == 'fetch_file':
+                env_to = str(os.environ.get('AETHERHUB_COLAB_FETCH_TIMEOUT') or '').strip()
+                if env_to.isdigit():
+                    op_timeout = max(op_timeout, int(env_to))
+        try:
+            proc = subprocess.run(
+                [
+                    str(venv_py), '-B', '-X', 'utf8', '-c', _COLAB_IO_SNIPPET,
+                    str(replica_root), str(ROOT.resolve()),
+                    op, account, endpoint, req_b64,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=op_timeout,
+                creationflags=_FLAGS,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise Attention(f'Colab 后台任务操作 {op} 超时（>{op_timeout}s）。') from exc
         lines = [ln.strip() for ln in (proc.stdout or '').splitlines() if ln.strip()]
         if not lines:
             err = (proc.stderr or '').strip()[:240]
@@ -787,11 +1136,68 @@ class CloudTaskManager:
             raise Attention(f"Colab 后台任务失败：{res.get('error', 'unknown_error')}")
         return res
 
-    def _ssh_exec(self, alias: str, python_code: str, *, timeout: int = 30) -> str:
+    def _ssh_exec(self, alias: str, python_code: str, *, timeout: int = 30) -> dict:
         if callable(self._ssh_run_fn):
-            return self._ssh_run_fn(alias, python_code, timeout=timeout)
+            raw = self._ssh_run_fn(alias, python_code, timeout=timeout)
+        else:
+            import ssh_compute
+            raw = ssh_compute.remote(alias, python_code, timeout=timeout)
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode('utf8', errors='replace')
+        if isinstance(raw, str):
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+            if not lines:
+                return {}
+            try:
+                parsed = json.loads(lines[-1])
+            except ValueError as exc:
+                raise Attention(f'SSH 后台任务返回格式异常：{lines[-1][:180]}') from exc
+            return parsed if isinstance(parsed, dict) else {'ok': True, 'value': parsed}
+        return {'ok': True, 'value': raw}
+
+    def _ssh_pull_file(
+        self,
+        alias: str,
+        remote_path: str,
+        local_path: Path,
+        *,
+        allowed_root: str = '',
+        timeout: int = 600,
+    ) -> int:
+        if callable(self._ssh_run_fn):
+            code = (
+                'import base64, json, os, pathlib, stat\n'
+                f'rp = pathlib.Path({repr(remote_path)}).expanduser()\n'
+                f'ap_raw = {repr(allowed_root)}\n'
+                'if rp.is_symlink(): raise RuntimeError("symlink_rejected")\n'
+                'real_r = pathlib.Path(os.path.realpath(str(rp)))\n'
+                'if ap_raw:\n'
+                '    ap = pathlib.Path(ap_raw).expanduser()\n'
+                '    if ap.is_symlink(): raise RuntimeError("symlink_rejected")\n'
+                '    real_a = pathlib.Path(os.path.realpath(str(ap)))\n'
+                '    rel = real_r.relative_to(real_a)\n'
+                '    if not rel.parts: raise RuntimeError("outside_artifact_dir")\n'
+                'st = os.lstat(str(real_r))\n'
+                'if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode): raise RuntimeError("not_regular_file")\n'
+                'print(json.dumps({"ok": True, "b64": base64.b64encode(real_r.read_bytes()).decode("ascii")}))\n'
+            )
+            res = self._ssh_exec(alias, code, timeout=timeout)
+            raw_bytes = base64.b64decode(str(res.get('b64') or '').encode('ascii'))
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            part = local_path.with_name(local_path.name + '.part')
+            part.write_bytes(raw_bytes)
+            os.replace(str(part), str(local_path))
+            return len(raw_bytes)
         import ssh_compute
-        return ssh_compute.remote(alias, python_code, timeout=timeout)
+        return ssh_compute.stream_remote_file(
+            alias,
+            remote_path,
+            local_path,
+            allowed_root=allowed_root or None,
+            timeout=timeout,
+        )
 
     def active_colab_endpoints(self) -> set[str]:
         with self._lock:
@@ -924,21 +1330,25 @@ class CloudTaskManager:
         secret_env, injected_names, hf_tok = self._resolve_injected_tokens(inject_tokens)
         for sk, sv in secret_env.items():
             clean_env.setdefault(sk, sv)
-        # Auto-attach HF Authorization header for huggingface.co downloads when hf token is injected
+        # Auto-attach HF Authorization header ONLY for official HTTPS huggingface.co downloads
         if hf_tok and clean_downloads:
             for item in clean_downloads:
-                host = (urlsplit(item['url']).hostname or '').lower()
-                if host == 'huggingface.co' or host.endswith('.huggingface.co'):
+                parsed_dl = urlsplit(item['url'])
+                host = (parsed_dl.hostname or '').lower()
+                if parsed_dl.scheme.lower() == 'https' and host in _HF_OFFICIAL_HOSTS:
                     hdrs = dict(item.get('headers') or {})
                     if not any(k.lower() == 'authorization' for k in hdrs):
                         hdrs['Authorization'] = f'Bearer {hf_tok}'
                         item['headers'] = hdrs
 
         clean_art_dir = str(artifact_dir or '').strip()
-        if clean_art_dir and '..' in Path(clean_art_dir).parts:
+        if clean_art_dir and _has_parent_traversal_segment(clean_art_dir):
             raise Attention('artifact_dir 不允许包含上级目录遍历。')
         clean_art_glob = str(artifact_glob or '*').strip() or '*'
         clean_pull_dir = str(local_pull_dir or '').strip()
+        if clean_pull_dir:
+            resolved_pull, _ = self._resolve_safe_pull_dir(task_id, clean_pull_dir)
+            clean_pull_dir = str(resolved_pull)
         reserve_after = max(0.0, min(float(reserve_minutes_after or 0.0), 720.0))
 
         payload = {
@@ -1018,6 +1428,7 @@ class CloudTaskManager:
                 'hardware': {},
                 'progress': None,
                 'artifact_dir': clean_art_dir,
+                'resolved_artifact_dir': _normalize_remote_artifact_dir(clean_art_dir, payload['workdir']),
                 'artifact_glob': clean_art_glob,
                 'local_pull_dir': clean_pull_dir,
                 'artifacts': [],
@@ -1028,25 +1439,51 @@ class CloudTaskManager:
             }
         elif clean_target.lower().startswith('ssh:'):
             alias = clean_target.split(':', 1)[1].strip()
-            if not alias or not re.fullmatch(r'[a-zA-Z0-9._-]{1,64}', alias):
+            if not alias or not re.fullmatch(r'[a-zA-Z0-9._@-]{1,150}', alias):
                 raise Attention(f'无效的 SSH 目标主机：{alias!r}')
-            remote_dir = f'/tmp/aetherhub-tasks/{task_id}'
+            default_remote_dir = f'~/.cache/aetherhub-tasks/{task_id}'
             payload_b64 = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode('utf8')).decode('ascii')
             runner_b64 = base64.b64encode(REMOTE_TASK_RUNNER_PY.encode('utf8')).decode('ascii')
             boot_code = (
-                'import base64, json, pathlib, subprocess, sys\n'
-                f'd = pathlib.Path({repr(remote_dir)})\n'
+                'import base64, json, os, pathlib, subprocess, sys\n'
+                f'd = pathlib.Path.home() / ".cache" / "aetherhub-tasks" / {repr(task_id)}\n'
                 'd.mkdir(parents=True, exist_ok=True)\n'
-                f'(d / "payload.json").write_bytes(base64.b64decode({repr(payload_b64)}))\n'
+                'try: os.chmod(str(d), 0o700)\n'
+                'except OSError: pass\n'
+                'payload_path = d / "payload.json"\n'
+                f'payload_bytes = base64.b64decode({repr(payload_b64)})\n'
+                'fd = os.open(str(payload_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n'
+                'try:\n'
+                '    with os.fdopen(fd, "wb") as fh: fh.write(payload_bytes)\n'
+                'except Exception:\n'
+                '    try: os.close(fd)\n'
+                '    except OSError: pass\n'
+                '    raise\n'
                 f'(d / "runner.py").write_bytes(base64.b64decode({repr(runner_b64)}))\n'
+                f'wd = pathlib.Path({repr(payload["workdir"])}).expanduser()\n'
+                'wd.mkdir(parents=True, exist_ok=True)\n'
+                'wd_real = str(wd.resolve())\n'
+                f'art_raw = {repr(clean_art_dir)}\n'
+                'art_real = ""\n'
+                'if art_raw:\n'
+                '    ap = pathlib.Path(art_raw).expanduser()\n'
+                '    if not ap.is_absolute(): ap = wd / ap\n'
+                '    ap.mkdir(parents=True, exist_ok=True)\n'
+                '    art_real = str(ap.resolve())\n'
                 'log_fh = (d / "boot.log").open("ab")\n'
+                'popen_kw = {"start_new_session": True} if os.name != "nt" else {}\n'
                 'p = subprocess.Popen([sys.executable, "-u", str(d / "runner.py")], cwd=str(d), '
-                'stdout=log_fh, stderr=log_fh, stdin=subprocess.DEVNULL, start_new_session=True)\n'
-                'print(json.dumps({"pid": p.pid}))\n'
+                'stdout=log_fh, stderr=log_fh, stdin=subprocess.DEVNULL, **popen_kw)\n'
+                'log_fh.close()\n'
+                'print(json.dumps({"ok": True, "pid": p.pid, "remote_dir": str(d.resolve()), "workdir": wd_real, "artifact_dir": art_real}))\n'
             )
-            out = self._ssh_exec(alias, boot_code, timeout=30)
-            lines = [ln.strip() for ln in (out or '').splitlines() if ln.strip()]
-            boot_info = json.loads(lines[-1]) if lines else {}
+            boot_info = self._ssh_exec(alias, boot_code, timeout=30)
+            remote_dir = str(boot_info.get('remote_dir') or default_remote_dir)
+            resolved_workdir = str(boot_info.get('workdir') or payload['workdir'])
+            resolved_art_dir = str(
+                boot_info.get('artifact_dir')
+                or _normalize_remote_artifact_dir(clean_art_dir, resolved_workdir)
+            )
             rec = {
                 'task_id': task_id,
                 'label': str(label or clean_cmd[:48] or f'SSH task {task_id}').strip()[:80],
@@ -1054,7 +1491,7 @@ class CloudTaskManager:
                 'target_kind': 'ssh',
                 'ssh_alias': alias,
                 'remote_dir': remote_dir,
-                'workdir': payload['workdir'],
+                'workdir': resolved_workdir,
                 'stage': 'submitted',
                 'pid': boot_info.get('pid'),
                 'child_pid': None,
@@ -1069,6 +1506,7 @@ class CloudTaskManager:
                 'hardware': {},
                 'progress': None,
                 'artifact_dir': clean_art_dir,
+                'resolved_artifact_dir': resolved_art_dir,
                 'artifact_glob': clean_art_glob,
                 'local_pull_dir': clean_pull_dir,
                 'artifacts': [],
@@ -1122,17 +1560,26 @@ class CloudTaskManager:
             elif rec.get('target_kind') == 'ssh':
                 t_lines = max(1, min(int(tail_lines or 40), 120))
                 code = (
-                    'import json, pathlib\n'
-                    f'd = pathlib.Path({repr(rec["remote_dir"])})\n'
+                    'import json, os, pathlib\n'
+                    f'd = pathlib.Path({repr(rec["remote_dir"])}).expanduser()\n'
                     'st = json.loads((d / "status.json").read_text(encoding="utf8")) if (d / "status.json").is_file() else {}\n'
                     'lines = (d / "task.log").read_text(encoding="utf8", errors="replace").splitlines() if (d / "task.log").is_file() else []\n'
                     'pid = st.get("pid")\n'
-                    'alive = pathlib.Path(f"/proc/{pid}").exists() if isinstance(pid, int) and pid > 1 else None\n'
+                    'alive = None\n'
+                    'if isinstance(pid, int) and pid > 1:\n'
+                    '    if pathlib.Path("/proc").is_dir():\n'
+                    '        alive = pathlib.Path(f"/proc/{pid}").exists()\n'
+                    '    else:\n'
+                    '        try:\n'
+                    '            os.kill(pid, 0)\n'
+                    '            alive = True\n'
+                    '        except OSError:\n'
+                    '            alive = False\n'
                     f'print(json.dumps({{"ok": True, "status": st, "log_tail": "\\n".join(lines[-{t_lines}:])[-8000:], "total_log_lines": len(lines), "alive": alive}}, ensure_ascii=False))\n'
                 )
-                out = self._ssh_exec(rec['ssh_alias'], code, timeout=20)
-                ol = [ln.strip() for ln in (out or '').splitlines() if ln.strip()]
-                res = json.loads(ol[-1]) if ol else {'ok': True, 'status': {}, 'log_tail': ''}
+                res = self._ssh_exec(rec['ssh_alias'], code, timeout=20)
+                if not isinstance(res, dict):
+                    res = {'ok': True, 'status': {}, 'log_tail': ''}
             else:
                 res = {'status': {}, 'log_tail': ''}
 
@@ -1193,12 +1640,15 @@ class CloudTaskManager:
             raise Attention(f'未找到后台任务：{clean_id}')
 
         target_dir_raw = str(dest_dir or rec.get('local_pull_dir') or '').strip()
-        if not target_dir_raw:
-            target_dir = self.root / 'private' / 'task-artifacts' / clean_id
-        else:
-            target_dir = Path(target_dir_raw).expanduser()
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target_root = target_dir.resolve()
+        target_root, is_task_dedicated = self._resolve_safe_pull_dir(clean_id, target_dir_raw)
+        target_root.mkdir(parents=True, exist_ok=True)
+        # Re-verify after mkdir in case an intermediate component was swapped to a symlink
+        target_root = target_root.resolve()
+        if not any(target_root.is_relative_to(root) for root in self._allowed_export_roots()):
+            raise Attention(f'拒绝导出到未授权目录：{target_root}')
+
+        declared_art_dir = str(rec.get('resolved_artifact_dir') or rec.get('artifact_dir') or '').strip()
+        declared_workdir = str(rec.get('workdir') or '').strip()
 
         artifacts = list(rec.get('artifacts') or [])
         pulled_map = dict(rec.get('pulled_artifacts') or {})
@@ -1209,15 +1659,53 @@ class CloudTaskManager:
         for item in artifacts:
             if not isinstance(item, dict) or not item.get('ready', True):
                 continue
-            rel = str(item.get('rel_path') or '').strip().replace('\\', '/').lstrip('/')
+            raw_rel = str(item.get('rel_path') or '').strip()
             remote_path = str(item.get('remote_path') or '').strip()
             expected_size = int(item.get('size_bytes') or 0)
-            if not rel or not remote_path or '..' in Path(rel).parts:
+            if (
+                not raw_rel
+                or not remote_path
+                or '\x00' in raw_rel
+                or '\\' in raw_rel
+                or raw_rel.startswith('/')
+            ):
                 continue
-            local_path = (target_root / rel).resolve()
-            try:
-                local_path.relative_to(target_root)
-            except ValueError:
+            rel_posix = PurePosixPath(raw_rel)
+            if (
+                not rel_posix.parts
+                or any(part in {'', '.', '..'} or part.startswith('~') or ':' in part for part in rel_posix.parts)
+            ):
+                continue
+            rel = rel_posix.as_posix()
+
+            # Validate remote_path strictly resides inside the task's declared artifact_dir
+            rem_ok, rem_reason, allowed_art_root = _validate_remote_artifact_path(
+                remote_path,
+                rel,
+                declared_art_dir,
+                declared_workdir,
+            )
+            if not rem_ok:
+                errors.append({'rel_path': rel, 'error': f'{rem_reason}: {remote_path}'})
+                continue
+
+            # Validate local destination stays inside target_root with zero symlink escape
+            candidate_local = target_root.joinpath(*rel_posix.parts)
+            symlink_escape = False
+            probe = target_root
+            for part in rel_posix.parts:
+                probe = probe / part
+                if probe.is_symlink():
+                    symlink_escape = True
+                    break
+            if symlink_escape:
+                errors.append({'rel_path': rel, 'error': 'local_symlink_rejected'})
+                continue
+            local_path = candidate_local.resolve()
+            if not local_path.is_relative_to(target_root) or local_path == target_root:
+                continue
+            if local_path.is_dir():
+                errors.append({'rel_path': rel, 'error': 'local_destination_is_directory'})
                 continue
 
             prev = pulled_map.get(rel)
@@ -1231,28 +1719,35 @@ class CloudTaskManager:
                 skipped += 1
                 continue
 
+            # Refuse silent overwrite of pre-existing files not owned by this task outside its dedicated dir
+            if local_path.exists() and not is_task_dedicated and rel not in pulled_map:
+                errors.append({
+                    'rel_path': rel,
+                    'error': 'refused_overwrite_existing_file: destination already exists and is not owned by this task',
+                })
+                continue
+
             try:
                 if rec.get('target_kind') == 'colab':
                     res = self._colab_io(
                         'fetch_file',
                         rec['account'],
                         rec['endpoint'],
-                        {'remote_path': remote_path, 'local_dest': str(local_path)},
+                        {
+                            'remote_path': remote_path,
+                            'artifact_dir': allowed_art_root,
+                            'local_dest': str(local_path),
+                        },
                     )
                     got_bytes = int(res.get('bytes') or (local_path.stat().st_size if local_path.is_file() else 0))
                 elif rec.get('target_kind') == 'ssh':
-                    code = (
-                        'import base64, pathlib\n'
-                        f'p = pathlib.Path({repr(remote_path)})\n'
-                        'print(base64.b64encode(p.read_bytes()).decode("ascii"))\n'
+                    got_bytes = self._ssh_pull_file(
+                        rec['ssh_alias'],
+                        remote_path,
+                        local_path,
+                        allowed_root=allowed_art_root,
+                        timeout=600,
                     )
-                    b64_out = (self._ssh_exec(rec['ssh_alias'], code, timeout=90) or '').strip()
-                    raw_bytes = base64.b64decode(b64_out.encode('ascii'))
-                    local_path.parent.mkdir(parents=True, exist_ok=True)
-                    part = local_path.with_name(local_path.name + '.part')
-                    part.write_bytes(raw_bytes)
-                    part.replace(local_path)
-                    got_bytes = len(raw_bytes)
                 else:
                     continue
                 entry = {
@@ -1307,19 +1802,42 @@ class CloudTaskManager:
             pid = int(rec.get('pid') or 0)
             cpid = int(rec.get('child_pid') or 0)
             code = (
-                'import os, signal, time\n'
-                f'for p in ({pid}, {cpid}):\n'
-                '    if p > 1:\n'
-                '        try: os.killpg(os.getpgid(p), signal.SIGTERM)\n'
-                '        except OSError:\n'
-                '            try: os.kill(p, signal.SIGTERM)\n'
-                '            except OSError: pass\n'
-                'time.sleep(0.4)\n'
-                f'for p in ({pid}, {cpid}):\n'
-                '    if p > 1:\n'
-                '        try: os.killpg(os.getpgid(p), signal.SIGKILL)\n'
+                'import json, os, pathlib, signal, time\n'
+                f'd = pathlib.Path({repr(rec["remote_dir"])}).expanduser()\n'
+                'st = {}\n'
+                'try:\n'
+                '    if (d / "status.json").is_file():\n'
+                '        st = json.loads((d / "status.json").read_text(encoding="utf8"))\n'
+                'except Exception:\n'
+                '    st = {}\n'
+                f'raw_pids = [{pid}, {cpid}, st.get("pid") or 0, st.get("child_pid") or 0]\n'
+                'pids = []\n'
+                'for p in raw_pids:\n'
+                '    try: pi = int(p)\n'
+                '    except (TypeError, ValueError): continue\n'
+                '    if pi > 1 and pi not in pids: pids.append(pi)\n'
+                'killed = []\n'
+                'for p in pids:\n'
+                '    try:\n'
+                '        if hasattr(os, "killpg") and hasattr(os, "getpgid"):\n'
+                '            os.killpg(os.getpgid(p), signal.SIGTERM)\n'
+                '        else:\n'
+                '            os.kill(p, signal.SIGTERM)\n'
+                '        killed.append(p)\n'
+                '    except OSError:\n'
+                '        try:\n'
+                '            os.kill(p, signal.SIGTERM)\n'
+                '            killed.append(p)\n'
                 '        except OSError: pass\n'
-                'print("cancelled")\n'
+                'time.sleep(0.4)\n'
+                'for p in pids:\n'
+                '    try:\n'
+                '        if hasattr(os, "killpg") and hasattr(os, "getpgid") and hasattr(signal, "SIGKILL"):\n'
+                '            os.killpg(os.getpgid(p), signal.SIGKILL)\n'
+                '        else:\n'
+                '            os.kill(p, getattr(signal, "SIGKILL", signal.SIGTERM))\n'
+                '    except OSError: pass\n'
+                'print(json.dumps({"ok": True, "cancelled": True, "killed": killed}))\n'
             )
             self._ssh_exec(rec['ssh_alias'], code, timeout=15)
 

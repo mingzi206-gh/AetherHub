@@ -170,12 +170,10 @@ def execute_script(sess, url, token, source, timeout=1800, filename='<remote-scr
 
 
 def is_owned_runtime(sess, assignment):
-    """Fallback ownership check when no external colab-replica module is present."""
-    from colab_cli.client import Accelerator
-
-    if getattr(assignment, 'accelerator', None) != Accelerator.T4:
+    """Verify runtime ownership across all Colab accelerators (T4 / L4 / A100 / H100 / G4)."""
+    proxy = getattr(assignment, 'runtime_proxy_info', None)
+    if proxy is None or not getattr(proxy, 'url', None):
         return False
-    proxy = assignment.runtime_proxy_info
     for filename in ('ai-workbench-owner.json', 'colab-replica-owner.json', 'colab-runtime.json'):
         response = sess.get(
             proxy.url.rstrip('/') + '/api/contents/content/' + filename,
@@ -190,16 +188,23 @@ def is_owned_runtime(sess, assignment):
                 if data.get('format') == 'base64':
                     import base64
                     content = base64.b64decode(content).decode('utf-8')
-                marker = json.loads(content) if isinstance(content, str) else content
-                if isinstance(marker, dict) and marker.get('project') in {'ai-workbench', 'colab-replica'}:
+                try:
+                    marker = json.loads(content) if isinstance(content, str) else content
+                except (ValueError, TypeError):
+                    continue
+                if filename == 'ai-workbench-owner.json':
+                    if isinstance(marker, dict) and marker.get('project') == 'ai-workbench':
+                        return True
+                elif isinstance(marker, dict) and marker.get('project') in {'ai-workbench', 'colab-replica'}:
                     return True
-                if isinstance(marker, list) and marker and all(
+                elif filename == 'colab-runtime.json' and isinstance(marker, list) and marker and all(
                     isinstance(r, dict) and isinstance(r.get('pid'), int) and isinstance(r.get('starttime'), str)
                     for r in marker
                 ):
                     return True
         finally:
-            response.close()
+            if hasattr(response, 'close'):
+                response.close()
     return False
 
 
@@ -224,11 +229,19 @@ def resolve_colab_helpers(replica_root=None):
         import settings as legacy_settings
         fix_replica_proxy(legacy_settings)
         import _colab_persist_drive as legacy_drive
+        legacy_owned_fn = getattr(legacy_drive, 'is_owned_runtime', None)
+        if has_mocked and callable(legacy_owned_fn):
+            owned_fn = legacy_owned_fn
+        elif callable(legacy_owned_fn):
+            def owned_fn(sess, assignment):
+                return is_owned_runtime(sess, assignment) or bool(legacy_owned_fn(sess, assignment))
+        else:
+            owned_fn = is_owned_runtime
         return (
             legacy_settings,
             legacy_drive.credentials,
             getattr(legacy_drive, 'execute_script', execute_script),
-            getattr(legacy_drive, 'is_owned_runtime', is_owned_runtime),
+            owned_fn,
         )
 
     settings_mod = _build_builtin_settings(lock_root=root_path)

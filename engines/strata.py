@@ -440,6 +440,20 @@ def main():
                 start_new_session=True,
             )
         (ROOT / 'server.pid').write_text(str(process.pid), encoding='utf8')
+        (ROOT / 'server.meta.json').write_text(
+            json.dumps(
+                {
+                    'pid': process.pid,
+                    'engine': 'strata',
+                    'entrypoint': 'runtime/terminal/serve/server.py',
+                    'port': port,
+                    'model': cfg['alias'],
+                    'config': str(cfg_path),
+                },
+                ensure_ascii=False,
+            ),
+            encoding='utf8',
+        )
 
         base = f'http://127.0.0.1:{port}'
         for _ in range(240):

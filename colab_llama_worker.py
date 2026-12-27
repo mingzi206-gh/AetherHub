@@ -71,7 +71,7 @@ def _start_tunnel_watchdog(cf_bin, base, cf_log, cf_url_file):
     """Spawn a detached self-healing tunnel watchdog (cloudflared -> pinggy.io -> localhost.run)."""
     watchdog_script = ROOT / 'tunnel_watchdog.py'
     watchdog_script.write_text(
-        f"""import os, re, shutil, socket, subprocess, time, urllib.request
+        f"""import os, re, shutil, signal, socket, subprocess, time, urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -84,6 +84,7 @@ CF_URL = Path({repr(str(cf_url_file))})
 CF_RE = re.compile(r'https://[a-z0-9-]+\\.trycloudflare\\.com')
 PINGGY_RE = re.compile(r'https://[a-z0-9-]+\\.[a-z0-9.-]*pinggy(?:-free)?\\.link')
 LHR_RE = re.compile(r'https://[a-z0-9-]+\\.lhr\\.life')
+_ACTIVE_PROC = None
 
 
 def _publish_url(url):
@@ -123,33 +124,47 @@ def _stop_proc(p):
             pass
 
 
+def _handle_term(_signum, _frame):
+    _stop_proc(_ACTIVE_PROC)
+    raise SystemExit(0)
+
+
+signal.signal(signal.SIGTERM, _handle_term)
+
+
 def _run_provider(name, cmd, pattern, *, verify_sec=18, start_wait=35):
+    global _ACTIVE_PROC
     with CF_LOG.open('wb') as log:
         log.write(f'[tunnel] starting {{name}}...\\n'.encode('utf8'))
         log.flush()
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    _ACTIVE_PROC = p
     (WATCH_ROOT / 'cloudflared.pid').write_text(str(p.pid), encoding='utf8')
-    published = ''
-    for _ in range(start_wait):
-        if p.poll() is not None:
+    try:
+        published = ''
+        for _ in range(start_wait):
+            if p.poll() is not None:
+                return False
+            text = CF_LOG.read_text(errors='replace') if CF_LOG.exists() else ''
+            m = pattern.search(text)
+            if m:
+                published = m.group(0)
+                break
+            time.sleep(1)
+        if not published:
+            _stop_proc(p)
             return False
-        text = CF_LOG.read_text(errors='replace') if CF_LOG.exists() else ''
-        m = pattern.search(text)
-        if m:
-            published = m.group(0)
-            break
-        time.sleep(1)
-    if not published:
-        _stop_proc(p)
-        return False
-    if not _tunnel_reachable(published, wait_sec=verify_sec):
-        with CF_LOG.open('ab') as log:
-            log.write(f'[tunnel] {{name}} URL unreachable (DNS/HTTP failed): {{published}}\\n'.encode('utf8'))
-        _stop_proc(p)
-        return False
-    _publish_url(published)
-    p.wait()
-    return True
+        if not _tunnel_reachable(published, wait_sec=verify_sec):
+            with CF_LOG.open('ab') as log:
+                log.write(f'[tunnel] {{name}} URL unreachable (DNS/HTTP failed): {{published}}\\n'.encode('utf8'))
+            _stop_proc(p)
+            return False
+        _publish_url(published)
+        p.wait()
+        return True
+    finally:
+        if _ACTIVE_PROC is p:
+            _ACTIVE_PROC = None
 
 
 def run_once():
@@ -401,12 +416,22 @@ def _gpu_vram_mib():
     return cards
 
 
+def _clear_stale_startup_files():
+    """Remove leftover stop receipt and stale tunnel URLs before starting a fresh worker session."""
+    for name in ('workbench-stop-receipt.json', 'cf_url.txt', 'cf_url.tmp'):
+        try:
+            (ROOT / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def main():
     client = requests.Session()
     client.trust_env = False
     server_proc = None
     tunnel_proc = None
     try:
+        _clear_stale_startup_files()
         _save('checking')
         cards = _gpu_vram_mib()
         if not cards:
