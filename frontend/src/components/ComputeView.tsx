@@ -1,10 +1,135 @@
 import { useEffect, useRef, useState } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowDown01Icon, ArrowLeft01Icon, ArrowRight01Icon, ArrowUpRight01Icon, Cancel01Icon, CloudIcon, Copy01Icon, CpuIcon, Delete02Icon, HardDriveIcon, LinkSquare01Icon, PauseIcon, PlayIcon, PlusSignIcon, RefreshIcon, ServerStack01Icon, Settings02Icon, SquareLock01Icon, Tick02Icon } from '@hugeicons/core-free-icons';
-import type { AppState, ColabSettings, LocalRuntimeSettings, PlatformStatus } from '../types';
+import type {
+  AppState,
+  ColabAccountChurn,
+  ColabAccountStatus,
+  ColabLeaseItem,
+  ColabLeasesSnapshot,
+  ColabSettings,
+  LocalRuntimeSettings,
+  PlatformStatus,
+} from '../types';
 import { apiRequest, copyToClipboard, formatRelativeTime, openExternalUrl } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { BrandLogo } from './BrandLogo';
+
+interface ConciergeStartResult {
+  ok?: boolean;
+  provider?: string;
+  action?: string;
+  mode?: string;
+  status?: string;
+  authenticated?: boolean;
+  flow_id?: string;
+  label?: string;
+  account?: string;
+  username?: string;
+  auth_url?: string;
+  vault_url?: string;
+  verification_url?: string;
+  opened_browser?: boolean;
+  interval?: number;
+  command?: string;
+  note?: string;
+  message?: string;
+  next_step?: string;
+}
+
+interface ConciergePollResult {
+  ok?: boolean;
+  provider?: string;
+  flow_id?: string;
+  mode?: string;
+  status?: string;
+  authenticated?: boolean;
+  label?: string;
+  account?: string;
+  username?: string;
+  via?: string;
+  message?: string;
+}
+
+interface KaggleConciergeFlow {
+  flowId: string;
+  mode: string;
+  authUrl: string;
+  command: string;
+  status: 'pending' | 'failed' | 'cli_required';
+  openedBrowser: boolean;
+  message: string;
+}
+
+function normalizeColabKey(raw?: string | null): string {
+  let key = String(raw || '').trim().toLowerCase();
+  if (key.startsWith('token.')) key = key.slice('token.'.length);
+  if (key.endsWith('.json')) key = key.slice(0, -'.json'.length);
+  return key;
+}
+
+function formatLeaseMinutes(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '0m';
+  if (sec < 60) return '<1m';
+  return `${Math.ceil(sec / 60)}m`;
+}
+
+function leaseRemainingSec(lease: ColabLeaseItem): {
+  idleSec: number | null;
+  hardSec: number | null;
+  fallbackSec: number | null;
+} {
+  const idleRaw = lease.sliding_idle_remaining_sec ?? lease.idle_remaining_sec;
+  const hardRaw = lease.hard_ttl_remaining_sec ?? lease.hard_remaining_sec;
+  const fallbackRaw = lease.expires_in_sec ?? lease.remaining_sec;
+  const toNum = (v: number | null | undefined) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    idleSec: toNum(idleRaw),
+    hardSec: toNum(hardRaw),
+    fallbackSec: toNum(fallbackRaw),
+  };
+}
+
+function pickAccountLeases(leases: ColabLeaseItem[], acc: ColabAccountStatus): ColabLeaseItem[] {
+  const idKey = normalizeColabKey(acc.id);
+  const labelKey = normalizeColabKey(acc.label);
+  return leases.filter((lease) => {
+    if (lease.account === acc.id || lease.account === acc.label || lease.account_label === acc.label) {
+      return true;
+    }
+    const leaseKey = normalizeColabKey(lease.account_label || lease.account);
+    return Boolean(leaseKey && (leaseKey === idKey || leaseKey === labelKey));
+  });
+}
+
+function pickMostUrgentLease(leases: ColabLeaseItem[]): ColabLeaseItem | null {
+  if (!leases.length) return null;
+  const score = (l: ColabLeaseItem) => {
+    const { idleSec, hardSec, fallbackSec } = leaseRemainingSec(l);
+    const nums = [idleSec, hardSec, fallbackSec].filter((v): v is number => v !== null);
+    return nums.length ? Math.min(...nums) : Number.POSITIVE_INFINITY;
+  };
+  return leases.reduce((best, cur) => (score(cur) < score(best) ? cur : best), leases[0]);
+}
+
+function pickAccountChurn(
+  churnMap: Record<string, ColabAccountChurn> | undefined,
+  acc: ColabAccountStatus,
+): ColabAccountChurn | null {
+  if (!churnMap) return null;
+  const direct =
+    churnMap[acc.id] ||
+    churnMap[acc.label] ||
+    churnMap[`token.${acc.label}.json`];
+  if (direct) return direct;
+  const idKey = normalizeColabKey(acc.id);
+  const labelKey = normalizeColabKey(acc.label);
+  for (const [k, val] of Object.entries(churnMap)) {
+    const norm = normalizeColabKey(k);
+    if (norm && (norm === idKey || norm === labelKey)) return val;
+  }
+  return null;
+}
 
 const SYNC_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 chars (power of 2 -> zero modulo bias)
 const SYNC_CODE_LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
@@ -111,6 +236,11 @@ export function ComputeView({
   const [loginBusy, setLoginBusy] = useState('');
   const [loginGuide, setLoginGuide] = useState('');
   const loginPollRef = useRef<number | null>(null);
+  const [kaggleFlow, setKaggleFlow] = useState<KaggleConciergeFlow | null>(null);
+  const [kaggleCode, setKaggleCode] = useState('');
+  const [kaggleCodeBusy, setKaggleCodeBusy] = useState(false);
+  const [copiedKaggleUrl, setCopiedKaggleUrl] = useState(false);
+  const kagglePollRef = useRef<number | null>(null);
   const [cookieModalProvider, setCookieModalProvider] = useState<'modelscope' | 'radeon' | null>(null);
   const [cookieText, setCookieText] = useState('');
   const [cookieBusy, setCookieBusy] = useState(false);
@@ -165,21 +295,92 @@ export function ComputeView({
   const [colabAuthOpen, setColabAuthOpen] = useState(false);
   const [colabAuthLocked, setColabAuthLocked] = useState(false);
   const [colabAuthLabel, setColabAuthLabel] = useState('');
+  const [colabLoopFlowId, setColabLoopFlowId] = useState('');
+  const [colabLoopUrl, setColabLoopUrl] = useState('');
+  const [colabLoopStatus, setColabLoopStatus] = useState<'idle' | 'starting' | 'waiting' | 'failed'>('idle');
+  const [colabLoopMessage, setColabLoopMessage] = useState('');
+  const [copiedLoopUrl, setCopiedLoopUrl] = useState(false);
+  const [colabManualOpen, setColabManualOpen] = useState(false);
   const [colabAuthFlowId, setColabAuthFlowId] = useState('');
   const [colabAuthUrl, setColabAuthUrl] = useState('');
   const [colabAuthCode, setColabAuthCode] = useState('');
   const [colabAuthBusy, setColabAuthBusy] = useState<'start' | 'complete' | ''>('');
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
+  const colabPollRef = useRef<number | null>(null);
+  const [colabLeases, setColabLeases] = useState<ColabLeasesSnapshot | null>(null);
   const [showMoreClouds, setShowMoreClouds] = useState(false);
   const [addNodeOpen, setAddNodeOpen] = useState(false);
 
   useEffect(() => {
     return () => {
       if (loginPollRef.current) window.clearInterval(loginPollRef.current);
+      if (kagglePollRef.current) window.clearInterval(kagglePollRef.current);
+      if (colabPollRef.current) window.clearInterval(colabPollRef.current);
       if (rccPollRef.current) window.clearInterval(rccPollRef.current);
       if (rbPollRef.current) window.clearInterval(rbPollRef.current);
     };
   }, []);
+
+  const refreshColabLeases = async () => {
+    const res = await apiRequest<ColabLeasesSnapshot>('/api/colab/leases').catch(() => null);
+    if (res && typeof res === 'object') {
+      setColabLeases(res);
+    }
+  };
+
+  const colabSnapCheckedAt = platforms['colab-a100']?.checked_at || platforms['colab-t4']?.checked_at || '';
+  const colabAccountCount = (platforms['colab-a100']?.accounts || platforms['colab-t4']?.accounts || []).length;
+
+  useEffect(() => {
+    void refreshColabLeases();
+    if (colabAccountCount === 0) return;
+    const timer = window.setInterval(() => {
+      void refreshColabLeases();
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [colabSnapCheckedAt, colabAccountCount]);
+
+  const stopKaggleConcierge = () => {
+    if (kagglePollRef.current) {
+      window.clearInterval(kagglePollRef.current);
+      kagglePollRef.current = null;
+    }
+    setKaggleFlow(null);
+    setKaggleCode('');
+    setKaggleCodeBusy(false);
+    setCopiedKaggleUrl(false);
+  };
+
+  const stopColabPolling = () => {
+    if (colabPollRef.current) {
+      window.clearInterval(colabPollRef.current);
+      colabPollRef.current = null;
+    }
+  };
+
+  const closeColabAuthModal = () => {
+    stopColabPolling();
+    setColabAuthOpen(false);
+  };
+
+  const reenableColabAccountIfDisabled = async (accFile?: string | null) => {
+    if (!accFile) return;
+    const base = state.colab_settings || colabForm || DEFAULT_COLAB_FORM;
+    const curDisabled = base.disabled_accounts || [];
+    if (!curDisabled.includes(accFile)) return;
+    try {
+      const nextSettings: ColabSettings = {
+        ...base,
+        disabled_accounts: curDisabled.filter((x) => x !== accFile),
+      };
+      const res = await apiRequest<{ colab_settings: ColabSettings }>('/api/compute/colab/settings', {
+        body: nextSettings,
+      });
+      if (res.colab_settings) setColabForm(res.colab_settings);
+    } catch {
+      // non-fatal
+    }
+  };
 
   const stopRemoteBrowserPolling = () => {
     if (rbPollRef.current) {
@@ -526,6 +727,7 @@ export function ComputeView({
   };
 
   const openColabAuthModal = (presetLabel = '', locked = false) => {
+    stopColabPolling();
     const existing = (platforms['colab-a100']?.accounts || platforms['colab-t4']?.accounts || []).map((a) => a.label);
     let suggested = presetLabel;
     if (!suggested) {
@@ -535,24 +737,153 @@ export function ComputeView({
     }
     setColabAuthLabel(suggested);
     setColabAuthLocked(locked);
+    setColabLoopFlowId('');
+    setColabLoopUrl('');
+    setColabLoopStatus('idle');
+    setColabLoopMessage('');
+    setCopiedLoopUrl(false);
+    setColabManualOpen(false);
     setColabAuthFlowId('');
     setColabAuthUrl('');
     setColabAuthCode('');
+    setColabAuthBusy('');
     setCopiedAuthUrl(false);
     setColabAuthOpen(true);
   };
 
+  const startColabLoopbackAuth = async () => {
+    const cleanLabel = colabAuthLabel.trim();
+    if (!cleanLabel || colabLoopStatus === 'starting') return;
+    stopColabPolling();
+    setColabLoopStatus('starting');
+    setColabLoopMessage('');
+    setColabLoopFlowId('');
+    setColabLoopUrl('');
+    setCopiedLoopUrl(false);
+    setColabAuthFlowId('');
+    setColabAuthUrl('');
+    setColabAuthCode('');
+    setCopiedAuthUrl(false);
+    try {
+      const res = await apiRequest<ConciergeStartResult>('/api/compute/auth/concierge/start', {
+        body: {
+          provider: 'colab',
+          mode: 'auto',
+          open_browser: true,
+          label: cleanLabel,
+          force: colabAuthLocked,
+        },
+      });
+      if (res.label) setColabAuthLabel(res.label);
+      if (res.authenticated) {
+        await reenableColabAccountIfDisabled(res.account);
+        closeColabAuthModal();
+        onNotify(res.message || tx(`Authorized Colab account "${res.label || cleanLabel}"`, `已完成 Colab 账号「${res.label || cleanLabel}」授权`));
+        await onRefreshState();
+        void onRefreshPlatforms(true);
+        void refreshColabLeases();
+        return;
+      }
+      if (res.mode === 'remote_code' && res.flow_id && res.auth_url) {
+        setColabLoopStatus('idle');
+        setColabManualOpen(true);
+        setColabAuthFlowId(res.flow_id);
+        setColabAuthUrl(res.auth_url);
+        onNotify(
+          tx(
+            'Headless environment detected — switched to copy-link & authorization-code mode.',
+            '当前为无头环境，已自动切换为复制链接与粘贴授权码模式',
+          ),
+        );
+        return;
+      }
+      if (!res.flow_id) {
+        throw new Error(res.message || tx('Failed to start Colab browser authorization', '未能启动 Colab 浏览器一键授权'));
+      }
+      const fid = res.flow_id;
+      const targetLabel = res.label || cleanLabel;
+      setColabLoopFlowId(fid);
+      setColabLoopUrl(res.auth_url || '');
+      setColabLoopStatus('waiting');
+      setColabLoopMessage(
+        res.opened_browser
+          ? tx(
+              'Google sign-in opened in your browser. Approve access and AetherHub will finish binding automatically — no code copy-paste needed.',
+              '已在浏览器打开 Google 授权页，同意授权后会自动完成绑定，无需手抄授权码…',
+            )
+          : tx(
+              'One-click authorization link is ready. Open it in your browser and approve access — AetherHub is listening automatically.',
+              '已生成一键授权链接，请在浏览器打开并同意授权，AetherHub 正在自动监听完成…',
+            ),
+      );
+      const pollMs = Math.max(2000, Math.round((res.interval || 2) * 1000));
+      let ticks = 0;
+      colabPollRef.current = window.setInterval(async () => {
+        ticks += 1;
+        if (ticks > 155) {
+          stopColabPolling();
+          setColabLoopStatus('failed');
+          setColabLoopMessage(tx('Authorization timed out. Click retry to open a fresh browser sign-in.', '授权等待超时，请重新发起一键授权。'));
+          return;
+        }
+        try {
+          const pr = await apiRequest<ConciergePollResult>('/api/compute/auth/concierge/poll', {
+            body: { flow_id: fid, provider: 'colab' },
+          });
+          if (pr.authenticated || pr.status === 'authenticated') {
+            stopColabPolling();
+            await reenableColabAccountIfDisabled(pr.account);
+            setColabAuthOpen(false);
+            onNotify(
+              tx(
+                `Authorized Colab account "${pr.label || targetLabel}". Refreshing CU balance…`,
+                `已完成 Colab 账号「${pr.label || targetLabel}」授权，正在刷新余额…`,
+              ),
+            );
+            await onRefreshState();
+            void onRefreshPlatforms(true);
+            void refreshColabLeases();
+          } else if (!pr.ok || (pr.status && !['pending', 'starting', 'waiting'].includes(pr.status))) {
+            stopColabPolling();
+            setColabLoopStatus('failed');
+            setColabLoopMessage(
+              pr.message || tx('Google authorization ended or expired. Please retry.', 'Google 授权已结束或过期，请重新发起。'),
+            );
+          }
+        } catch {
+          // transient poll glitch
+        }
+      }, pollMs);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : tx('Failed to start browser authorization', '发起一键浏览器授权失败');
+      setColabLoopStatus('failed');
+      setColabLoopMessage(msg);
+      onNotify(msg, 'error');
+    }
+  };
+
   const startColabOAuth = async () => {
     if (!colabAuthLabel.trim() || colabAuthBusy) return;
+    stopColabPolling();
+    setColabLoopStatus('idle');
+    setColabLoopMessage('');
     setColabAuthBusy('start');
     try {
-      const res = await apiRequest<{ flow_id: string; account: string; label: string; auth_url: string }>(
-        '/api/compute/colab/oauth/start',
-        { body: { label: colabAuthLabel.trim() } },
-      );
+      const res = await apiRequest<ConciergeStartResult>('/api/compute/auth/concierge/start', {
+        body: {
+          provider: 'colab',
+          mode: 'remote_code',
+          open_browser: false,
+          label: colabAuthLabel.trim(),
+          force: colabAuthLocked,
+        },
+      });
+      if (!res.flow_id || !res.auth_url) {
+        throw new Error(res.message || tx('Failed to generate authorization link', '生成授权链接失败'));
+      }
       setColabAuthFlowId(res.flow_id);
       setColabAuthUrl(res.auth_url);
-      setColabAuthLabel(res.label);
+      if (res.label) setColabAuthLabel(res.label);
       onNotify(tx('Generated Google auth link. Open or copy it into the target browser profile to sign in.', '已生成 Google 授权链接，请打开或复制至对应浏览器配置文件完成登录'));
     } catch (err) {
       onNotify(err instanceof Error ? err.message : tx('Failed to generate authorization link', '生成授权链接失败'), 'error');
@@ -566,14 +897,16 @@ export function ComputeView({
     if (!colabAuthFlowId || !colabAuthCode.trim() || colabAuthBusy) return;
     setColabAuthBusy('complete');
     try {
-      const res = await apiRequest<{ ok: boolean; account: string; label: string }>(
-        '/api/compute/colab/oauth/complete',
-        { body: { flow_id: colabAuthFlowId, code: colabAuthCode.trim() } },
+      const res = await apiRequest<{ ok: boolean; account?: string; label?: string }>(
+        '/api/compute/auth/concierge/complete',
+        { body: { flow_id: colabAuthFlowId, code: colabAuthCode.trim(), provider: 'colab' } },
       );
-      setColabAuthOpen(false);
-      onNotify(tx(`Authorized Colab account "${res.label}". Refreshing CU balance…`, `已完成 Colab 账号「${res.label}」授权，正在刷新余额…`));
+      await reenableColabAccountIfDisabled(res.account);
+      closeColabAuthModal();
+      onNotify(tx(`Authorized Colab account "${res.label || colabAuthLabel}". Refreshing CU balance…`, `已完成 Colab 账号「${res.label || colabAuthLabel}」授权，正在刷新余额…`));
       await onRefreshState();
       void onRefreshPlatforms(true);
+      void refreshColabLeases();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : tx('Failed to bind Colab account', '完成账号绑定失败'), 'error');
     } finally {
@@ -604,7 +937,12 @@ export function ComputeView({
         setMsTokenModalOpen(true);
       };
     }
-    if (id === 'kaggle') return () => void triggerLogin('kaggle');
+    if (id === 'kaggle') {
+      return () => {
+        const st = platforms['kaggle']?.login;
+        void startKaggleConciergeAuth(st === 'ready' || st === 'expired');
+      };
+    }
     if (id === 'radeon') return () => void startRadeonRccAuth();
     return () => openColabAuthModal('', false);
   };
@@ -662,7 +1000,177 @@ export function ComputeView({
     }
   };
 
-  const triggerLogin = async (provider: 'modelscope' | 'kaggle' | 'radeon') => {
+  const startKaggleConciergeAuth = async (force = false) => {
+    stopKaggleConcierge();
+    setLoginBusy('kaggle');
+    try {
+      const res = await apiRequest<ConciergeStartResult>('/api/compute/auth/concierge/start', {
+        body: { provider: 'kaggle', mode: 'auto', open_browser: true, force },
+      });
+      if (res.authenticated) {
+        onNotify(res.message || tx('Kaggle is already signed in and ready.', 'Kaggle 已登录就绪，无需重复授权。'));
+        await onRefreshPlatforms(true);
+        await onRefreshState();
+        return;
+      }
+      if (res.status === 'cli_required' || res.mode === 'cli') {
+        setKaggleFlow({
+          flowId: '',
+          mode: 'cli',
+          authUrl: '',
+          command: res.command || 'aetherhub auth kaggle --start',
+          status: 'cli_required',
+          openedBrowser: false,
+          message:
+            res.note ||
+            tx(
+              'Run the official Kaggle OAuth CLI command in your terminal to complete sign-in.',
+              '请在终端执行下方官方 Kaggle 授权命令完成登录。',
+            ),
+        });
+        return;
+      }
+      const mode = res.mode || 'loopback';
+      const authUrl = res.auth_url || res.vault_url || '';
+      const flowId = res.flow_id || '';
+      if (mode === 'remote_code') {
+        setKaggleFlow({
+          flowId,
+          mode: 'remote_code',
+          authUrl,
+          command: res.command || '',
+          status: 'pending',
+          openedBrowser: false,
+          message: tx(
+            'Headless environment: open the Kaggle OAuth link below, approve access, and paste the one-time verification code.',
+            '无头环境：请打开下方 Kaggle 官方授权链接并同意授权，然后将页面返回的验证码粘贴至此处完成绑定。',
+          ),
+        });
+        return;
+      }
+      if (!flowId) {
+        throw new Error(res.message || tx('Failed to start Kaggle authorization', '启动 Kaggle 授权失败'));
+      }
+      const isVault = mode === 'local_vault';
+      setKaggleFlow({
+        flowId,
+        mode,
+        authUrl,
+        command: res.command || '',
+        status: 'pending',
+        openedBrowser: Boolean(res.opened_browser),
+        message: isVault
+          ? res.opened_browser
+            ? tx(
+                'Opened the local Kaggle credential setup page. Submit your Kaggle username & API key there — AetherHub will refresh automatically.',
+                '已打开本机 Kaggle 安全录入页，请在页面提交凭据，完成后会自动刷新状态…',
+              )
+            : tx(
+                'Open the local Kaggle credential setup page below and submit your credentials — AetherHub is watching automatically.',
+                '请点击下方打开本机 Kaggle 安全录入页提交凭据，AetherHub 正在自动监听完成…',
+              )
+          : res.opened_browser
+            ? tx(
+                'Opened Kaggle OAuth in your browser. Approve access and AetherHub will finish automatically — no manual code needed.',
+                '已在浏览器打开 Kaggle 官方授权页，点击同意后会自动完成连接，无需手动复制凭据…',
+              )
+            : tx(
+                'Kaggle OAuth link is ready. Open it in your browser and approve access — AetherHub is listening automatically.',
+                '已生成 Kaggle 官方授权链接，请在浏览器打开并点击同意，AetherHub 正在自动监听完成…',
+              ),
+      });
+      const pollMs = Math.max(2000, Math.round((res.interval || 2) * 1000));
+      let ticks = 0;
+      kagglePollRef.current = window.setInterval(async () => {
+        ticks += 1;
+        if (ticks > 155) {
+          if (kagglePollRef.current) {
+            window.clearInterval(kagglePollRef.current);
+            kagglePollRef.current = null;
+          }
+          setKaggleFlow((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: 'failed',
+                  message: tx('Kaggle authorization timed out. Click Retry to start a new browser sign-in.', 'Kaggle 授权等待超时，请点击重试重新发起。'),
+                }
+              : null,
+          );
+          return;
+        }
+        try {
+          const pr = await apiRequest<ConciergePollResult>('/api/compute/auth/concierge/poll', {
+            body: { flow_id: flowId, provider: 'kaggle' },
+          });
+          if (pr.authenticated || pr.status === 'authenticated' || pr.status === 'authorized') {
+            stopKaggleConcierge();
+            onNotify(
+              pr.message ||
+                tx(
+                  `Kaggle connected${pr.username ? ` (${pr.username})` : ''}`,
+                  `Kaggle 已连接${pr.username ? `（${pr.username}）` : ''}`,
+                ),
+            );
+            await onRefreshPlatforms(true);
+            await onRefreshState();
+          } else if (!pr.ok || (pr.status && !['pending', 'starting', 'waiting'].includes(pr.status))) {
+            if (kagglePollRef.current) {
+              window.clearInterval(kagglePollRef.current);
+              kagglePollRef.current = null;
+            }
+            const errMsg = pr.message || tx('Kaggle authorization was cancelled or expired.', 'Kaggle 授权已取消或过期。');
+            setKaggleFlow((prev) => (prev ? { ...prev, status: 'failed', message: errMsg } : null));
+            onNotify(errMsg, 'error');
+          }
+        } catch {
+          // transient poll glitch
+        }
+      }, pollMs);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : tx('Failed to launch Kaggle authorization', '启动 Kaggle 授权失败');
+      setKaggleFlow({
+        flowId: '',
+        mode: 'loopback',
+        authUrl: '',
+        command: '',
+        status: 'failed',
+        openedBrowser: false,
+        message: msg,
+      });
+      onNotify(msg, 'error');
+    } finally {
+      setLoginBusy('');
+    }
+  };
+
+  const completeKaggleRemoteCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!kaggleFlow?.flowId || !kaggleCode.trim() || kaggleCodeBusy) return;
+    setKaggleCodeBusy(true);
+    try {
+      const res = await apiRequest<{ ok?: boolean; username?: string; message?: string }>(
+        '/api/compute/auth/concierge/complete',
+        { body: { flow_id: kaggleFlow.flowId, code: kaggleCode.trim(), provider: 'kaggle' } },
+      );
+      stopKaggleConcierge();
+      onNotify(
+        res.message ||
+          tx(
+            `Kaggle connected${res.username ? ` (${res.username})` : ''}`,
+            `Kaggle 已连接${res.username ? `（${res.username}）` : ''}`,
+          ),
+      );
+      await onRefreshPlatforms(true);
+      await onRefreshState();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : tx('Failed to complete Kaggle authorization', '完成 Kaggle 授权失败'), 'error');
+    } finally {
+      setKaggleCodeBusy(false);
+    }
+  };
+
+  const triggerLogin = async (provider: 'modelscope' | 'radeon') => {
     setLoginBusy(provider);
     try {
       const res = await apiRequest<{ message: string; authenticated?: boolean }>(
@@ -791,7 +1299,10 @@ export function ComputeView({
           <button
             type="button"
             disabled={refreshingPlatforms}
-            onClick={() => void onRefreshPlatforms(true)}
+            onClick={() => {
+              void onRefreshPlatforms(true);
+              void refreshColabLeases();
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-[13px] font-medium text-ink transition hover:bg-surface-2 disabled:opacity-40"
           >
             <HugeiconsIcon icon={RefreshIcon} className={`h-3.5 w-3.5 ${refreshingPlatforms ? 'animate-spin' : ''}`} />
@@ -822,13 +1333,128 @@ export function ComputeView({
         </div>
       </div>
 
+      {/* Inline Kaggle Auth Concierge guidance banner (loopback OAuth / local vault / headless code fallback) */}
+      {kaggleFlow && (
+        <div
+          className={`space-y-2.5 rounded-lg border px-4 py-3 text-[13px] ${
+            kaggleFlow.status === 'failed'
+              ? 'border-err-line bg-err-soft/50 text-ink'
+              : 'border-line-2 bg-surface text-ink'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex min-w-0 items-center gap-2">
+              {kaggleFlow.status === 'pending' && kaggleFlow.mode !== 'remote_code' && (
+                <HugeiconsIcon icon={RefreshIcon} className="h-3.5 w-3.5 shrink-0 animate-spin text-ok" />
+              )}
+              <span className="font-medium text-ink">
+                {tx('Kaggle Auth', 'Kaggle 授权')}
+              </span>
+              <span className="text-ink-2">{kaggleFlow.message}</span>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              {kaggleFlow.authUrl && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => openExternalUrl(kaggleFlow.authUrl)}
+                    className="inline-flex items-center gap-1 rounded-md solid px-2.5 py-1 text-[12px] font-medium"
+                  >
+                    {tx('Open Auth Page', '打开授权页')}
+                    <HugeiconsIcon icon={LinkSquare01Icon} className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (await copyToClipboard(kaggleFlow.authUrl)) {
+                        setCopiedKaggleUrl(true);
+                        onNotify(tx('Copied Kaggle authorization link', '已复制 Kaggle 授权链接'));
+                        setTimeout(() => setCopiedKaggleUrl(false), 1800);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-line-2 bg-surface px-2 py-1 text-[12px] font-medium text-ink-2 hover:border-ink hover:text-ink"
+                  >
+                    {copiedKaggleUrl ? (
+                      <HugeiconsIcon icon={Tick02Icon} className="h-3 w-3 text-ok" />
+                    ) : (
+                      <HugeiconsIcon icon={Copy01Icon} className="h-3 w-3" />
+                    )}
+                    {copiedKaggleUrl ? tx('Copied', '已复制') : tx('Copy Link', '复制链接')}
+                  </button>
+                </>
+              )}
+              {kaggleFlow.status === 'failed' && (
+                <button
+                  type="button"
+                  onClick={() => void startKaggleConciergeAuth(true)}
+                  className="rounded-md border border-line-2 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink hover:border-ink"
+                >
+                  {tx('Retry', '重试')}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={stopKaggleConcierge}
+                className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-3 hover:border-err-line hover:text-err"
+              >
+                <HugeiconsIcon icon={Cancel01Icon} className="h-3 w-3" />
+                {tx('Cancel', '取消')}
+              </button>
+            </div>
+          </div>
+
+          {kaggleFlow.mode === 'remote_code' && kaggleFlow.flowId && (
+            <form onSubmit={completeKaggleRemoteCode} className="flex flex-wrap items-center gap-2 pt-0.5">
+              <input
+                type="text"
+                required
+                value={kaggleCode}
+                onChange={(e) => setKaggleCode(e.target.value)}
+                placeholder={tx('Paste Kaggle verification code here…', '在此粘贴 Kaggle 返回的验证码…')}
+                className="min-w-[220px] flex-1 rounded-md border border-line-2 bg-surface-2 px-2.5 py-1.5 font-mono text-[12.5px] text-ink outline-none focus:border-ink"
+              />
+              <button
+                type="submit"
+                disabled={kaggleCodeBusy || !kaggleCode.trim()}
+                className="rounded-md solid px-3 py-1.5 text-[12px] font-medium disabled:opacity-40"
+              >
+                {kaggleCodeBusy ? tx('Verifying…', '验证中…') : tx('Complete Auth', '完成授权')}
+              </button>
+            </form>
+          )}
+
+          {kaggleFlow.status === 'cli_required' && kaggleFlow.command && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-surface-2 px-3 py-1.5 font-mono text-[12px] text-ink-2">
+              <code className="truncate">{kaggleFlow.command}</code>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (await copyToClipboard(kaggleFlow.command)) {
+                    onNotify(tx('Copied Kaggle CLI command', '已复制 Kaggle 终端登录命令'));
+                  }
+                }}
+                className="shrink-0 rounded border border-line-2 bg-surface px-2 py-0.5 font-sans text-[11.5px] font-medium text-ink hover:border-ink"
+              >
+                {tx('Copy Command', '复制命令')}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Persistent inline login guide banner when waiting for browser login */}
       {loginGuide && (
         <div className="flex items-center justify-between gap-3 rounded-lg border border-line-2 bg-surface px-4 py-3 text-[14px] text-ink">
           <span>{loginGuide}</span>
           <button
             type="button"
-            onClick={() => setLoginGuide('')}
+            onClick={() => {
+              if (loginPollRef.current) {
+                window.clearInterval(loginPollRef.current);
+                loginPollRef.current = null;
+              }
+              setLoginGuide('');
+            }}
             className="shrink-0 text-ink-4 hover:text-ink"
             aria-label={tx('Dismiss notice', '关闭提示')}
           >
@@ -1539,12 +2165,89 @@ export function ComputeView({
                     {accounts.map((acc) => {
                       const isEnabled = acc.enabled !== false && !disabledAccounts.has(acc.id);
                       const isFree = acc.tier === 'free' || (acc.login === 'ready' && acc.balance !== null && acc.balance < 0.5);
+                      const accLeases = pickAccountLeases(colabLeases?.leases || [], acc);
+                      const primaryLease = pickMostUrgentLease(accLeases);
+                      const leaseTimes = primaryLease ? leaseRemainingSec(primaryLease) : null;
+                      const leaseBadgeText = (() => {
+                        if (!leaseTimes) return '';
+                        if (leaseTimes.idleSec !== null && leaseTimes.hardSec !== null) {
+                          return tx(
+                            `Idle ${formatLeaseMinutes(leaseTimes.idleSec)} / Hard ${formatLeaseMinutes(leaseTimes.hardSec)}`,
+                            `空闲 ${formatLeaseMinutes(leaseTimes.idleSec)} / 硬上限 ${formatLeaseMinutes(leaseTimes.hardSec)}`,
+                          );
+                        }
+                        if (leaseTimes.idleSec !== null) {
+                          return tx(`Idle ${formatLeaseMinutes(leaseTimes.idleSec)}`, `空闲 ${formatLeaseMinutes(leaseTimes.idleSec)}`);
+                        }
+                        if (leaseTimes.hardSec !== null) {
+                          return tx(`Hard ${formatLeaseMinutes(leaseTimes.hardSec)}`, `硬上限 ${formatLeaseMinutes(leaseTimes.hardSec)}`);
+                        }
+                        if (leaseTimes.fallbackSec !== null) {
+                          return tx(`Lease ${formatLeaseMinutes(leaseTimes.fallbackSec)}`, `租约 ${formatLeaseMinutes(leaseTimes.fallbackSec)}`);
+                        }
+                        return '';
+                      })();
+                      const leaseUrgent = Boolean(
+                        leaseTimes &&
+                          [leaseTimes.idleSec, leaseTimes.hardSec, leaseTimes.fallbackSec].some(
+                            (v) => v !== null && v <= 600,
+                          ),
+                      );
+                      const leaseTooltip = primaryLease
+                        ? [
+                            tx(
+                              `Warm Lease · ${primaryLease.accelerator || 'GPU'} (${primaryLease.endpoint})`,
+                              `活跃租约 · ${primaryLease.accelerator || 'GPU'}（${primaryLease.endpoint}）`,
+                            ),
+                            primaryLease.owner_project
+                              ? tx(`Project: ${primaryLease.owner_project}`, `归属项目：${primaryLease.owner_project}`)
+                              : '',
+                            leaseTimes?.idleSec !== null && leaseTimes?.idleSec !== undefined
+                              ? tx(`Sliding idle remaining: ${formatLeaseMinutes(leaseTimes.idleSec)}`, `滑动空闲剩余：${formatLeaseMinutes(leaseTimes.idleSec)}`)
+                              : '',
+                            leaseTimes?.hardSec !== null && leaseTimes?.hardSec !== undefined
+                              ? tx(`Hard TTL remaining: ${formatLeaseMinutes(leaseTimes.hardSec)}`, `硬上限剩余：${formatLeaseMinutes(leaseTimes.hardSec)}`)
+                              : '',
+                            tx(
+                              `Auto-unassign: ${primaryLease.auto_unassign === false ? 'Off' : 'On'}`,
+                              `到期自动释卡：${primaryLease.auto_unassign === false ? '关闭' : '开启'}`,
+                            ),
+                            accLeases.length > 1
+                              ? tx(`+${accLeases.length - 1} more active lease(s) on this account`, `该账号另有 ${accLeases.length - 1} 个活跃租约`)
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join('\n')
+                        : '';
+                      const accChurn = pickAccountChurn(colabLeases?.churn_by_account, acc);
+                      const churnRisk = String(accChurn?.churn_risk || accChurn?.risk || 'normal').toLowerCase();
+                      const churnCooldownSec =
+                        typeof accChurn?.cooldown_remaining_sec === 'number' && Number.isFinite(accChurn.cooldown_remaining_sec)
+                          ? accChurn.cooldown_remaining_sec
+                          : 0;
+                      const churnCycles =
+                        typeof accChurn?.recent_cycles === 'number'
+                          ? accChurn.recent_cycles
+                          : typeof accChurn?.cycles_30m === 'number'
+                            ? accChurn.cycles_30m
+                            : 0;
+                      const churnTooltip =
+                        accChurn?.warning ||
+                        (churnRisk === 'cooldown'
+                          ? tx(
+                              `High assign/unassign churn (${churnCycles} cycles). Cooldown ${formatLeaseMinutes(churnCooldownSec)} left — reuse the warm GPU or switch accounts to avoid Colab downgrade.`,
+                              `高频启停冷却中（近 30 分钟 ${churnCycles} 次，剩余 ${formatLeaseMinutes(churnCooldownSec)}）— 请优先复用热机或切换其他账号，勿频繁开关卡。`,
+                            )
+                          : tx(
+                              `Elevated churn (${churnCycles} cycles). Prefer reusing the warm GPU instead of cycling runtimes.`,
+                              `高频启停提醒（近 30 分钟 ${churnCycles} 次）— 建议优先复用热机，勿频繁开关卡。`,
+                            ));
                       return (
                         <div
                           key={acc.id}
-                          className="group flex items-center justify-between gap-2 rounded-md border border-line/70 bg-surface px-2.5 py-1.5 text-[12px] tabular-nums"
+                          className="group flex items-center justify-between gap-2 overflow-hidden rounded-md border border-line/70 bg-surface px-2.5 py-1.5 text-[12px] tabular-nums"
                         >
-                          <div className="flex min-w-0 items-center gap-1.5">
+                          <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
                             <span
                               className={`h-1.5 w-1.5 shrink-0 rounded-full ${
                                 acc.login === 'expired'
@@ -1557,7 +2260,7 @@ export function ComputeView({
                               }`}
                             />
                             <span
-                              className={`truncate font-mono ${
+                              className={`min-w-[40px] truncate font-mono ${
                                 isEnabled ? 'text-ink-2' : 'text-ink-4 line-through'
                               }`}
                             >
@@ -1582,6 +2285,33 @@ export function ComputeView({
                                 title={acc.eligible_gpus?.length ? tx(`Eligible GPUs: ${acc.eligible_gpus.join('/')}`, `支持卡型：${acc.eligible_gpus.join('/')}`) : undefined}
                               >
                                 Pro
+                              </span>
+                            ) : null}
+                            {leaseBadgeText && (
+                              <span
+                                className={`truncate whitespace-nowrap rounded px-1 py-0.5 font-mono text-[10.5px] font-medium leading-none ${
+                                  leaseUrgent ? 'bg-warn-soft text-warn' : 'bg-info-soft text-info'
+                                }`}
+                                title={leaseTooltip}
+                              >
+                                {leaseBadgeText}
+                              </span>
+                            )}
+                            {churnRisk === 'cooldown' ? (
+                              <span
+                                className="shrink-0 whitespace-nowrap rounded border border-err-line/70 bg-err-soft px-1 py-0.5 font-mono text-[10.5px] font-medium leading-none text-err"
+                                title={churnTooltip}
+                              >
+                                {churnCooldownSec > 0
+                                  ? tx(`Cooldown ${formatLeaseMinutes(churnCooldownSec)}`, `冷却 ${formatLeaseMinutes(churnCooldownSec)}`)
+                                  : tx('Cooldown', '冷却中')}
+                              </span>
+                            ) : churnRisk === 'elevated' ? (
+                              <span
+                                className="shrink-0 whitespace-nowrap rounded border border-warn-line/70 bg-warn-soft px-1 py-0.5 text-[10.5px] font-medium leading-none text-warn"
+                                title={churnTooltip}
+                              >
+                                {tx('Churn', '高频提醒')}
                               </span>
                             ) : null}
                           </div>
@@ -1694,7 +2424,9 @@ export function ComputeView({
                     <button
                       type="button"
                       disabled={loginBusy === 'kaggle'}
-                      onClick={() => void triggerLogin('kaggle')}
+                      onClick={() =>
+                        void startKaggleConciergeAuth(snap?.login === 'ready' || snap?.login === 'expired')
+                      }
                       className={`rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors disabled:opacity-45 ${
                         snap?.login === 'ready'
                           ? 'border-line bg-surface text-ink-2 hover:border-ink hover:text-ink'
@@ -1705,7 +2437,9 @@ export function ComputeView({
                         ? tx('Starting…', '启动中…')
                         : snap?.login === 'ready'
                           ? tx('Re-sign In', '重新登录')
-                          : tx('Sign In', '登录')}
+                          : snap?.login === 'expired'
+                            ? tx('Re-auth', '重新登录')
+                            : tx('Sign In', '登录')}
                     </button>
                   )}
                   {p.id === 'radeon' && (
@@ -1768,12 +2502,11 @@ export function ComputeView({
       {colabAuthOpen && (
         <div
           className="modal-scrim"
-          onClick={() => setColabAuthOpen(false)}
+          onClick={closeColabAuthModal}
         >
-          <form
-            onSubmit={completeColabOAuth}
+          <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[460px] modal-panel space-y-4 p-6"
+            className="w-full max-w-[470px] modal-panel space-y-4 p-6"
           >
             <div className="modal-head">
               <div className="flex items-center gap-2">
@@ -1786,7 +2519,7 @@ export function ComputeView({
               </div>
               <button
                 type="button"
-                onClick={() => setColabAuthOpen(false)}
+                onClick={closeColabAuthModal}
                 className="btn btn-quiet size-8"
                 aria-label={tx('Close', '关闭')}
               >
@@ -1795,48 +2528,75 @@ export function ComputeView({
             </div>
 
             <div className="space-y-3">
-              <div className="space-y-1">
-                <label className="text-[14px] font-medium text-ink-2">{tx('Local Account Alias (saved locally only)', '本地账号代号（仅保存在本机）')}</label>
+              <div className="space-y-1.5">
+                <label className="text-[13.5px] font-medium text-ink-2">
+                  {tx('Local Account Alias (saved locally only)', '本地账号代号（仅保存在本机）')}
+                </label>
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
                     required
-                    disabled={colabAuthLocked || Boolean(colabAuthUrl)}
+                    disabled={colabAuthLocked || colabLoopStatus === 'waiting' || Boolean(colabAuthUrl)}
                     value={colabAuthLabel}
                     onChange={(e) => setColabAuthLabel(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !colabManualOpen) {
+                        e.preventDefault();
+                        void startColabLoopbackAuth();
+                      }
+                    }}
                     placeholder={tx('e.g. account4 or free-t4-1', '如 account4 或 free-t4-1')}
                     className="min-w-0 flex-1 rounded-lg border border-line-2 px-3 py-2 font-mono text-[14px] outline-none focus:border-ink disabled:bg-surface-2 disabled:text-ink-3"
                   />
                   <button
                     type="button"
-                    disabled={!colabAuthLabel.trim() || colabAuthBusy === 'start'}
-                    onClick={() => void startColabOAuth()}
-                    className="shrink-0 rounded-lg solid px-3.5 py-2 text-[14px] font-medium transition-colors disabled:opacity-40"
+                    disabled={!colabAuthLabel.trim() || colabLoopStatus === 'starting'}
+                    onClick={() => void startColabLoopbackAuth()}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg solid px-3.5 py-2 text-[13.5px] font-medium transition-colors disabled:opacity-40"
                   >
-                    {colabAuthBusy === 'start'
-                      ? tx('Generating…', '生成中…')
-                      : colabAuthUrl
-                        ? tx('Regenerate', '重新生成')
-                        : tx('Get Auth Link', '生成授权链接')}
+                    {colabLoopStatus === 'starting' ? (
+                      <>
+                        <HugeiconsIcon icon={RefreshIcon} className="h-3.5 w-3.5 animate-spin" />
+                        {tx('Opening…', '启动中…')}
+                      </>
+                    ) : colabLoopStatus === 'waiting' ? (
+                      tx('Restart Auth', '重新发起')
+                    ) : (
+                      <>
+                        {tx('Browser One-Click', '一键浏览器授权')}
+                        <HugeiconsIcon icon={LinkSquare01Icon} className="h-3.5 w-3.5" />
+                      </>
+                    )}
                   </button>
                 </div>
-                <p className="text-[14px] text-ink-3">
+                <p className="text-[13px] leading-relaxed text-ink-3">
                   {tx(
-                    'Both free and Pro/Ultra Google accounts work: free accounts automatically target T4, while paid accounts schedule in parallel by highest CU balance.',
-                    '免费与付费 Google 账号均可加入：免费号自动优先跑 T4，付费 Pro/Ultra 号按余额择优并行调度。',
+                    'Loopback OAuth completes automatically in your browser without copying codes. Works for both free T4 and paid Pro/Ultra accounts.',
+                    '默认使用本机 Loopback 一键授权（免手抄授权码）。免费号自动跑 T4，付费 Pro/Ultra 号按余额并行调度。',
                   )}
                 </p>
               </div>
 
-              {colabAuthUrl && (
-                <div className="space-y-3 rounded-lg border border-line bg-surface-2 p-3.5">
-                  <div className="space-y-1.5">
-                    <div className="text-[14px] font-medium text-ink">{tx('Step 1: Approve in your target Google account browser', '第 1 步：在目标 Google 账号浏览器中同意授权')}</div>
+              {(colabLoopStatus === 'waiting' || colabLoopStatus === 'failed') && (
+                <div
+                  className={`space-y-2.5 rounded-lg border p-3.5 ${
+                    colabLoopStatus === 'failed'
+                      ? 'border-err-line bg-err-soft/50'
+                      : 'border-line bg-surface-2'
+                  }`}
+                >
+                  <div className="flex items-start gap-2 text-[13px] text-ink-2">
+                    {colabLoopStatus === 'waiting' && (
+                      <HugeiconsIcon icon={RefreshIcon} className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-ok" />
+                    )}
+                    <span>{colabLoopMessage}</span>
+                  </div>
+                  {colabLoopUrl && colabLoopStatus === 'waiting' && (
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => openExternalUrl(colabAuthUrl)}
-                        className="inline-flex items-center gap-1.5 rounded-lg solid px-3 py-1.5 text-[14px] font-medium"
+                        onClick={() => openExternalUrl(colabLoopUrl)}
+                        className="inline-flex items-center gap-1.5 rounded-lg solid px-3 py-1.5 text-[13px] font-medium"
                       >
                         {tx('Open Google Auth Page', '打开 Google 授权页')}
                         <HugeiconsIcon icon={LinkSquare01Icon} className="h-3.5 w-3.5" />
@@ -1844,57 +2604,145 @@ export function ComputeView({
                       <button
                         type="button"
                         onClick={async () => {
-                          if (await copyToClipboard(colabAuthUrl)) {
-                            setCopiedAuthUrl(true);
-                            onNotify(tx('Copied auth link — paste it into another Chrome profile or incognito window', '已复制授权链接，可粘贴到其他 Chrome 配置文件或无痕窗口'));
-                            setTimeout(() => setCopiedAuthUrl(false), 1800);
+                          if (await copyToClipboard(colabLoopUrl)) {
+                            setCopiedLoopUrl(true);
+                            onNotify(
+                              tx(
+                                'Copied one-click link — paste it into another Chrome profile or incognito window on this machine',
+                                '已复制一键授权链接，可粘贴到本机其他 Chrome 配置文件或无痕窗口直接完成',
+                              ),
+                            );
+                            setTimeout(() => setCopiedLoopUrl(false), 1800);
                           }
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink hover:border-ink"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[13px] font-medium text-ink hover:border-ink"
                       >
-                        {copiedAuthUrl ? (
+                        {copiedLoopUrl ? (
                           <HugeiconsIcon icon={Tick02Icon} className="h-3.5 w-3.5 text-ok" />
                         ) : (
                           <HugeiconsIcon icon={Copy01Icon} className="h-3.5 w-3.5" />
                         )}
-                        {copiedAuthUrl ? tx('Link Copied', '已复制链接') : tx('Copy Link (Multi-Profile)', '复制链接（切多账号窗口）')}
+                        {copiedLoopUrl ? tx('Link Copied', '已复制链接') : tx('Copy Link (Switch Profile)', '复制链接（切多账号窗口）')}
                       </button>
                     </div>
-                  </div>
-
-                  <div className="space-y-1.5 border-t border-line pt-2.5">
-                    <label className="text-[14px] font-medium text-ink">{tx('Step 2: Paste the authorization code returned by Google', '第 2 步：粘贴 Google 页面返回的授权码')}</label>
-                    <input
-                      type="text"
-                      required
-                      autoFocus
-                      value={colabAuthCode}
-                      onChange={(e) => setColabAuthCode(e.target.value)}
-                      placeholder={tx('Paste the full code starting with 4/0A...', '粘贴 4/0A... 开头的完整授权码')}
-                      className="w-full rounded-lg border border-line-2 bg-surface px-3 py-2 font-mono text-[14px] outline-none focus:border-ink"
-                    />
-                  </div>
+                  )}
+                  {colabLoopFlowId && colabLoopStatus === 'waiting' && (
+                    <p className="text-[12px] text-ink-4">
+                      {tx('Waiting for loopback callback… you can cancel anytime.', '正在监听本机回调，同意后将自动关闭弹窗并刷新余额。')}
+                    </p>
+                  )}
                 </div>
               )}
+
+              {/* Collapsible secondary path: manual copy-link & paste-code for multi-profile incognito / remote browsers */}
+              <div className="border-t border-line pt-2.5">
+                <button
+                  type="button"
+                  onClick={() => setColabManualOpen((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-ink-3 transition-colors hover:text-ink"
+                >
+                  {colabManualOpen ? (
+                    <HugeiconsIcon icon={ArrowDown01Icon} className="h-3.5 w-3.5" />
+                  ) : (
+                    <HugeiconsIcon icon={ArrowRight01Icon} className="h-3.5 w-3.5" />
+                  )}
+                  {tx(
+                    'Manual link & authorization code (multi-profile incognito / remote browser)',
+                    '手动复制链接与粘贴授权码（多账号无痕窗口 / 跨设备）',
+                  )}
+                </button>
+
+                {colabManualOpen && (
+                  <form onSubmit={completeColabOAuth} className="mt-2.5 space-y-3 rounded-lg border border-line bg-surface-2 p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[13px] font-medium text-ink">
+                        {tx('Step 1: Generate manual OAuth link', '第 1 步：生成手动授权链接')}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!colabAuthLabel.trim() || colabAuthBusy === 'start'}
+                        onClick={() => void startColabOAuth()}
+                        className="rounded-md border border-line-2 bg-surface px-2.5 py-1 text-[12.5px] font-medium text-ink hover:border-ink disabled:opacity-40"
+                      >
+                        {colabAuthBusy === 'start'
+                          ? tx('Generating…', '生成中…')
+                          : colabAuthUrl
+                            ? tx('Regenerate', '重新生成')
+                            : tx('Get Auth Link', '生成授权链接')}
+                      </button>
+                    </div>
+
+                    {colabAuthUrl && (
+                      <>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openExternalUrl(colabAuthUrl)}
+                            className="inline-flex items-center gap-1.5 rounded-lg solid px-3 py-1.5 text-[13px] font-medium"
+                          >
+                            {tx('Open Google Auth Page', '打开 Google 授权页')}
+                            <HugeiconsIcon icon={LinkSquare01Icon} className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (await copyToClipboard(colabAuthUrl)) {
+                                setCopiedAuthUrl(true);
+                                onNotify(tx('Copied auth link — paste it into another Chrome profile or incognito window', '已复制授权链接，可粘贴到其他 Chrome 配置文件或无痕窗口'));
+                                setTimeout(() => setCopiedAuthUrl(false), 1800);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[13px] font-medium text-ink hover:border-ink"
+                          >
+                            {copiedAuthUrl ? (
+                              <HugeiconsIcon icon={Tick02Icon} className="h-3.5 w-3.5 text-ok" />
+                            ) : (
+                              <HugeiconsIcon icon={Copy01Icon} className="h-3.5 w-3.5" />
+                            )}
+                            {copiedAuthUrl ? tx('Link Copied', '已复制链接') : tx('Copy Link (Multi-Profile)', '复制链接（切多账号窗口）')}
+                          </button>
+                        </div>
+
+                        <div className="space-y-1.5 border-t border-line pt-2.5">
+                          <label className="text-[13px] font-medium text-ink">
+                            {tx('Step 2: Paste the authorization code returned by Google', '第 2 步：粘贴 Google 页面返回的授权码')}
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              required
+                              autoFocus
+                              value={colabAuthCode}
+                              onChange={(e) => setColabAuthCode(e.target.value)}
+                              placeholder={tx('Paste the full code starting with 4/0A...', '粘贴 4/0A... 开头的完整授权码')}
+                              className="min-w-0 flex-1 rounded-lg border border-line-2 bg-surface px-3 py-1.5 font-mono text-[13px] outline-none focus:border-ink"
+                            />
+                            <button
+                              type="submit"
+                              disabled={!colabAuthUrl || !colabAuthCode.trim() || colabAuthBusy === 'complete'}
+                              className="shrink-0 rounded-lg solid px-3.5 py-1.5 text-[13px] font-medium disabled:opacity-40"
+                            >
+                              {colabAuthBusy === 'complete' ? tx('Binding…', '绑定中…') : tx('Complete Setup', '完成绑定')}
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </form>
+                )}
+              </div>
             </div>
 
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setColabAuthOpen(false)}
-                className="rounded-lg border border-line px-3.5 py-2 text-[14px] font-medium text-ink-2"
+                onClick={closeColabAuthModal}
+                className="rounded-lg border border-line px-3.5 py-2 text-[13.5px] font-medium text-ink-2 hover:bg-surface-2"
               >
-                {tx('Cancel', '取消')}
-              </button>
-              <button
-                type="submit"
-                disabled={!colabAuthUrl || !colabAuthCode.trim() || colabAuthBusy === 'complete'}
-                className="rounded-lg solid px-4 py-2 text-[14px] font-medium disabled:opacity-40"
-              >
-                {colabAuthBusy === 'complete' ? tx('Binding…', '正在绑定…') : tx('Complete Setup', '完成绑定')}
+                {colabLoopStatus === 'waiting' ? tx('Cancel', '取消等待') : tx('Close', '关闭')}
               </button>
             </div>
-          </form>
+          </div>
         </div>
       )}
 

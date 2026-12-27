@@ -26,6 +26,8 @@
 ## AetherHub 能帮你做什么？
 
 - **把免费云端显卡和本机显卡合成一个算力池**：统一纳管 5 款免费云端 GPU（**魔搭 AMD 192 GB**、**Radeon Cloud 48 GB**、**Kaggle 双 T4 30 GB**、**魔搭 NVIDIA 24 GB**、**Colab 免费 T4 15 GB**），以及可选 Colab Pro/Pro+、Apple Silicon Mac、本机 NVIDIA/AMD 显卡和自有 SSH 服务器。
+- **零摩擦引导登录（Auth Concierge）**：Colab / Kaggle 支持本机 `localhost` 回环免粘贴 OAuth，Radeon 走官方设备链接，魔搭走本机 `127.0.0.1` 安全录入页——全程零 Cookie/Token 进入对话记录。
+- **反脆弱弹性云算力（Warm Lease v2 与能力驱动 `aetherhub acquire`）**：按显存与内存需求自适应选卡（`aetherhub acquire --min-vram 24 --exclude T4`），优先复用热机并带防高频抢放冷却、滑动空闲 + 硬上限死人开关双轨防烧钱、脱壳任务逐条增量回传及自动注入 `AETHERHUB_PRECISION_TIER`。
 - **任意开源模型一键部署**：从内置模型库挑选、直接粘贴 Hugging Face / 魔搭仓库链接，或导入本机 `.gguf` 文件，自动算出最优量化版本、上下文长度并优先匹配免费可用显卡。
 - **一个本机地址，直连所有 AI 工具**：对外提供统一的 `http://127.0.0.1:18090/v1`（同时兼容 OpenAI、Anthropic、Responses 与生图/语音接口）以及本地 **MCP Server**（`aetherhub-mcp`），**Claude Code、Codex CLI、Cursor、Meta Muse、Cherry Studio** 开箱即用。
 
@@ -168,31 +170,33 @@ aetherhub agent install all
 | `aetherhub auth <modelscope\|radeon\|colab\|kaggle>` | 4 大云平台免 F12 官方登录 |
 | `aetherhub agent install <antigravity\|claude\|codex\|cursor\|all>` | 自动注册本地 MCP、跨 Agent `SKILL.md` 与 Antigravity 插件 |
 | `aetherhub run <claude\|codex> [--model <id>]` | 零配置直连已部署模型启动 Claude Code 或 Codex CLI |
-| `aetherhub colab <list\|adopt\|lease\|unassign>` | 扫描全部绑定账号下的 Colab 显卡（含网页抢到的卡），一键接管/留座倒计时/释放停扣费 |
-| `aetherhub task <submit\|status\|list\|cancel>` | 后台脱壳跑自定义脚本与 `aria2c -x16 -s16` 断点下载（告别 30s 静默断连） |
+| `aetherhub acquire [--min-vram 24] [--exclude T4] [--allow-paid] [--json]` | 按显存/内存能力自适应选卡（热机复用优先、免费优先阶梯、Warm Lease v2 与防降级冷却） |
+| `aetherhub colab <list\|adopt\|lease\|unassign>` | 扫描全部绑定账号下的 Colab 显卡（含网页抢到的卡），Warm Lease v2 滑动空闲+硬上限接管或立刻释卡停扣费 |
+| `aetherhub task <submit\|status\|pull\|list\|cancel>` | 后台脱壳跑自定义脚本、`aria2c -x16 -s16` 断点下载、服务端密钥注入与逐条产物增量回传 |
 | `aetherhub pair` / `sync-export` / `sync-import` | 桌面端与无头 Linux / Meta Muse 之间加密同步登录态 |
 
 </details>
 
 <details>
-<summary><b>MCP 工具列表与安全边界（12 个工具）</b></summary>
+<summary><b>MCP 工具列表与安全边界（13 个工具）</b></summary>
 
 | 工具名 | 作用 |
 | :--- | :--- |
 | `aetherhub_status` | 查询网关地址、在线模型、路由别名与活跃部署任务 |
 | `aetherhub_compute_status` | 查询本机 GPU / Apple Silicon / SSH / 各云平台登录态与剩余配额 |
+| `aetherhub_compute_acquire` | 按显存/内存能力与硬件阶梯自适应选卡或复用热机，附 Warm Lease v2 防烧钱（付费卡须宿主机设 `AETHERHUB_MCP_ALLOW_PAID=1` 且确认 `allow_paid=true`） |
 | `aetherhub_list_models` | 检索精选模型、HF 导入模型、本机 Ollama 与图像/视频预设 |
 | `aetherhub_inspect_and_plan` | 解析模型 ID 或 HF/魔搭链接，自动规划最优显卡与显存方案 |
-| `aetherhub_deploy` | 异步提交模型部署（付费节点默认拦截，须用户确认后传 `allow_paid=true`） |
+| `aetherhub_deploy` | 异步提交模型部署（付费节点默认拦截，须宿主机设 `AETHERHUB_MCP_ALLOW_PAID=1` 并传 `allow_paid=true`） |
 | `aetherhub_job_status` | 查询部署任务阶段进度与实时日志 |
 | `aetherhub_test_tools` | 执行 2 秒标准 Tool Calling 体检，验证模型是否适合接编程 Agent |
 | `aetherhub_infer` | 直接把文本/代码/总结子任务外包给已部署的云端或本机模型（不暴露密钥） |
-| `aetherhub_auth_flow` | 通过官方免 F12 设备链接或 OAuth 发起登录，绝不在对话中接触明文凭据 |
-| `aetherhub_colab_runtimes` | 扫描全账号 Colab 运行时（含网页开启的高消耗 A100/G4）、一键接管留座倒计时或立刻销毁停扣费 |
-| `aetherhub_cloud_task` | 在 Colab/SSH 上后台挂机运行脚本与 `aria2c -x16 -s16` 续传下载，带 10 秒心跳与日志轮询 |
+| `aetherhub_auth_flow` | 通过 Auth Concierge（`discover` / 本机回环 OAuth / RCC 设备链接 / `127.0.0.1` 录入页）零粘贴登录，绝不在对话中接触明文凭据 |
+| `aetherhub_colab_runtimes` | 扫描全账号 Colab 运行时（含网页开启的高消耗 A100/G4）、Warm Lease v2（`sliding_idle_minutes` + `hard_ttl_minutes`）接管或立刻销毁停扣费 |
+| `aetherhub_cloud_task` | 在 Colab/SSH 上后台脱壳运行脚本、服务端密钥注入、`aria2c -x16 -s16` 续传下载与逐条产物增量回传（`pull`） |
 | `aetherhub_stop_service` | 停止运行中服务并自动释放云卡停扣费 |
 
-**内置安全护栏**：仅限本机回环地址（`127.0.0.1` / `localhost`）、付费卡默认拦截、全部返回值自动脱敏（不回显密钥与 Cookie）。
+**内置安全护栏**：仅限本机回环地址（`127.0.0.1` / `localhost`）、宿主机环境变量强制付费卡锁（`AETHERHUB_MCP_ALLOW_PAID=1`）、全部返回值与异常自动脱敏（不回显密钥与 Cookie）。
 
 </details>
 

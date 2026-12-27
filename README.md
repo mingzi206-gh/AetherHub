@@ -26,6 +26,8 @@
 ## What Does AetherHub Do?
 
 - **Turn Free Cloud GPUs & Your Own Hardware Into One Pool**: Combine free cloud GPUs (**ModelScope 192 GB**, **Radeon Cloud 48 GB**, **Kaggle Dual T4 30 GB**, **ModelScope 24 GB**, **Colab Free T4 15 GB**), optional Colab Pro/Pro+, Apple Silicon Mac, local NVIDIA/AMD GPUs, and SSH servers in one place.
+- **Zero-Friction Auth Concierge**: Guided local loopback OAuth for Colab & Kaggle, official device link for Radeon Cloud, and a loopback-only `127.0.0.1` setup vault for ModelScope — zero cookies or tokens pasted into AI chat.
+- **Anti-Fragile Cloud Fabric (Warm Lease v2 & Capability-Driven `acquire`)**: Request GPUs by capability (`aetherhub acquire --min-vram 24 --exclude T4`) with warm reuse first, anti-churn cooldown protection, sliding-idle + hard-TTL dead-man's-switch leases, detached tasks with incremental artifact pull, and auto-injected `AETHERHUB_PRECISION_TIER`.
 - **Deploy Any Model in One Click**: Pick a built-in preset, paste any Hugging Face or ModelScope link, or choose a local `.gguf` file. AetherHub automatically recommends the right quantization, context length, and best available free GPU.
 - **One Local Endpoint for Every AI Tool**: Exposes a single `http://127.0.0.1:18090/v1` gateway (OpenAI + Anthropic + Responses + Embeddings/Images/Audio) plus a local **MCP server** (`aetherhub-mcp`), so **Claude Code**, **Codex CLI**, **Cursor**, **Meta Muse**, and **Cherry Studio** work out of the box.
 
@@ -168,31 +170,33 @@ aetherhub agent install all
 | `aetherhub auth <modelscope\|radeon\|colab\|kaggle>` | Sign in to cloud GPU providers without browser DevTools |
 | `aetherhub agent install <antigravity\|claude\|codex\|cursor\|all>` | Install local MCP server, cross-agent `SKILL.md`, and Antigravity plugin automatically |
 | `aetherhub run <claude\|codex> [--model <id>]` | Launch Claude Code or Codex CLI against your deployed model with zero manual config |
-| `aetherhub colab <list\|adopt\|lease\|unassign>` | Discover browser-opened Colab GPUs, adopt with countdown auto-unassign, or stop CU burn |
-| `aetherhub task <submit\|status\|list\|cancel>` | Run detached cloud scripts & `aria2c -x16 -s16` downloads immune to 30s timeouts |
+| `aetherhub acquire [--min-vram 24] [--exclude T4] [--allow-paid] [--json]` | Capability-driven GPU acquisition (warm reuse first, free-first ladder, Warm Lease v2 & anti-churn guard) |
+| `aetherhub colab <list\|adopt\|lease\|unassign>` | Discover browser-opened Colab GPUs, adopt with sliding-idle + hard-TTL Warm Lease v2, or stop CU burn |
+| `aetherhub task <submit\|status\|pull\|list\|cancel>` | Run detached cloud scripts, `aria2c -x16 -s16` downloads, server-side token injection & incremental artifact pull |
 | `aetherhub pair` / `sync-export` / `sync-import` | Sync credentials securely between desktop and headless Linux / Meta Muse |
 
 </details>
 
 <details>
-<summary><b>MCP Tools & Safety Guardrails (12 Tools)</b></summary>
+<summary><b>MCP Tools & Safety Guardrails (13 Tools)</b></summary>
 
 | Tool | Purpose |
 | :--- | :--- |
 | `aetherhub_status` | Check gateway URL, live models, routing aliases, and active deployments |
 | `aetherhub_compute_status` | Check local GPU / Apple Silicon / SSH / cloud login and remaining quotas |
+| `aetherhub_compute_acquire` | Acquire or reuse a GPU by VRAM/RAM capability & hardware ladder with Warm Lease v2 *(paid tiers require `AETHERHUB_MCP_ALLOW_PAID=1` + `allow_paid=true`)* |
 | `aetherhub_list_models` | Search built-in, imported, local Ollama, and image/video models |
 | `aetherhub_inspect_and_plan` | Inspect any model ID or HF/ModelScope URL and recommend best GPU & VRAM plan |
-| `aetherhub_deploy` | Deploy a model asynchronously *(paid GPUs blocked unless `allow_paid=true`)* |
+| `aetherhub_deploy` | Deploy a model asynchronously *(paid GPUs blocked unless `AETHERHUB_MCP_ALLOW_PAID=1` and `allow_paid=true`)* |
 | `aetherhub_job_status` | Poll deployment progress and live logs |
 | `aetherhub_test_tools` | Run a 2-second Tool Calling health check before connecting coding agents |
 | `aetherhub_infer` | Offload a text/coding/summarization subtask directly to a live deployed model |
-| `aetherhub_auth_flow` | Run official zero-F12 device-link or OAuth sign-in flows safely without secrets in chat |
-| `aetherhub_colab_runtimes` | Scan all bound Colab runtimes (including browser GPUs), adopt with countdown lease, or unassign to stop CU burn |
-| `aetherhub_cloud_task` | Submit/poll/cancel detached scripts & `aria2c -x16 -s16` downloads on Colab/SSH (immune to 30s disconnects) |
+| `aetherhub_auth_flow` | Run zero-friction Auth Concierge (`discover` / loopback OAuth / RCC device link / `127.0.0.1` vault) without secrets in chat |
+| `aetherhub_colab_runtimes` | Scan all bound Colab runtimes (including browser GPUs), adopt with Warm Lease v2 (`sliding_idle_minutes` + `hard_ttl_minutes`), or unassign to stop CU burn |
+| `aetherhub_cloud_task` | Submit/poll/pull/cancel detached scripts, server-side token injection & incremental artifact downloads on Colab/SSH |
 | `aetherhub_stop_service` | Stop a running service and release its cloud GPU to prevent idle billing |
 
-**Built-in safety**: Loopback-only target lock (`127.0.0.1` / `localhost`), paid-GPU confirmation guardrail, and automatic secret redaction on every tool response.
+**Built-in safety**: Loopback-only target lock (`127.0.0.1` / `localhost`), host-enforced paid-GPU guardrail (`AETHERHUB_MCP_ALLOW_PAID=1`), and automatic secret redaction on every tool response and error.
 
 </details>
 

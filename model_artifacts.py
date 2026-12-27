@@ -5,16 +5,19 @@ verbatim into isolated remote GPU runtimes (Radeon, ModelScope, Colab, Kaggle).
 """
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
+import urllib.request
 import uuid
 
 import requests
@@ -107,8 +110,15 @@ def _unique_urls(urls):
 
 
 def _clone_session(parent):
-    """Create a thread-local Session inheriting proxy/TLS settings from parent client."""
-    s = requests.Session()
+    """Create a thread-local Session inheriting proxy/TLS/loopback-bypass behavior from parent client."""
+    s = None
+    if isinstance(parent, requests.Session):
+        try:
+            s = type(parent)()
+        except TypeError:
+            s = None
+    if s is None:
+        s = requests.Session()
     s.trust_env = getattr(parent, 'trust_env', True)
     proxies = getattr(parent, 'proxies', None)
     if proxies:
@@ -302,6 +312,100 @@ def _probe_and_rank_sources(parent_client, urls, size, offset=0, artifact=None):
     return results
 
 
+_LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
+
+
+def _is_loopback_host(host):
+    h = (host or '').strip().lower().rstrip('.')
+    if not h:
+        return False
+    if h in _LOOPBACK_HOSTS or h.startswith('127.'):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _normalize_http_proxy_url(raw):
+    text = str(raw or '').strip()
+    if not text or '\r' in text or '\n' in text:
+        return None
+    if '://' not in text:
+        text = 'http://' + text
+    parsed = urlsplit(text)
+    scheme = (parsed.scheme or '').lower()
+    if scheme not in ('http', 'https') or not parsed.hostname:
+        return None
+    return text
+
+
+def _is_proxy_alive(proxy_url, timeout=0.5):
+    parsed = urlsplit(str(proxy_url or ''))
+    host = parsed.hostname
+    if not host:
+        return False
+    port = parsed.port or (443 if parsed.scheme.lower() == 'https' else 80)
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _resolve_aria2_proxy(url):
+    """Detect a live env or OS/Windows system HTTP(S) proxy for aria2c --all-proxy."""
+    parsed_url = urlsplit(str(url or ''))
+    host = (parsed_url.hostname or '').strip().lower()
+    scheme = (parsed_url.scheme or 'https').lower()
+    if not host or _is_loopback_host(host):
+        return None
+
+    env_keys = (
+        ('HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'HTTP_PROXY', 'http_proxy')
+        if scheme == 'https'
+        else ('HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')
+    )
+    candidates = []
+    has_env = False
+    for key in env_keys:
+        val = (os.environ.get(key) or '').strip()
+        if val:
+            has_env = True
+            norm = _normalize_http_proxy_url(val)
+            if norm and norm not in candidates:
+                candidates.append(norm)
+
+    if has_env:
+        try:
+            if urllib.request.proxy_bypass_environment(host):
+                return None
+        except Exception:
+            pass
+
+    if not candidates:
+        try:
+            if urllib.request.proxy_bypass(host):
+                return None
+        except Exception:
+            pass
+        try:
+            sys_proxies = urllib.request.getproxies() or {}
+        except Exception:
+            sys_proxies = {}
+        for key in (scheme, 'https', 'http', 'all'):
+            val = sys_proxies.get(key)
+            if val:
+                norm = _normalize_http_proxy_url(val)
+                if norm and norm not in candidates:
+                    candidates.append(norm)
+
+    for cand in candidates:
+        if _is_proxy_alive(cand):
+            return cand
+    return None
+
+
 def _download_with_aria2c(urls, partial, size, report, artifact=None):
     """High-speed native 16-connection transfer via aria2c (200-600 MB/s on cloud GPUs)."""
     aria2 = shutil.which('aria2c')
@@ -337,13 +441,29 @@ def _download_with_aria2c(urls, partial, size, report, artifact=None):
             '--summary-interval=0',
             '--console-log-level=warn',
         ]
+        proxy_url = _resolve_aria2_proxy(url)
+        proxy_has_auth = False
+        proxy_clean = ''
+        proxy_user = ''
+        proxy_pass = ''
+        if proxy_url:
+            pp = urlsplit(proxy_url)
+            if pp.username or pp.password:
+                proxy_has_auth = True
+                port_part = f':{pp.port}' if pp.port else ''
+                host_part = f'[{pp.hostname}]' if ':' in (pp.hostname or '') else (pp.hostname or '')
+                proxy_clean = f'{pp.scheme.lower()}://{host_part}{port_part}'
+                proxy_user = unquote(pp.username or '').replace('\r', '').replace('\n', '')
+                proxy_pass = unquote(pp.password or '').replace('\r', '').replace('\n', '')
+            else:
+                cmd.extend(['--all-proxy', proxy_url])
         tok = _auth_token_for_url(url, artifact)
         input_file_path = None
         proc = None
         try:
-            if tok:
-                # Pass Authorization via a 0600 temporary --input-file so tokens never appear in process argv.
-                clean_tok = str(tok).replace('\r', '').replace('\n', '')
+            if tok or proxy_has_auth:
+                # Pass Authorization and/or proxy credentials via a 0600 temporary --input-file
+                # so secrets never appear in process argv.
                 clean_dir = str(partial.parent).replace('\r', '').replace('\n', '')
                 clean_out = str(partial.name).replace('\r', '').replace('\n', '')
                 fd, tmp_name = tempfile.mkstemp(prefix='.aria2-in-', suffix='.txt', dir=str(partial.parent))
@@ -352,13 +472,22 @@ def _download_with_aria2c(urls, partial, size, report, artifact=None):
                     os.chmod(str(input_file_path), 0o600)
                 except OSError:
                     pass
+                lines = [
+                    url,
+                    f'  dir={clean_dir}',
+                    f'  out={clean_out}',
+                ]
+                if tok:
+                    clean_tok = str(tok).replace('\r', '').replace('\n', '')
+                    lines.append(f'  header=Authorization: Bearer {clean_tok}')
+                if proxy_has_auth:
+                    lines.append(f'  all-proxy={proxy_clean}')
+                    if proxy_user:
+                        lines.append(f'  all-proxy-user={proxy_user}')
+                    if proxy_pass:
+                        lines.append(f'  all-proxy-passwd={proxy_pass}')
                 with os.fdopen(fd, 'w', encoding='utf8') as ifh:
-                    ifh.write(
-                        f'{url}\n'
-                        f'  dir={clean_dir}\n'
-                        f'  out={clean_out}\n'
-                        f'  header=Authorization: Bearer {clean_tok}\n'
-                    )
+                    ifh.write('\n'.join(lines) + '\n')
                 cmd.extend(['--input-file', str(input_file_path)])
             else:
                 cmd.extend(['-d', str(partial.parent), '-o', partial.name, url])

@@ -1,9 +1,105 @@
-"""REST API routes for Colab runtime discovery/adoption/leases/unassign and detached cloud tasks."""
+"""REST API routes for Colab runtime discovery/adoption/leases/unassign, compute acquire, and detached cloud tasks."""
 import asyncio
 
 from aiohttp import web
 
+from compute.colab_acquire import acquire_compute
+from compute.tier_scheduler import _account_label, _normalize_account_id
 from gateway import Attention
+
+
+def _format_lease_for_api(lease: dict) -> dict:
+    idle_rem = lease.get('idle_remaining_sec')
+    hard_rem = lease.get('hard_remaining_sec')
+    fixed_rem = lease.get('remaining_sec')
+    idle_val = int(round(float(idle_rem))) if isinstance(idle_rem, (int, float)) else None
+    hard_val = int(round(float(hard_rem))) if isinstance(hard_rem, (int, float)) else None
+    fixed_val = int(round(float(fixed_rem))) if isinstance(fixed_rem, (int, float)) else None
+    candidates = [v for v in (fixed_val, idle_val, hard_val) if v is not None]
+    expires_in = min(candidates) if candidates else None
+    account = str(lease.get('account') or '')
+    return {
+        'endpoint': str(lease.get('endpoint') or ''),
+        'account': account,
+        'account_label': str(lease.get('account_label') or _account_label(account)),
+        'accelerator': str(lease.get('accelerator') or 'GPU'),
+        'label': str(lease.get('label') or ''),
+        'owner_project': str(lease.get('owner_project') or ''),
+        'lease_policy': str(lease.get('lease_policy') or 'standard'),
+        'sliding_idle_remaining_sec': idle_val,
+        'hard_ttl_remaining_sec': hard_val,
+        'expires_in_sec': expires_in,
+        'auto_unassign': bool(lease.get('auto_unassign', True)),
+    }
+
+
+def _collect_local_leases_and_churn(ctx) -> dict:
+    """Zero-blocking local-only read of active Colab leases and per-account churn status."""
+    registry = ctx.colab_registry
+    if registry is None:
+        return {'ok': True, 'leases': [], 'churn_by_account': {}}
+
+    raw_leases = registry.leases_snapshot() or []
+    leases = [_format_lease_for_api(item) for item in raw_leases if isinstance(item, dict)]
+
+    # Gather known account identifiers strictly from local in-memory state (0 subprocess, 0 network).
+    account_ids: list[str] = []
+    seen: set[str] = set()
+
+    def _add_acc(raw_acc) -> None:
+        norm = _normalize_account_id(str(raw_acc or '').strip())
+        if norm and norm not in seen:
+            seen.add(norm)
+            account_ids.append(norm)
+
+    for item in raw_leases:
+        if isinstance(item, dict):
+            _add_acc(item.get('account'))
+
+    lock = getattr(registry, '_lock', None)
+    try:
+        if lock is not None:
+            with lock:
+                events = list(getattr(registry, '_churn_events', ()) or ())
+                scan_cache = getattr(registry, '_scan_cache', None)
+        else:
+            events = list(getattr(registry, '_churn_events', ()) or ())
+            scan_cache = getattr(registry, '_scan_cache', None)
+        for ev in events:
+            if isinstance(ev, dict):
+                _add_acc(ev.get('account'))
+        if isinstance(scan_cache, dict):
+            for acc in scan_cache.get('accounts_scanned') or []:
+                _add_acc(acc)
+    except Exception:
+        pass
+
+    platforms = getattr(ctx.compute, 'platforms', None) if ctx.compute is not None else None
+    if isinstance(platforms, dict):
+        for plat_key in ('colab-a100', 'colab-t4'):
+            snap = platforms.get(plat_key)
+            if isinstance(snap, dict) and isinstance(snap.get('accounts'), list):
+                for acc in snap['accounts']:
+                    if isinstance(acc, dict):
+                        _add_acc(acc.get('id') or acc.get('account') or acc.get('label'))
+
+    churn_by_account: dict[str, dict] = {}
+    for acc_id in account_ids:
+        info = registry.account_churn_status(acc_id)
+        churn_by_account[acc_id] = {
+            'account': info.get('account', acc_id),
+            'account_label': info.get('account_label', _account_label(acc_id)),
+            'churn_risk': str(info.get('risk') or 'normal'),
+            'cooldown_remaining_sec': int(round(max(0.0, float(info.get('cooldown_remaining_sec') or 0.0)))),
+            'recent_cycles': int(info.get('cycles_30m') or 0),
+            'warning': str(info.get('warning') or ''),
+        }
+
+    return {
+        'ok': True,
+        'leases': leases,
+        'churn_by_account': churn_by_account,
+    }
 
 
 def register(app, ctx):
@@ -12,6 +108,72 @@ def register(app, ctx):
             raise Attention('Colab 运行时管理器未初始化。')
         force = request.query.get('refresh') == '1'
         res = await asyncio.to_thread(ctx.colab_registry.list_runtimes, force=force)
+        return web.json_response(res)
+
+    async def colab_leases_list(request):
+        return web.json_response(_collect_local_leases_and_churn(ctx))
+
+    async def compute_acquire(request):
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise Attention('请求格式无效。')
+
+        def _parse_num(key, default, cast):
+            raw = body.get(key)
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                return default
+            try:
+                return cast(raw)
+            except (TypeError, ValueError) as exc:
+                raise Attention(f'参数 {key} 格式无效。') from exc
+
+        min_vram_gb = max(0, _parse_num('min_vram_gb', 16, int))
+        min_ram_gb = max(0, _parse_num('min_ram_gb', 0, int))
+        sliding_idle_minutes = max(0.0, _parse_num('sliding_idle_minutes', 20.0, float))
+        hard_ttl_minutes = max(0.0, _parse_num('hard_ttl_minutes', 120.0, float))
+
+        platforms = {}
+        if ctx.compute is not None and isinstance(getattr(ctx.compute, 'platforms', None), dict):
+            platforms = {k: dict(v) for k, v in ctx.compute.platforms.items() if isinstance(v, dict)}
+        if 'local-gpu' not in platforms and callable(getattr(ctx, 'refresh_local', None)):
+            try:
+                local_snap = await ctx.refresh_local(force=False)
+                if isinstance(local_snap, dict):
+                    platforms['local-gpu'] = dict(local_snap)
+            except Exception:
+                pass
+        ssh_machines = []
+        if ctx.delivery is not None:
+            try:
+                snap = ctx.delivery.snapshot()
+                if isinstance(snap, dict) and isinstance(snap.get('machines'), list):
+                    ssh_machines = list(snap['machines'])
+            except Exception:
+                pass
+
+        status_bundle = {'platforms': platforms, 'ssh_machines': ssh_machines}
+        res = await asyncio.to_thread(
+            acquire_compute,
+            ctx.config,
+            registry=ctx.colab_registry,
+            compute_status=status_bundle,
+            min_vram_gb=min_vram_gb,
+            min_ram_gb=min_ram_gb,
+            prefer_warm=body.get('prefer_warm', True) is not False,
+            allow_paid=bool(body.get('allow_paid', False)),
+            exclude_accelerators=body.get('exclude_accelerators'),
+            ladder=body.get('ladder'),
+            sliding_idle_minutes=sliding_idle_minutes,
+            hard_ttl_minutes=hard_ttl_minutes,
+            owner_project=str(body.get('owner_project') or ''),
+            account=str(body.get('account') or ''),
+            cdp_url=str(body.get('cdp_url') or ''),
+            ignore_churn_guard=bool(body.get('ignore_churn_guard', False)),
+            root=ctx.root,
+        )
         return web.json_response(res)
 
     async def colab_runtime_adopt(request):
@@ -134,8 +296,10 @@ def register(app, ctx):
         return web.json_response(res)
 
     app.router.add_get('/api/colab/runtimes', colab_runtimes_list)
+    app.router.add_get('/api/colab/leases', colab_leases_list)
     app.router.add_post('/api/colab/runtimes/adopt', colab_runtime_adopt)
     app.router.add_post('/api/colab/runtimes/unassign', colab_runtime_unassign)
+    app.router.add_post('/api/compute/acquire', compute_acquire)
     app.router.add_get('/api/cloud/tasks', cloud_tasks_list)
     app.router.add_post('/api/cloud/tasks', cloud_tasks_submit)
     app.router.add_get('/api/cloud/tasks/{task_id}', cloud_task_status)

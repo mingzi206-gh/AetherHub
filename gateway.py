@@ -1,5 +1,6 @@
 """Authenticated Notebook operations for the user's two deployment providers."""
 import base64
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -30,17 +31,29 @@ def has_explicit_env_proxy() -> bool:
     return any(bool(os.environ.get(k, '').strip()) for k in _ENV_PROXY_KEYS)
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = (host or '').strip().lower().rstrip('.')
+    if not h:
+        return False
+    if h in _LOOPBACK_HOSTS or h.startswith('127.'):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 class _LoopbackBypassSession(requests.Session):
-    """Requests Session that honors explicit sandbox HTTP(S)_PROXY & SSL_CERT_FILE while keeping loopback direct."""
+    """Requests Session that always keeps loopback direct while honoring sandbox/OS proxies for remote hosts."""
 
     def merge_environment_settings(self, url, proxies, stream, verify, cert):
         settings = super().merge_environment_settings(url, proxies, stream, verify, cert)
         host = (urlsplit(str(url or '')).hostname or '').strip().lower()
-        if host in _LOOPBACK_HOSTS:
+        if _is_loopback_host(host):
             settings['proxies'] = {'http': None, 'https': None, 'all': None}
             return settings
         # requests checks REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE, not SSL_CERT_FILE; bridge SSL_CERT_FILE cleanly.
-        if settings.get('verify') is True:
+        if self.trust_env and settings.get('verify') is True:
             ssl_ca = os.environ.get('SSL_CERT_FILE', '').strip()
             if ssl_ca and Path(ssl_ca).is_file():
                 settings['verify'] = ssl_ca
@@ -48,13 +61,9 @@ class _LoopbackBypassSession(requests.Session):
 
 
 def session():
-    """Return an HTTP session: keeps trust_env=False on desktops without env proxies, and honors explicit sandbox proxies."""
-    if has_explicit_env_proxy():
-        value = _LoopbackBypassSession()
-        value.trust_env = True
-        return value
-    value = requests.Session()
-    value.trust_env = False
+    """Always return _LoopbackBypassSession so loopback requests are never hijacked by OS/env proxies."""
+    value = _LoopbackBypassSession()
+    value.trust_env = has_explicit_env_proxy()
     return value
 
 

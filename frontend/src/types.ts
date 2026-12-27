@@ -220,6 +220,37 @@ export interface ColabSettings {
   disabled_accounts?: string[];
 }
 
+export interface ColabLeaseItem {
+  endpoint: string;
+  account: string;
+  account_label?: string;
+  accelerator?: string;
+  label?: string;
+  owner_project?: string;
+  sliding_idle_remaining_sec?: number | null;
+  hard_ttl_remaining_sec?: number | null;
+  expires_in_sec?: number | null;
+  idle_remaining_sec?: number | null;
+  hard_remaining_sec?: number | null;
+  remaining_sec?: number | null;
+  auto_unassign?: boolean;
+}
+
+export interface ColabAccountChurn {
+  churn_risk?: 'normal' | 'elevated' | 'cooldown' | string;
+  risk?: 'normal' | 'elevated' | 'cooldown' | string;
+  cooldown_remaining_sec?: number | null;
+  recent_cycles?: number | null;
+  cycles_30m?: number | null;
+  warning?: string;
+}
+
+export interface ColabLeasesSnapshot {
+  ok?: boolean;
+  leases?: ColabLeaseItem[];
+  churn_by_account?: Record<string, ColabAccountChurn>;
+}
+
 export interface HandoverPolicy {
   alias: string;
   enabled: boolean;

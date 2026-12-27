@@ -70,6 +70,42 @@ def _drive_cache_dir():
     return None
 
 
+def resolve_ssh_host_key_options(watch_root=None):
+    """Build hardened OpenSSH host-key options for fallback tunnels (never defaults to insecure bypass)."""
+    base_root = Path(watch_root) if watch_root is not None else ROOT
+    custom_kh = (os.environ.get('AETHERHUB_TUNNEL_KNOWN_HOSTS') or '').strip()
+    if custom_kh:
+        kh_path = Path(custom_kh).expanduser()
+        default_mode = 'yes'
+    else:
+        kh_path = base_root / 'tunnel_known_hosts'
+        kh_path.parent.mkdir(parents=True, exist_ok=True)
+        if not kh_path.exists():
+            kh_path.touch(mode=0o600, exist_ok=True)
+        if os.name != 'nt':
+            try:
+                os.chmod(kh_path, 0o600)
+            except OSError:
+                pass
+        default_mode = 'accept-new'
+
+    raw_mode = (os.environ.get('AETHERHUB_TUNNEL_HOST_KEY_CHECKING') or '').strip().lower()
+    if raw_mode in ('yes', 'accept-new', 'no'):
+        mode = raw_mode
+    elif (os.environ.get('AETHERHUB_TUNNEL_INSECURE_SSH') or '').strip().lower() in ('1', 'true', 'yes', 'on'):
+        mode = 'no'
+    else:
+        mode = default_mode
+
+    if mode == 'no' and not custom_kh:
+        known_opt = 'UserKnownHostsFile=' + ('NUL' if os.name == 'nt' else '/dev/null')
+    else:
+        kh_str = str(kh_path)
+        known_opt = f'UserKnownHostsFile="{kh_str}"' if any(c.isspace() for c in kh_str) else f'UserKnownHostsFile={kh_str}'
+
+    return ['-o', f'StrictHostKeyChecking={mode}', '-o', known_opt]
+
+
 def _start_tunnel_watchdog(cf_bin, base, cf_log, cf_url_file):
     """Spawn a detached self-healing tunnel watchdog (cloudflared -> pinggy.io -> localhost.run)."""
     watchdog_script = ROOT / 'tunnel_watchdog.py'
@@ -170,6 +206,36 @@ def _run_provider(name, cmd, pattern, *, verify_sec=18, start_wait=35):
             _ACTIVE_PROC = None
 
 
+def _ssh_host_key_options():
+    custom_kh = (os.environ.get('AETHERHUB_TUNNEL_KNOWN_HOSTS') or '').strip()
+    if custom_kh:
+        kh_path = Path(custom_kh).expanduser()
+        default_mode = 'yes'
+    else:
+        kh_path = WATCH_ROOT / 'tunnel_known_hosts'
+        kh_path.parent.mkdir(parents=True, exist_ok=True)
+        if not kh_path.exists():
+            kh_path.touch(mode=0o600, exist_ok=True)
+        try:
+            os.chmod(kh_path, 0o600)
+        except OSError:
+            pass
+        default_mode = 'accept-new'
+    raw_mode = (os.environ.get('AETHERHUB_TUNNEL_HOST_KEY_CHECKING') or '').strip().lower()
+    if raw_mode in ('yes', 'accept-new', 'no'):
+        mode = raw_mode
+    elif (os.environ.get('AETHERHUB_TUNNEL_INSECURE_SSH') or '').strip().lower() in ('1', 'true', 'yes', 'on'):
+        mode = 'no'
+    else:
+        mode = default_mode
+    if mode == 'no' and not custom_kh:
+        known_opt = 'UserKnownHostsFile=/dev/null'
+    else:
+        kh_str = str(kh_path)
+        known_opt = f'UserKnownHostsFile="{{kh_str}}"' if any(c.isspace() for c in kh_str) else f'UserKnownHostsFile={{kh_str}}'
+    return ['-o', f'StrictHostKeyChecking={{mode}}', '-o', known_opt]
+
+
 def run_once():
     if CF_BIN and Path(CF_BIN).is_file():
         ok = _run_provider(
@@ -183,12 +249,12 @@ def run_once():
             return
     ssh_bin = shutil.which('ssh')
     if ssh_bin:
+        ssh_host_opts = _ssh_host_key_options()
         ok = _run_provider(
             'pinggy',
             [
                 ssh_bin, '-p', '443', '-T',
-                '-o', 'StrictHostKeyChecking=no',
-                '-o', 'UserKnownHostsFile=/dev/null',
+                *ssh_host_opts,
                 '-o', 'ServerAliveInterval=30',
                 '-o', 'ConnectTimeout=12',
                 f'-R0:127.0.0.1:{{PORT_NUM}}',
@@ -204,8 +270,7 @@ def run_once():
             'localhost.run',
             [
                 ssh_bin, '-T',
-                '-o', 'StrictHostKeyChecking=no',
-                '-o', 'UserKnownHostsFile=/dev/null',
+                *ssh_host_opts,
                 '-o', 'ServerAliveInterval=30',
                 '-o', 'ConnectTimeout=12',
                 '-R', f'80:127.0.0.1:{{PORT_NUM}}',

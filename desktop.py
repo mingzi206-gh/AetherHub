@@ -2417,6 +2417,159 @@ def _cli_sync_import(config, target, args, data_dir):
     return 0
 
 
+def _call_running_gateway_acquire(config, payload: dict, data_dir) -> dict | None:
+    """Call POST /api/compute/acquire on a running local AetherHub gateway, or return None if unreachable."""
+    host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else str(config.get('host') or '127.0.0.1')
+    port = int(config.get('port', 18090))
+    base_url = f'http://{host}:{port}'
+    headers = {'Accept': 'application/json', 'Origin': base_url}
+    tok = _read_admin_token(config, data_dir)
+    if tok:
+        headers['X-AetherHub-Admin-Token'] = tok
+    try:
+        with requests.Session() as s:
+            s.trust_env = False
+            st = s.get(f'{base_url}/api/state', headers=headers, timeout=2.5)
+            if not st.ok:
+                return None
+            state_data = st.json()
+            if not isinstance(state_data, dict) or state_data.get('app') not in {'aetherhub', 'personal-ai-workbench'}:
+                return None
+            csrf = str(state_data.get('csrf') or '').strip()
+            if csrf:
+                headers['X-Workbench-Token'] = csrf
+            resp = s.post(f'{base_url}/api/compute/acquire', json=payload, headers=headers, timeout=60.0)
+            if resp.status_code == 404:
+                return None
+            try:
+                data = resp.json()
+                if isinstance(data, dict):
+                    return data
+            except ValueError:
+                pass
+            return {'ok': False, 'status': 'error', 'error': f'AetherHub API HTTP {resp.status_code}: {resp.text[:240]}'}
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def _format_acquire_human(res: dict) -> str:
+    """Format an acquire_compute / POST /api/compute/acquire result for concise terminal display."""
+    ok = bool(res.get('ok'))
+    status = str(res.get('status') or ('acquired' if ok else 'failed'))
+    lines = [f'[AetherHub Acquire] status={status} | ok={ok}']
+    target = str(res.get('target') or '').strip()
+    provider = str(res.get('provider') or '').strip()
+    if target or provider:
+        label = f'{target} ({provider})' if (target and provider and provider != target) else (target or provider)
+        lines.append(f'  Target      : {label}')
+    accel = str(res.get('accelerator') or '').strip()
+    vram = res.get('vram_gb')
+    ram = res.get('ram_gb')
+    tier = str(res.get('precision_tier') or '').strip()
+    spec_parts = []
+    if accel:
+        spec_parts.append(accel)
+    if isinstance(vram, (int, float)) and vram > 0:
+        spec_parts.append(f'VRAM {int(vram)} GB')
+    if isinstance(ram, (int, float)) and ram > 0:
+        spec_parts.append(f'RAM {int(ram)} GB')
+    if tier:
+        spec_parts.append(f'tier={tier}')
+    if spec_parts:
+        lines.append(f'  Hardware    : {" | ".join(spec_parts)}')
+    account = str(res.get('account') or '').strip()
+    endpoint = str(res.get('endpoint') or '').strip()
+    if account or endpoint:
+        lines.append(f'  Runtime     : {" / ".join(p for p in (account, endpoint) if p)}')
+    lease = res.get('lease') if isinstance(res.get('lease'), dict) else None
+    if lease:
+        lease_parts = []
+        if lease.get('owner_project'):
+            lease_parts.append(f"project={lease['owner_project']}")
+        if lease.get('sliding_idle_sec'):
+            lease_parts.append(f"idle={int(round(float(lease['sliding_idle_sec']) / 60))}m")
+        if lease.get('hard_ttl_at') and lease.get('created_at'):
+            hard_m = int(round(max(0.0, float(lease['hard_ttl_at']) - float(lease['created_at'])) / 60))
+            lease_parts.append(f'hard_ttl={hard_m}m')
+        if lease_parts:
+            lines.append(f'  Lease       : {" | ".join(lease_parts)}')
+    churn = str(res.get('churn_risk') or '').strip()
+    if churn and churn != 'normal':
+        lines.append(f'  Churn Risk  : {churn}')
+    colab_url = str(res.get('colab_url') or '').strip()
+    if colab_url:
+        lines.append(f'  Colab URL   : {colab_url}')
+    rec_acc = str(res.get('recommended_account') or '').strip()
+    if rec_acc:
+        lines.append(f'  Account Hint: {rec_acc}')
+    next_step = str(res.get('next_step') or '').strip()
+    if next_step:
+        lines.append(f'  Next Step   : {next_step}')
+    err = str(res.get('error') or res.get('reason') or '').strip()
+    if err:
+        lines.append(f'  Detail      : {err}')
+    return '\n'.join(lines)
+
+
+def _cli_acquire(config, args, data_dir, *, raw_argv=None):
+    excludes: list[str] = []
+    for raw_ex in (args.exclude or []):
+        for part in str(raw_ex).split(','):
+            item = part.strip()
+            if item and item not in excludes:
+                excludes.append(item)
+    ladder = [part.strip() for part in str(args.ladder or '').split(',') if part.strip()]
+    raw_tokens = list(raw_argv) if raw_argv is not None else list(sys.argv[1:])
+    account_explicit = any(tok == '--account' or tok.startswith('--account=') for tok in raw_tokens)
+
+    payload = {
+        'min_vram_gb': max(0, int(args.min_vram)),
+        'min_ram_gb': max(0, int(args.min_ram)),
+        'prefer_warm': not bool(args.no_prefer_warm),
+        'allow_paid': bool(args.allow_paid),
+        'exclude_accelerators': excludes,
+        'ladder': ladder,
+        'sliding_idle_minutes': float(args.sliding_idle) if args.sliding_idle >= 0 else 20.0,
+        'hard_ttl_minutes': float(args.hard_ttl) if args.hard_ttl >= 0 else 120.0,
+        'owner_project': str(args.project or '').strip(),
+        'account': str(args.account or '').strip() if account_explicit else '',
+        'cdp_url': str(args.cdp_url or '').strip(),
+        'ignore_churn_guard': bool(args.ignore_churn_guard),
+    }
+
+    res = _call_running_gateway_acquire(config, payload, data_dir)
+    if res is None:
+        try:
+            from compute.colab_acquire import acquire_compute
+            res = acquire_compute(
+                config,
+                min_vram_gb=payload['min_vram_gb'],
+                min_ram_gb=payload['min_ram_gb'],
+                prefer_warm=payload['prefer_warm'],
+                allow_paid=payload['allow_paid'],
+                exclude_accelerators=payload['exclude_accelerators'],
+                ladder=payload['ladder'] or None,
+                sliding_idle_minutes=payload['sliding_idle_minutes'],
+                hard_ttl_minutes=payload['hard_ttl_minutes'],
+                owner_project=payload['owner_project'],
+                account=payload['account'],
+                cdp_url=payload['cdp_url'],
+                ignore_churn_guard=payload['ignore_churn_guard'],
+                root=data_dir,
+            )
+        except Exception as exc:
+            res = {'ok': False, 'status': 'error', 'error': str(exc)}
+
+    if not isinstance(res, dict):
+        res = {'ok': False, 'status': 'error', 'error': f'Unexpected acquire response: {res!r}'}
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(_format_acquire_human(res))
+    return 0 if res.get('ok') else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='aetherhub',
@@ -2426,9 +2579,9 @@ def main(argv=None):
     parser.add_argument(
         'command',
         nargs='?',
-        choices=['up', 'desktop', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import', 'agent', 'run', 'colab', 'task'],
+        choices=['up', 'desktop', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import', 'agent', 'run', 'colab', 'task', 'acquire'],
         default='up',
-        help='Subcommand: up/desktop, serve, open, doctor, auth, pair, sync-export/sync-import, agent, run, colab, task, status, stop',
+        help='Subcommand: up/desktop, serve, open, doctor, auth, pair, sync-export/sync-import, agent, run, colab, task, acquire, status, stop',
     )
     parser.add_argument('target', nargs='?', default='', help='Target (auth: modelscope/radeon/colab/kaggle; agent: install/uninstall/status; run: claude/codex; colab: list/adopt/lease/unassign; task: submit/status/list/cancel)')
     parser.add_argument('extra', nargs='*', help='Extra positional arguments (e.g. `agent install antigravity` or `run claude -- --help`)')
@@ -2498,6 +2651,15 @@ def main(argv=None):
     parser.add_argument('--workdir', type=str, default='', help='task submit 模式：远端工作目录（Colab 默认 /content）')
     parser.add_argument('--no-drive-cache', action='store_true', help='task submit 模式：禁用 Google Drive 下载缓存')
     parser.add_argument('--tail', type=int, default=40, help='task status 模式：拉取最新日志行数（默认 40）')
+    # Capability-driven acquire options
+    parser.add_argument('--min-vram', type=int, default=16, help='acquire 模式：最小显存需求（GB，默认 16）')
+    parser.add_argument('--min-ram', type=int, default=0, help='acquire 模式：最小系统内存需求（GB，默认 0）')
+    parser.add_argument('--exclude', action='append', default=[], help='acquire 模式：排除的卡型（支持逗号分隔或多次传入，如 --exclude T4）')
+    parser.add_argument('--ladder', type=str, default='', help='acquire 模式：自定义硬件阶梯顺序（逗号分隔，如 warm,H100,A100-80G,radeon-48g）')
+    parser.add_argument('--allow-paid', action='store_true', help='acquire 模式：显式允许纳入付费 Colab Pro/Pro+ 阶梯')
+    parser.add_argument('--no-prefer-warm', action='store_true', help='acquire 模式：关闭优先复用已有热机')
+    parser.add_argument('--cdp-url', type=str, default='', help='acquire 模式：可选本机回环 Chrome/Edge CDP 调试地址（127.0.0.1/localhost）')
+    parser.add_argument('--ignore-churn-guard', action='store_true', help='acquire 模式：忽略 25 分钟防高频抢放冷却期')
     args, unknown_extra = parser.parse_known_args(argv)
     if unknown_extra and args.command != 'run':
         parser.error(f"unrecognized arguments: {' '.join(unknown_extra)}")
@@ -2532,6 +2694,8 @@ def main(argv=None):
         return _cli_sync_export(config, args, data_dir)
     if args.command == 'sync-import':
         return _cli_sync_import(config, args.target, args, data_dir)
+    if args.command == 'acquire':
+        return _cli_acquire(config, args, data_dir, raw_argv=argv)
     if args.command == 'agent':
         import agent_bridge
         sub = (args.target or 'status').strip().lower()

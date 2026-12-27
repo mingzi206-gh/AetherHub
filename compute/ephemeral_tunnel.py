@@ -44,6 +44,63 @@ CLOUDFLARED_RELEASE_SHA256 = {
 }
 _SHA256_RE = re.compile(r'^[0-9a-fA-F]{64}$')
 _VERSION_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{1,39}$')
+_SSH_HOST_KEY_MODES = {'yes', 'accept-new', 'no'}
+_TRUE_ENV_VALUES = {'1', 'true', 'yes', 'on'}
+
+
+def _format_ssh_path_option(key: str, path: Path) -> str:
+    raw = str(path)
+    if any(ch.isspace() for ch in raw):
+        return f'{key}="{raw}"'
+    return f'{key}={raw}'
+
+
+def _ensure_private_known_hosts(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        path.touch(mode=0o600, exist_ok=True)
+    if os.name != 'nt':
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    return path
+
+
+def resolve_ssh_host_key_options(data_root: Path) -> list[str]:
+    """Build hardened OpenSSH host-key verification options for ephemeral SSH fallback tunnels.
+
+    Defaults to `StrictHostKeyChecking=accept-new` with a private `known_hosts` file under
+    `<data_root>/private/tunnel_known_hosts` (0600 on POSIX). When `AETHERHUB_TUNNEL_KNOWN_HOSTS`
+    points to a pinned host-key file, defaults to `StrictHostKeyChecking=yes`.
+    Explicit override via `AETHERHUB_TUNNEL_HOST_KEY_CHECKING` (`yes`/`accept-new`/`no`) or
+    `AETHERHUB_TUNNEL_INSECURE_SSH=1`.
+    """
+    custom_kh = (os.environ.get('AETHERHUB_TUNNEL_KNOWN_HOSTS') or '').strip()
+    if custom_kh:
+        kh_path = Path(custom_kh).expanduser()
+        default_mode = 'yes'
+    else:
+        kh_path = _ensure_private_known_hosts(Path(data_root) / 'private' / 'tunnel_known_hosts')
+        default_mode = 'accept-new'
+
+    raw_mode = (os.environ.get('AETHERHUB_TUNNEL_HOST_KEY_CHECKING') or '').strip().lower()
+    if raw_mode in _SSH_HOST_KEY_MODES:
+        mode = raw_mode
+    elif (os.environ.get('AETHERHUB_TUNNEL_INSECURE_SSH') or '').strip().lower() in _TRUE_ENV_VALUES:
+        mode = 'no'
+    else:
+        mode = default_mode
+
+    if mode == 'no' and not custom_kh:
+        known_opt = f'UserKnownHostsFile={"NUL" if os.name == "nt" else "/dev/null"}'
+    else:
+        known_opt = _format_ssh_path_option('UserKnownHostsFile', kh_path)
+
+    return [
+        '-o', f'StrictHostKeyChecking={mode}',
+        '-o', known_opt,
+    ]
 
 
 def _normalize_platform(sys_name: str | None = None, arch: str | None = None) -> tuple[str, str]:
@@ -271,14 +328,13 @@ class EphemeralTunnel:
 
         ssh_bin = shutil.which('ssh')
         if ssh_bin:
-            null_known = 'NUL' if os.name == 'nt' else '/dev/null'
+            ssh_host_opts = resolve_ssh_host_key_options(self.data_root)
             # 1) localhost.run: zero binary download, zero browser interstitial
             url = self._try_spawn(
                 'localhost.run',
                 [
                     ssh_bin, '-T',
-                    '-o', 'StrictHostKeyChecking=no',
-                    '-o', f'UserKnownHostsFile={null_known}',
+                    *ssh_host_opts,
                     '-o', 'ServerAliveInterval=25',
                     '-o', 'ConnectTimeout=10',
                     '-R', f'80:127.0.0.1:{self.local_port}',
@@ -296,8 +352,7 @@ class EphemeralTunnel:
                 'pinggy',
                 [
                     ssh_bin, '-p', '443', '-T',
-                    '-o', 'StrictHostKeyChecking=no',
-                    '-o', f'UserKnownHostsFile={null_known}',
+                    *ssh_host_opts,
                     '-o', 'ServerAliveInterval=25',
                     '-o', 'ConnectTimeout=10',
                     f'-R0:127.0.0.1:{self.local_port}',

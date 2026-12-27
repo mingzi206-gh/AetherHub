@@ -606,7 +606,10 @@ export function ServicesView({
                   <span className="caption">{tx('Deployed services', '已部署服务')}</span>
                   <p className="text-[14px] leading-relaxed text-ink-2">
                     {availableNodesCount === 0
-                      ? tx('Connect a compute node first; the local engine and free cloud tiers need no account.', '先接入算力节点：本机引擎与免费云卡均无需账号。')
+                      ? tx(
+                          'Connect a local/SSH GPU (no account needed) or sign in to any free cloud GPU tier to deploy with one click.',
+                          '接入本机 / SSH 显卡（免账号），或登录任意免费云端算力，即可一键部署。',
+                        )
                       : tx(`${availableNodesCount} compute nodes are ready for a deployment.`, `已检测到 ${availableNodesCount} 个算力节点，可立即部署。`)}
                   </p>
                   <p className="text-[14px] text-ink-3">

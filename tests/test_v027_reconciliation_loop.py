@@ -1196,7 +1196,7 @@ class McpStatusAdditiveAlertsTests(unittest.IsolatedAsyncioTestCase):
         )
         tools = list_resp['result']['tools']
         tool_names = {t['name'] for t in tools}
-        self.assertEqual(len(tools), 12)
+        self.assertEqual(len(tools), 13)
         for core_tool in (
             'aetherhub_status',
             'aetherhub_compute_status',
@@ -1210,6 +1210,7 @@ class McpStatusAdditiveAlertsTests(unittest.IsolatedAsyncioTestCase):
             'aetherhub_auth_flow',
             'aetherhub_colab_runtimes',
             'aetherhub_cloud_task',
+            'aetherhub_compute_acquire',
         ):
             self.assertIn(core_tool, tool_names)
 

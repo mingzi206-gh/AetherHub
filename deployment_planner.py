@@ -392,11 +392,13 @@ def plan_deployment(
 
     # Build unified hardware node pool.
     nodes = []
-    local_ready = bool(
-        (local_snapshot.get('ollama') or {}).get('running')
-        or (local_snapshot.get('llama') or {}).get('running')
+    local_has_ollama = bool((local_snapshot.get('ollama') or {}).get('running'))
+    local_has_llama = bool(
+        (local_snapshot.get('llama') or {}).get('running')
         or (local_snapshot.get('llama') or {}).get('binary')
     )
+    local_engine_pref = str(((local_snapshot.get('settings') or {}).get('engine')) or 'auto').strip().lower()
+    local_ready = local_has_ollama or local_has_llama
     for p in providers_catalog:
         pid = p['id']
         prof = GPU_PROFILES.get(pid, GPU_PROFILES['modelscope-nvidia'])
@@ -411,6 +413,9 @@ def plan_deployment(
                 host_ram_budget = sys_ram
             else:
                 host_ram_budget = prof['ram_gib']
+            # Align with compute/local.py: --fit on / MoE CPU hybrid offload and multi-shard GGUF
+            # require managed llama-server (Ollama single-file import does not support --fit on or shards).
+            local_supports_hybrid = bool(prof['supports_moe_offload'] and local_has_llama and local_engine_pref != 'ollama')
             nodes.append({
                 'id': pid,
                 'name': p.get('name', '本机 GPU'),
@@ -421,6 +426,9 @@ def plan_deployment(
                 'system_ram_gib': sys_ram,
                 'logged_in': local_ready,
                 'running': local_ready and vram > 0,
+                'has_llama': local_has_llama,
+                'has_ollama': local_has_ollama,
+                'supports_hybrid': local_supports_hybrid,
                 'profile': prof,
             })
             continue
@@ -428,11 +436,16 @@ def plan_deployment(
         logged_in = snap.get('login') == 'ready'
         running = logged_in and snap.get('runtime') == 'running'
         pool_status = snap.get('pool_status') if isinstance(snap.get('pool_status'), dict) else None
+        probed_vram = snap.get('max_vram_gib')
+        if isinstance(probed_vram, (int, float)) and not isinstance(probed_vram, bool) and probed_vram >= 0:
+            cloud_vram = float(probed_vram)
+        else:
+            cloud_vram = float(p.get('vram_gib') or 0)
         nodes.append({
             'id': pid,
             'name': p.get('name', pid),
             'kind': 'cloud',
-            'vram_gib': float(p.get('vram_gib') or 0),
+            'vram_gib': cloud_vram,
             'ram_gib': prof['ram_gib'],
             'logged_in': logged_in,
             'running': running,
@@ -462,6 +475,8 @@ def plan_deployment(
         best_for_node = None
 
         for art in candidates:
+            if node['kind'] == 'local' and art['shard_count'] > 1 and not node.get('has_llama'):
+                continue
             w = art['download_gib']
             p_b = art['params']
             kv_type = prof['kv_default']
@@ -478,6 +493,7 @@ def plan_deployment(
 
             fit_grade = None
             reasons = []
+            can_hybrid = bool(node.get('supports_hybrid', prof['supports_moe_offload']))
             if est['total_vram_gib'] <= vram * 0.88:
                 fit_grade = 'ideal'
                 reasons.append(f'全卡无损装载（约占 {est["total_vram_gib"]}/{vram:g}G）')
@@ -492,7 +508,7 @@ def plan_deployment(
                     est = est_q4
                     fit_grade = 'tight'
                     reasons.append('开启 KV q4_0 压缩实现全卡装载')
-                elif prof['supports_moe_offload'] and (arch.get('is_moe') or w <= vram + node['ram_gib'] * 0.55):
+                elif can_hybrid and (arch.get('is_moe') or w <= vram + node['ram_gib'] * 0.55):
                     offload_mode = 'moe_cpu'
                     ctx = requested_context or recommend_context(w, vram, arch, params_b=p_b, kv_type='q8_0', offload_mode='moe_cpu')
                     ctx = min(ctx, max_ctx_limit)
@@ -507,6 +523,7 @@ def plan_deployment(
                         reasons.append(
                             '统一内存分层混合装载' if node.get('unified_memory')
                             else ('MoE 专家层内存卸载（高速混合模式）' if arch.get('is_moe')
+                                  else '混合显存+内存自动卸载（llama-server --fit on）' if node['kind'] == 'local'
                                   else '混合显存+内存自动卸载（--fit on）')
                         )
 

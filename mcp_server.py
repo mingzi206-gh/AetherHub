@@ -26,6 +26,7 @@ FREE_COLAB_MACHINES = frozenset({'colab-t4', 'colab-free', 'colab-cpu'})
 FREE_COLAB_ACCELS = frozenset({'T4', 'CPU', 'NONE'})
 PAID_MACHINES = frozenset({'colab-a100', 'colab-g4', 'colab-h100', 'colab-l4', 'colab-v100', 'colab-pro'})
 PAID_COLAB_ACCELS = frozenset({'A100', 'G4', 'H100', 'L4', 'V100', 'TPU'})
+_PAID_LADDER_PREFIXES = ('h100', 'a100', 'g4', 'l4', 'v100', 'tpu', 'colab-pro', 'colab-paid')
 MANUAL_BOOT_URLS = {
     'modelscope-nvidia': 'https://www.modelscope.cn/my/mynotebook',
     'modelscope-amd': 'https://www.modelscope.cn/my/mynotebook',
@@ -129,6 +130,49 @@ def _is_paid_deploy_request(machine: str, colab_gpu_order: list | None = None) -
             if gpu and gpu not in FREE_COLAB_ACCELS:
                 return True, f'{mach_low or "colab"} (gpu={gpu})'
     return False, ''
+
+
+def _is_free_colab_accel(accel: str) -> bool:
+    up = str(accel or '').strip().upper()
+    if not up:
+        return False
+    if up in FREE_COLAB_ACCELS:
+        return True
+    return bool(re.search(r'(?<![A-Z0-9])(T4|CPU)(?![A-Z0-9])', up))
+
+
+def _is_paid_ladder_entry(entry: str) -> bool:
+    """Return True if a compute acquire ladder token targets a paid Colab GPU tier."""
+    tok = str(entry or '').strip().lower()
+    if not tok:
+        return False
+    if tok.startswith(('ssh:', 'local')):
+        return False
+    if tok in PAID_MACHINES:
+        return True
+    norm_colab = re.sub(r'[_:/]+', '-', tok)
+    if norm_colab.startswith('colab-') and norm_colab not in FREE_COLAB_MACHINES:
+        return True
+    parts = [p for p in re.split(r'[-_:/\s]+', tok) if p]
+    if any(part.upper() in PAID_COLAB_ACCELS for part in parts):
+        return True
+    return any(
+        tok == prefix or tok.startswith((f'{prefix}-', f'{prefix}_', f'{prefix}:'))
+        for prefix in _PAID_LADDER_PREFIXES
+    )
+
+
+def _validate_loopback_cdp_url(raw_url: str) -> str:
+    """Ensure optional browser CDP URL only targets loopback 127.0.0.1 / localhost."""
+    text = str(raw_url or '').strip()
+    if not text:
+        return ''
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme not in {'http', 'https', 'ws', 'wss'} or parsed.hostname not in {'127.0.0.1', 'localhost'}:
+        raise ValueError(f'cdp_url must target loopback 127.0.0.1 or localhost, got: {raw_url!r}')
+    if parsed.port is not None and not (1 <= parsed.port <= 65535):
+        raise ValueError(f'Invalid loopback CDP port: {parsed.port}')
+    return text
 
 
 def _paid_guardrail_response(action: str, target: str, *, machine: str = '', include_allow_paid_hint: bool = True) -> dict:
@@ -742,6 +786,48 @@ TOOL_DEFINITIONS = [
                 'limit': {'type': 'integer', 'description': 'Max tasks returned by list (default 20).'},
             },
             'required': ['action'],
+            'additionalProperties': False,
+        },
+        'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'openWorldHint': True},
+    },
+    {
+        'name': 'aetherhub_compute_acquire',
+        'description': (
+            'Acquire or reuse a GPU compute target by hardware capability (min_vram_gb, min_ram_gb, '
+            'exclude_accelerators, custom ladder) instead of hardcoding a single GPU model. '
+            'Prioritizes compatible warm runtimes (0s cold start, zero churn) and free pools '
+            '(local GPU, SSH, ModelScope 192G/24G, Radeon 48G, Kaggle 30G, Colab T4) before paid Colab Pro+. '
+            'Paid Colab tiers require host environment variable AETHERHUB_MCP_ALLOW_PAID=1 AND explicit '
+            'allow_paid=true after user confirmation; applies Warm Lease v2 (sliding_idle_minutes + '
+            'hard_ttl_minutes) and anti-churn cooldown protection.'
+        ),
+        'inputSchema': {
+            'type': 'object',
+            'properties': {
+                'min_vram_gb': {'type': 'integer', 'description': 'Minimum GPU VRAM required in GB (default 16).'},
+                'min_ram_gb': {'type': 'integer', 'description': 'Minimum host RAM required in GB (default 0).'},
+                'prefer_warm': {'type': 'boolean', 'description': 'Reuse an already-online compatible warm GPU first (default true).'},
+                'allow_paid': {
+                    'type': 'boolean',
+                    'description': 'Allow paid Colab Pro/Pro+ tiers (default false; requires host env AETHERHUB_MCP_ALLOW_PAID=1 and explicit user confirmation).',
+                },
+                'exclude_accelerators': {
+                    'type': 'array',
+                    'items': {'type': 'string'},
+                    'description': 'Accelerator names to exclude (e.g. ["T4"]).',
+                },
+                'ladder': {
+                    'type': 'array',
+                    'items': {'type': 'string'},
+                    'description': 'Optional preferred hardware ladder order (e.g. ["warm", "radeon-48g", "A100-80G", "L4-24G"]).',
+                },
+                'sliding_idle_minutes': {'type': 'number', 'description': 'Warm Lease v2 sliding idle window in minutes (default 20).'},
+                'hard_ttl_minutes': {'type': 'number', 'description': 'Warm Lease v2 absolute dead-man switch ceiling in minutes (default 120).'},
+                'owner_project': {'type': 'string', 'description': 'Optional project identifier holding the lease.'},
+                'account': {'type': 'string', 'description': 'Optional Colab account alias/filename constraint (e.g. account2).'},
+                'cdp_url': {'type': 'string', 'description': 'Optional loopback-only Chrome/Edge CDP URL (127.0.0.1/localhost) for browser control-plane assist.'},
+                'ignore_churn_guard': {'type': 'boolean', 'description': 'Override 25-minute anti-churn cooldown protection (default false).'},
+            },
             'additionalProperties': False,
         },
         'annotations': {'readOnlyHint': False, 'destructiveHint': False, 'openWorldHint': True},
@@ -1360,6 +1446,87 @@ class AetherHubMcpServer:
             return self.client.post(f'/api/cloud/tasks/{urllib.parse.quote(task_id, safe="")}/cancel', {})
         raise ValueError(f'Unsupported cloud_task action: {action!r}. Use submit, status, pull, list, or cancel.')
 
+    def _tool_compute_acquire(self, args: dict) -> dict:
+        paid_env = _is_paid_env_enabled()
+        req_allow_paid = bool(args.get('allow_paid', False))
+
+        raw_excludes = args.get('exclude_accelerators')
+        excludes: list[str] = []
+        if isinstance(raw_excludes, str):
+            raw_excludes = [part.strip() for part in raw_excludes.split(',')]
+        if isinstance(raw_excludes, list):
+            for item in raw_excludes:
+                val = str(item or '').strip()
+                if val and val not in excludes:
+                    excludes.append(val)
+
+        raw_ladder = args.get('ladder')
+        ladder: list[str] = []
+        if isinstance(raw_ladder, str):
+            raw_ladder = [part.strip() for part in raw_ladder.split(',')]
+        if isinstance(raw_ladder, list):
+            for item in raw_ladder:
+                val = str(item or '').strip()
+                if val:
+                    ladder.append(val)
+
+        paid_entries = [entry for entry in ladder if _is_paid_ladder_entry(entry)]
+        free_entries = [entry for entry in ladder if not _is_paid_ladder_entry(entry)]
+
+        if not paid_env:
+            if req_allow_paid:
+                target_label = f"ladder ({', '.join(paid_entries)})" if paid_entries else 'paid Colab tier (allow_paid=true)'
+                resp = _paid_guardrail_response('aetherhub_compute_acquire', target_label, include_allow_paid_hint=True)
+                resp['status'] = 'paid_blocked'
+                return resp
+            if ladder and not free_entries:
+                resp = _paid_guardrail_response(
+                    'aetherhub_compute_acquire',
+                    f"paid-only ladder ({', '.join(paid_entries)})",
+                    include_allow_paid_hint=True,
+                )
+                resp['status'] = 'paid_blocked'
+                return resp
+            effective_allow_paid = False
+            effective_ladder = free_entries if ladder else []
+        else:
+            effective_allow_paid = req_allow_paid
+            effective_ladder = ladder
+
+        min_vram_raw = args.get('min_vram_gb')
+        min_ram_raw = args.get('min_ram_gb')
+        sliding_raw = args.get('sliding_idle_minutes')
+        hard_ttl_raw = args.get('hard_ttl_minutes')
+        cdp_url = _validate_loopback_cdp_url(str(args.get('cdp_url') or ''))
+
+        payload: dict = {
+            'min_vram_gb': max(0, int(16 if min_vram_raw is None else min_vram_raw)),
+            'min_ram_gb': max(0, int(0 if min_ram_raw is None else min_ram_raw)),
+            'prefer_warm': args.get('prefer_warm', True) is not False,
+            'allow_paid': effective_allow_paid,
+            'exclude_accelerators': excludes,
+            'ladder': effective_ladder,
+            'sliding_idle_minutes': float(20 if sliding_raw is None else sliding_raw),
+            'hard_ttl_minutes': float(120 if hard_ttl_raw is None else hard_ttl_raw),
+            'owner_project': str(args.get('owner_project') or '').strip(),
+            'account': str(args.get('account') or '').strip(),
+            'cdp_url': cdp_url,
+            'ignore_churn_guard': bool(args.get('ignore_churn_guard', False)),
+        }
+        result = self.client.post('/api/compute/acquire', payload)
+        if not paid_env and isinstance(result, dict) and result.get('ok'):
+            res_prov = str(result.get('provider') or '').strip().lower()
+            res_accel = str(result.get('accelerator') or '').strip()
+            if res_prov.startswith('colab') and res_accel and not _is_free_colab_accel(res_accel):
+                blocked = _paid_guardrail_response(
+                    'aetherhub_compute_acquire',
+                    f'colab ({res_accel})',
+                    include_allow_paid_hint=True,
+                )
+                blocked['status'] = 'paid_blocked'
+                return blocked
+        return result
+
     def dispatch_tool(self, name: str, arguments: dict | None) -> tuple[dict, bool]:
         args = arguments if isinstance(arguments, dict) else {}
         handlers = {
@@ -1375,6 +1542,7 @@ class AetherHubMcpServer:
             'aetherhub_auth_flow': self._tool_auth_flow,
             'aetherhub_colab_runtimes': self._tool_colab_runtimes,
             'aetherhub_cloud_task': self._tool_cloud_task,
+            'aetherhub_compute_acquire': self._tool_compute_acquire,
         }
         fn = handlers.get(name)
         if fn is None:
@@ -1412,8 +1580,9 @@ class AetherHubMcpServer:
                         'AetherHub local & cloud GPU compute orchestrator MCP. '
                         'Always check aetherhub_status and aetherhub_compute_status (including Radeon Cloud remaining credits) '
                         'before deploying; prefer local or free cloud GPUs (ModelScope 192G/24G, Radeon 48G auto-queueing, '
-                        'Kaggle Dual T4, Colab free T4); paid Colab nodes/adopt/tasks require host env AETHERHUB_MCP_ALLOW_PAID=1 '
-                        'and explicit user consent; use aetherhub_infer to offload subtasks to live deployed models, '
+                        'Kaggle Dual T4, Colab free T4); paid Colab nodes/adopt/tasks/acquire require host env AETHERHUB_MCP_ALLOW_PAID=1 '
+                        'and explicit user consent; use aetherhub_compute_acquire for capability-driven GPU selection, '
+                        'aetherhub_infer to offload subtasks to live deployed models, '
                         'aetherhub_cloud_task for detached downloads/scripts immune to 30s timeouts, '
                         'aetherhub_colab_runtimes to inspect/adopt/lease/unassign Colab GPUs, and aetherhub_stop_service when done.'
                     ),

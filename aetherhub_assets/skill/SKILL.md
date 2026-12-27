@@ -27,7 +27,7 @@ Use AetherHub to inspect your compute pool, deploy open-weight models on free cl
    - Call `aetherhub_compute_status` (pass `refresh=true` if stale) to see local GPU/Apple Silicon Metal memory, Ollama models, SSH hosts, Radeon Cloud remaining credits (`radeon_credits`), and cloud login/quota/pool status.
 2. **Free & local compute first — never spend paid CU silently**:
    - Prefer `local-gpu`, SSH hosts, or free cloud nodes (`modelscope-amd` 192G, `radeon` 48G, `kaggle` Dual T4 30G, `modelscope-nvidia` 24G, `colab-t4` 15G) before paid Colab tiers (`colab-a100`, `colab-g4`, `colab-h100`, `colab-l4`).
-   - All paid Colab MCP operations (deploy, paid `adopt`/`lease`/`allocate`, and paid Colab `cloud_task` submit) are blocked by default unless the host explicitly sets `AETHERHUB_MCP_ALLOW_PAID=1`. **Even when enabled, only pass `allow_paid=true` after explicit user confirmation** in the current conversation.
+   - All paid Colab MCP operations (`aetherhub_deploy`, `aetherhub_compute_acquire`, paid `adopt`/`lease`/`allocate`, and paid Colab `cloud_task` submit) are blocked by default unless the host explicitly sets `AETHERHUB_MCP_ALLOW_PAID=1`. **Even when enabled, only pass `allow_paid=true` after explicit user confirmation** in the current conversation.
 3. **Plan exact VRAM & quantization first**:
    - Call `aetherhub_inspect_and_plan` with a catalog model ID (from `aetherhub_list_models`) or any Hugging Face / ModelScope repo URL.
    - For coding agents (Claude Code, Codex CLI, Cursor, OpenClaw), aim for `context >= 65536` when VRAM allows, and verify tool support with `aetherhub_test_tools` once deployed.
@@ -49,15 +49,21 @@ Use AetherHub to inspect your compute pool, deploy open-weight models on free cl
 8. **Adopt browser-opened Colab GPUs with Warm Lease v2 & anti-churn protection**:
    - Call `aetherhub_colab_runtimes(action="list")` to see ALL live runtimes across bound Google accounts (including browser-opened A100/G4/H100/L4), flag idle high-burn GPUs, and check per-account `account_churn` risk (`elevated` / `cooldown`) to avoid triggering Colab T4 downgrade jail.
    - Use `action="adopt"` or `action="lease"` with `sliding_idle_minutes` (e.g., `20` for post-batch QA & fast warm re-rolls) + `hard_ttl_minutes` (e.g., `105` absolute dead-man's switch ceiling) + `owner_project`, or `action="unassign"` to immediately destroy an unused runtime and stop CU billing.
+9. **Capability-driven GPU acquisition (`aetherhub_compute_acquire` / `aetherhub acquire`) & adaptive precision**:
+   - Request compute by VRAM/RAM capability instead of hardcoding a single GPU model: call `aetherhub_compute_acquire(min_vram_gb=24, exclude_accelerators=["T4"], sliding_idle_minutes=20, hard_ttl_minutes=105, owner_project=...)` (or CLI `aetherhub acquire --min-vram 24 --exclude T4 --json`).
+   - Warm compatible GPUs are reused first (0s cold start, zero churn), followed by free cloud/local pools; paid Colab tiers require `AETHERHUB_MCP_ALLOW_PAID=1` + explicit `allow_paid=true`. If paid Colab returns `status="browser_acquire_required"`, guide the user to `colab_url` with `recommended_account` and then `adopt` instead of spamming CLI assigns.
+   - Remote scripts automatically receive `AETHERHUB_PRECISION_TIER` derived from live VRAM so workloads adapt cleanly across cards: `bf16_full` (`>= 75 GB`), `bf16_offload` (`36–74 GB`), `fp8_layerwise` (`20–35 GB`), `low_vram` (`< 20 GB`).
 
 ## Quick CLI Reference
 
 - Check install, auth status, and MCP readiness: `aetherhub doctor --json`
 - Start/stop background daemon: `aetherhub serve --daemon --port 18090` / `aetherhub stop`
+- Capability-driven GPU acquisition (warm reuse + free-first ladder + Warm Lease v2):
+  - `aetherhub acquire --min-vram 24 --exclude T4 --sliding-idle 20 --hard-ttl 105 --project <name> --json`
 - Manage browser & CLI Colab runtimes (scan / adopt / countdown lease / unassign):
-  - `aetherhub colab list` · `aetherhub colab adopt --reserve-minutes 30 --project <name>` · `aetherhub colab unassign`
-- Submit & poll detached cloud tasks with `aria2c` prefetch:
-  - `aetherhub task submit --cmd "..." [--download <url>] [--reserve-minutes 30]` · `aetherhub task status <task_id>`
+  - `aetherhub colab list` · `aetherhub colab adopt --sliding-idle 20 --hard-ttl 105 --project <name>` · `aetherhub colab unassign`
+- Submit, poll & incrementally pull detached cloud tasks with `aria2c` prefetch:
+  - `aetherhub task submit --cmd "..." [--inject-tokens hf] [--artifact-dir /content/out --pull-dir ./out]` · `aetherhub task status <task_id>` · `aetherhub task pull <task_id>`
 - Zero-config launch for coding CLIs against your deployed model:
   - `aetherhub run claude [--model <id>]`
   - `aetherhub run codex [--model <id>]`

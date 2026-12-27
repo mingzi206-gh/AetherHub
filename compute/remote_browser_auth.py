@@ -33,7 +33,7 @@ from urllib.parse import unquote, urlsplit
 from aiohttp import WSMsgType, web
 
 from compute.ephemeral_tunnel import EphemeralTunnel
-from gateway import Attention, atomic_json, has_explicit_env_proxy
+from gateway import Attention, atomic_json
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -136,18 +136,25 @@ def resolve_playwright_proxy() -> dict[str, str] | None:
     return cfg
 
 
+_INSECURE_TLS_ENV_VARS = ('AETHERHUB_REMOTE_AUTH_INSECURE_TLS', 'AETHERHUB_IGNORE_HTTPS_ERRORS')
+_TRUE_ENV_VALUES = {'1', 'true', 'yes', 'on'}
+_FALSE_ENV_VALUES = {'0', 'false', 'no', 'off'}
+
+
 def should_ignore_https_errors() -> bool:
-    """Enable ignore_https_errors for ephemeral login contexts behind sandbox MITM proxies (e.g. Meta Muse)."""
-    explicit = os.environ.get('AETHERHUB_IGNORE_HTTPS_ERRORS', '').strip().lower()
-    if explicit in {'1', 'true', 'yes'}:
-        return True
-    if explicit in {'0', 'false', 'no'}:
-        return False
-    if has_explicit_env_proxy():
-        return True
-    for ca_var in ('SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS'):
-        if os.environ.get(ca_var, '').strip():
+    """Return True only when the operator explicitly opts in to insecure TLS for remote auth.
+
+    Regular HTTP(S)_PROXY or custom CA env vars (SSL_CERT_FILE / REQUESTS_CA_BUNDLE /
+    NODE_EXTRA_CA_CERTS) never silently disable TLS verification.
+    """
+    for env_key in _INSECURE_TLS_ENV_VARS:
+        raw = os.environ.get(env_key, '').strip().lower()
+        if not raw:
+            continue
+        if raw in _TRUE_ENV_VALUES:
             return True
+        if raw in _FALSE_ENV_VALUES:
+            return False
     return False
 
 
@@ -161,17 +168,23 @@ def pw_venv_python(config=None, root=ROOT) -> Path:
 
 
 def is_url_allowed(provider: str, url: str) -> bool:
-    """Enforce strict HTTPS-only domain allowlist (prevents SSRF to loopback/private networks or arbitrary browsing)."""
+    """Enforce strict HTTPS-only domain allowlist (blocks plaintext http://, SSRF, and arbitrary browsing)."""
     spec = PROVIDER_SPECS.get(provider)
     if not spec:
         return False
     low = str(url or '').strip()
-    if not low or low in {'about:blank'}:
+    if not low:
+        return False
+    if low == 'about:blank':
         return True
-    if low.startswith(('data:', 'blob:')):
+    low_lower = low.lower()
+    if low_lower.startswith('data:'):
         return True
-    parsed = urlsplit(low)
-    if parsed.scheme not in {'https', 'http'}:
+    if low_lower.startswith('blob:'):
+        parsed = urlsplit(low[5:])
+    else:
+        parsed = urlsplit(low)
+    if parsed.scheme != 'https':
         return False
     host = (parsed.hostname or '').strip().lower().rstrip('.')
     if not host or host in {'localhost', 'localhost.localdomain'}:

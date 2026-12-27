@@ -53,6 +53,9 @@ class TestSandboxProxyAndMitmCa(unittest.TestCase):
                 self.assertEqual(pw_proxy['username'], 'alice')
                 self.assertEqual(pw_proxy['password'], 's@cret')
                 self.assertIn('127.0.0.1', pw_proxy['bypass'])
+                # C18: regular HTTPS_PROXY / SSL_CERT_FILE must never silently disable TLS verification
+                self.assertFalse(remote_browser_auth.should_ignore_https_errors())
+            with mock.patch.dict(os.environ, {**proxy_env, 'AETHERHUB_REMOTE_AUTH_INSECURE_TLS': '1'}, clear=True):
                 self.assertTrue(remote_browser_auth.should_ignore_https_errors())
 
 

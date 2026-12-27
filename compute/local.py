@@ -602,9 +602,48 @@ def _pull_ollama_model(base_url, tag, emit, cancel):
                     emit(f'Ollama：{ev["status"]}')
 
 
+def _artifact_shard_count(artifact, info=None) -> int:
+    shards = (artifact or {}).get('shards') if isinstance(artifact, dict) else None
+    if isinstance(shards, list) and len(shards) > 1:
+        return len(shards)
+    if isinstance(info, dict):
+        try:
+            sc = int(info.get('shard_count') or 1)
+            if sc > 1:
+                return sc
+        except (TypeError, ValueError):
+            pass
+    return 1
+
+
+def _artifact_total_bytes(artifact) -> int:
+    if not isinstance(artifact, dict):
+        return 0
+    shards = artifact.get('shards')
+    if isinstance(shards, list) and shards:
+        total = sum(int(s.get('bytes') or 0) for s in shards if isinstance(s, dict))
+    else:
+        total = int(artifact.get('bytes') or 0)
+    mmproj = artifact.get('mmproj')
+    if isinstance(mmproj, dict):
+        total += int(mmproj.get('bytes') or 0)
+    return total
+
+
+def _probe_llama_help(binary) -> str:
+    try:
+        proc = subprocess.run(
+            [str(binary), '--help'],
+            capture_output=True, text=True, timeout=10, creationflags=FLAGS,
+        )
+        return (proc.stdout or '') + '\n' + (proc.stderr or '')
+    except (OSError, subprocess.SubprocessError):
+        return ''
+
+
 def _spawn_llama_server(
     config, identity, binary, gguf_path, alias, context, emit, cancel,
-    *, mmproj_path=None, task='chat',
+    *, mmproj_path=None, task='chat', artifact_bytes=0,
 ):
     safe_binary = validate_llama_server_path(binary)
     if not safe_binary:
@@ -636,6 +675,10 @@ def _spawn_llama_server(
     port = _free_local_port()
     log_path = runtime_dir / (identity + '.log')
     task_mode = str(task or 'chat').strip().lower()
+    help_text = _probe_llama_help(binary).strip()
+    supports_fit = ('--fit' in help_text) if help_text else True
+    supports_fit_ctx = '--fit-ctx' in help_text if help_text else False
+
     args = [
         str(binary),
         '-m', str(gguf_path),
@@ -643,8 +686,21 @@ def _spawn_llama_server(
         '--port', str(port),
         '-c', str(context),
         '--alias', alias,
-        '-ngl', '99',
+        '-fa', 'on',
+        '-ctk', 'q8_0',
+        '-ctv', 'q8_0',
+        '-ngl', '999',
     ]
+    if supports_fit:
+        args.extend(['--fit', 'on'])
+        if supports_fit_ctx:
+            args.extend(['--fit-ctx', str(context)])
+    elif artifact_bytes > 0 and '-ot' in help_text:
+        gpus = detect_gpus()
+        max_vram_mib = max((g.get('total_mib') or 0 for g in gpus), default=0)
+        if max_vram_mib > 0 and artifact_bytes > int(max_vram_mib * 1024 * 1024 * 0.82):
+            args.extend(['-ot', '.ffn_.*_exps.=CPU,.per_layer.*=CPU'])
+
     if task_mode == 'embedding':
         args.append('--embedding')
     elif task_mode == 'rerank':
@@ -653,45 +709,70 @@ def _spawn_llama_server(
         args.append('--jinja')
         if mmproj_path is not None:
             args.extend(['--mmproj', str(mmproj_path), '--image-max-tokens', '4096'])
-    emit(f'正在启动本机 llama-server（端口 {port}，上下文 {context}）')
-    with log_path.open('wb') as log:
-        child = subprocess.Popen(
-            args,
-            stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-            creationflags=FLAGS,
-        )
-    atomic_json(record_path, {
-        'identity': identity,
-        'pid': child.pid,
-        'port': port,
-        'binary': str(Path(binary).resolve()),
-        'model_path': str(Path(gguf_path).resolve()),
-        'alias': alias,
-        'context': context,
-    })
-    deadline = time.monotonic() + 180
-    with session() as client:
-        while time.monotonic() < deadline:
-            if cancel is not None and cancel.is_set():
-                stop_local_service(config, identity, {'local_mode': 'llama-server', 'runtime_record': str(record_path)}, emit, cancel)
-                raise Stopped('已取消本机 llama-server 启动。')
-            if child.poll() is not None:
-                raise Attention(f'本机 llama-server 启动退出（退出码 {child.returncode}），请查看 {log_path.name}。')
-            try:
-                r = client.get(f'http://127.0.0.1:{port}/health', timeout=2)
-                if r.status_code == 200 and r.json().get('status') == 'ok':
-                    return {
-                        'base_url': f'http://127.0.0.1:{port}/v1',
-                        'model': alias,
-                        'api_key': '',
-                        'engine': 'llama.cpp',
-                        'local_mode': 'llama-server',
-                        'runtime_record': str(record_path),
-                    }
-            except (requests.RequestException, ValueError):
-                pass
-            time.sleep(0.6)
-    raise Attention('等待本机 llama-server 就绪超时。')
+
+    plans = model_artifacts.build_oom_fallback_plans(args, context, supports_fit=supports_fit)
+    for plan_idx, (plan_args, plan_ctx, plan_note) in enumerate(plans):
+        if plan_note:
+            emit(plan_note)
+        else:
+            emit(f'正在启动本机 llama-server（端口 {port}，上下文 {plan_ctx}）')
+        log_offset = log_path.stat().st_size if log_path.exists() else 0
+        with log_path.open('ab' if plan_idx > 0 else 'wb') as log:
+            child = subprocess.Popen(
+                plan_args,
+                stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+                creationflags=FLAGS,
+            )
+        atomic_json(record_path, {
+            'identity': identity,
+            'pid': child.pid,
+            'port': port,
+            'binary': str(Path(binary).resolve()),
+            'model_path': str(Path(gguf_path).resolve()),
+            'alias': alias,
+            'context': plan_ctx,
+        })
+        deadline = time.monotonic() + 180
+        exited_oom = False
+        with session() as client:
+            while time.monotonic() < deadline:
+                if cancel is not None and cancel.is_set():
+                    stop_local_service(config, identity, {'local_mode': 'llama-server', 'runtime_record': str(record_path)}, emit, cancel)
+                    raise Stopped('已取消本机 llama-server 启动。')
+                if child.poll() is not None:
+                    tail = ''
+                    try:
+                        with log_path.open('rb') as lf:
+                            lf.seek(log_offset)
+                            tail = lf.read(65536).decode('utf8', errors='replace')
+                    except OSError:
+                        pass
+                    if model_artifacts.is_oom_log(tail) and plan_idx + 1 < len(plans):
+                        exited_oom = True
+                        break
+                    raise Attention(f'本机 llama-server 启动退出（退出码 {child.returncode}），请查看 {log_path.name}。')
+                try:
+                    r = client.get(f'http://127.0.0.1:{port}/health', timeout=2)
+                    if r.status_code == 200 and r.json().get('status') == 'ok':
+                        result = {
+                            'base_url': f'http://127.0.0.1:{port}/v1',
+                            'model': alias,
+                            'api_key': '',
+                            'engine': 'llama.cpp',
+                            'local_mode': 'llama-server',
+                            'runtime_record': str(record_path),
+                            'actual_context': plan_ctx,
+                        }
+                        if plan_note:
+                            result['fallback_note'] = plan_note
+                        return result
+                except (requests.RequestException, ValueError):
+                    pass
+                time.sleep(0.6)
+        if not exited_oom:
+            stop_local_service(config, identity, {'local_mode': 'llama-server', 'runtime_record': str(record_path)}, emit, cancel)
+            raise Attention('等待本机 llama-server 就绪超时。')
+    raise Attention(f'本机 llama-server 显存不足，经 OOM 自动降级后仍无法启动，请查看 {log_path.name}。')
 
 
 def deploy_local(config, identity, row, emit, cancel, *, catalog_module=None):
@@ -741,19 +822,36 @@ def deploy_local(config, identity, row, emit, cancel, *, catalog_module=None):
     preferred = settings['engine']
     task_mode = str(info.get('task') or (artifact or {}).get('task') or 'chat').strip().lower()
     has_mmproj = isinstance((artifact or {}).get('mmproj'), dict) and bool(artifact['mmproj'].get('filename') or artifact['mmproj'].get('local_path'))
-    needs_llama = bool((has_mmproj or task_mode == 'rerank') and llama['binary'])
-    use_ollama = (preferred == 'ollama') or (preferred == 'auto' and ollama['running'] and not needs_llama)
-    use_llama = (preferred == 'llama.cpp') or (preferred == 'auto' and bool(llama['binary']) and (not ollama['running'] or needs_llama))
+    shard_count = _artifact_shard_count(artifact, info)
+    is_sharded = shard_count > 1
+    total_art_bytes = _artifact_total_bytes(artifact)
+
+    needs_hybrid_llama = False
+    if preferred == 'auto' and llama['binary'] and total_art_bytes > 0 and ollama['running']:
+        gpus = detect_gpus()
+        max_vram_mib = max((g.get('total_mib') or 0 for g in gpus), default=0)
+        if max_vram_mib > 0 and total_art_bytes > int(max_vram_mib * 1024 * 1024 * 0.88):
+            needs_hybrid_llama = True
+
+    if is_sharded:
+        # Multi-shard GGUF must NEVER be imported as shard 1/N into Ollama (would corrupt model).
+        use_ollama = False
+        use_llama = bool(llama['binary'])
+        if use_llama:
+            emit(f'检测到多分片 GGUF（共 {shard_count} 个分片），自动切换本机 llama-server 加载。')
+    else:
+        needs_llama = bool((has_mmproj or task_mode == 'rerank' or needs_hybrid_llama) and llama['binary'])
+        use_ollama = (preferred == 'ollama') or (preferred == 'auto' and ollama['running'] and not needs_llama)
+        use_llama = (preferred == 'llama.cpp') or (preferred == 'auto' and bool(llama['binary']) and (not ollama['running'] or needs_llama))
 
     if use_ollama:
         if not ollama['running']:
             raise Attention('未检测到运行中的本机 Ollama（' + settings['ollama_url'] + '）。请先启动 Ollama 或配置 llama-server。')
         if artifact:
             emit('正在准备本机 GGUF 权重并导入 Ollama')
+            gguf_path = _download_local_gguf(config, artifact, emit, cancel)
+            # Keep loopback Ollama blob upload strictly direct (never force trust_env=True on loopback).
             with session() as client:
-                client.trust_env = True
-                gguf_path = _download_local_gguf(config, artifact, emit, cancel)
-                # Import the already-downloaded GGUF directly into Ollama without downloading twice
                 model_artifacts.import_local_gguf_to_ollama(
                     client,
                     settings['ollama_url'],
@@ -802,7 +900,7 @@ def deploy_local(config, identity, row, emit, cancel, *, catalog_module=None):
             mmproj_path = _download_local_gguf(config, mmproj_art, emit, cancel)
         return _spawn_llama_server(
             config, identity, llama['binary'], gguf_path, info['alias'], context, emit, cancel,
-            mmproj_path=mmproj_path, task=task_mode,
+            mmproj_path=mmproj_path, task=task_mode, artifact_bytes=total_art_bytes,
         )
 
     if llama['running']:
@@ -815,6 +913,12 @@ def deploy_local(config, identity, row, emit, cancel, *, catalog_module=None):
                 'local_mode': 'external-llama',
             }
         raise Attention('当前运行的本机服务未加载所选模型。')
+
+    if is_sharded:
+        raise Attention(
+            f'该模型为多分片 GGUF（共 {shard_count} 个分片），本机 Ollama 无法单文件导入多分片权重；'
+            '请在算力节点页配置本机 llama-server 路径后部署。'
+        )
 
     raise Attention('未检测到运行中的本机 Ollama 或可用的 llama-server。请先安装/启动 Ollama，或在算力节点页配置 llama-server 路径。')
 
