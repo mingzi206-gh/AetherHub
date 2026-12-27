@@ -327,6 +327,10 @@ def validate_loopback_url(raw_url: str) -> str:
     return f'http://{parsed.hostname}:{port}'
 
 
+def _is_windows_platform() -> bool:
+    return os.name == 'nt'
+
+
 class AetherHubClient:
     """Thin stdlib HTTP client for AetherHub's loopback control-plane API."""
 
@@ -369,7 +373,7 @@ class AetherHubClient:
                 'timeout': 15.0,
                 'check': False,
             }
-            if os.name == 'nt':
+            if _is_windows_platform():
                 run_kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
             subprocess.run(cmd, **run_kwargs)
         except Exception:

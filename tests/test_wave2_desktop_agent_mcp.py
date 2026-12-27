@@ -740,7 +740,7 @@ class C15DesktopDaemonLifecycleAndBrowserTests(unittest.TestCase):
 
         client = mcp_server.AetherHubClient('http://127.0.0.1:18999', auto_start=True)
         with (
-            mock.patch.object(mcp_server.os, 'name', 'nt'),
+            mock.patch.object(mcp_server, '_is_windows_platform', return_value=True),
             mock.patch.object(mcp_server.subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True),
             mock.patch.object(mcp_server.subprocess, 'run', side_effect=fake_run),
             mock.patch.object(client._opener, 'open', side_effect=OSError('stop polling')),
