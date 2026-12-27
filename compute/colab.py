@@ -540,9 +540,9 @@ def ping_paid_colab_keepalive(
             continue
 
         with _KEEPALIVE_LOCK:
-            last = _LAST_KEEPALIVE_TS.get(sid, 0.0)
-            last_k = _LAST_KERNEL_PING_TS.get(sid, 0.0)
-            if not should_idle_release and not needs_tunnel_heal and (now_mono - last < interval_sec):
+            last = _LAST_KEEPALIVE_TS.get(sid)
+            last_k = _LAST_KERNEL_PING_TS.get(sid)
+            if not should_idle_release and not needs_tunnel_heal and last is not None and (now_mono - last < interval_sec):
                 continue
             _LAST_KEEPALIVE_TS[sid] = now_mono
             if should_idle_release:
@@ -551,10 +551,12 @@ def ping_paid_colab_keepalive(
                 mode = 'recover_url'
             elif not keepalive_enabled:
                 mode = 'ccu_check'
-            elif now_mono - last_k >= kernel_interval_sec:
+            elif last_k is not None and (now_mono - last_k >= kernel_interval_sec):
                 mode = 'kernel'
                 _LAST_KERNEL_PING_TS[sid] = now_mono
             else:
+                if last_k is None:
+                    _LAST_KERNEL_PING_TS[sid] = now_mono
                 mode = 'tfe'
         targets.append((sid, svc, mode))
     if not targets:

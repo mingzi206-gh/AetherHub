@@ -48,7 +48,11 @@ def command(args, cwd, log, timeout=360):
         code = process.wait(timeout=timeout)
     if code:
         try:
-            tail = log.read_text(encoding='utf8', errors='replace').splitlines()[-120:]
+            lines = log.read_text(encoding='utf8', errors='replace').splitlines()
+            summary = [ln for ln in lines if ln.startswith(('ERROR:', 'FAIL:', 'FAILED ('))][:40]
+            if summary:
+                print('=== FAILURE SUMMARY ===\n' + '\n'.join(summary) + '\n=======================', file=sys.stderr, flush=True)
+            tail = lines[-120:]
             if tail:
                 print('\n'.join(tail), file=sys.stderr, flush=True)
         except OSError:

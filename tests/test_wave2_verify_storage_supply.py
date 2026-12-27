@@ -486,10 +486,12 @@ class C13ModelArtifactsStorageAndSafetyTests(unittest.TestCase):
         src.write_bytes(payload)
 
         real_stat = os.stat
+        src_key = os.path.normcase(os.path.abspath(str(src)))
 
         def fake_stat(p, *a, **kw):
             st = real_stat(p, *a, **kw)
-            fake_dev = 101 if Path(p).resolve() == src.resolve() else 202
+            cur_key = os.path.normcase(os.path.abspath(os.fspath(p)))
+            fake_dev = 101 if cur_key == src_key else 202
             return os.stat_result((
                 st.st_mode, st.st_ino, fake_dev, st.st_nlink,
                 st.st_uid, st.st_gid, st.st_size,
@@ -568,10 +570,13 @@ class C17SupplyChainTrustRemoteCodeAndTarTests(unittest.TestCase):
         bad_bytes = b'evil-binary'
 
         # Colab worker
+        colab_root = self.root / 'colab_root'
+        colab_root.mkdir()
         colab_target = self.root / 'colab-cf'
         client = Mock()
         client.get.return_value = _make_streaming_resp(bad_bytes)
-        with patch.object(colab_llama_worker.shutil, 'which', return_value=None), \
+        with patch.object(colab_llama_worker, 'ROOT', colab_root), \
+             patch.object(colab_llama_worker.shutil, 'which', return_value=None), \
              patch.dict(os.environ, {'AETHERHUB_CLOUDFLARED_VERSION': '2026.99.0', 'AETHERHUB_CLOUDFLARED_SHA256': good_sha}):
             with self.assertRaisesRegex(RuntimeError, 'SHA256 mismatch'):
                 colab_llama_worker.ensure_cloudflared(client, cache_path=colab_target)
@@ -579,7 +584,8 @@ class C17SupplyChainTrustRemoteCodeAndTarTests(unittest.TestCase):
         self.assertFalse(colab_target.with_suffix('.part').exists())
 
         # Custom version without SHA256 fails closed
-        with patch.object(colab_llama_worker.shutil, 'which', return_value=None), \
+        with patch.object(colab_llama_worker, 'ROOT', colab_root), \
+             patch.object(colab_llama_worker.shutil, 'which', return_value=None), \
              patch.dict(os.environ, {'AETHERHUB_CLOUDFLARED_VERSION': '2099.1.0'}, clear=False):
             os.environ.pop('AETHERHUB_CLOUDFLARED_SHA256', None)
             with self.assertRaisesRegex(RuntimeError, 'AETHERHUB_CLOUDFLARED_SHA256'):
@@ -587,7 +593,8 @@ class C17SupplyChainTrustRemoteCodeAndTarTests(unittest.TestCase):
 
         # Matching SHA256 succeeds
         client.get.return_value = _make_streaming_resp(good_bytes)
-        with patch.object(colab_llama_worker.shutil, 'which', return_value=None), \
+        with patch.object(colab_llama_worker, 'ROOT', colab_root), \
+             patch.object(colab_llama_worker.shutil, 'which', return_value=None), \
              patch.dict(os.environ, {'AETHERHUB_CLOUDFLARED_VERSION': '2026.99.0', 'AETHERHUB_CLOUDFLARED_SHA256': good_sha}):
             out = colab_llama_worker.ensure_cloudflared(client, cache_path=colab_target)
         self.assertEqual(out, colab_target)

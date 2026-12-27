@@ -580,6 +580,8 @@ class C16LlamaServerPathUnitTests(unittest.TestCase):
             # Simulated POSIX mode: llama-server requires execute permission and rejects .sh/.exe
             posix_bin = root / 'llama-server'
             posix_bin.write_bytes(b'\x7fELF')
+            win_exe_bin = root / 'llama-server.exe'
+            win_exe_bin.write_bytes(b'MZ')
             fake_stat_noexec = os.stat_result((stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 4, 0, 0, 0))
             fake_stat_exec = os.stat_result((stat.S_IFREG | 0o755, 0, 0, 1, 0, 0, 4, 0, 0, 0))
             with mock.patch.object(compute_local, '_is_windows_platform', return_value=False):
@@ -598,7 +600,7 @@ class C16LlamaServerPathUnitTests(unittest.TestCase):
                         posix_bin.resolve(),
                     )
                     with self.assertRaises(Attention):
-                        compute_local.validate_llama_server_path(str(valid))
+                        compute_local.validate_llama_server_path(str(win_exe_bin))
 
     def test_spawn_and_probe_block_unvalidated_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -635,7 +637,18 @@ class C16LlamaServerPathUnitTests(unittest.TestCase):
 class PosixRecoveryCoreEncryptionTests(unittest.TestCase):
     def test_source_and_bundle_recovery_core_are_byte_identical(self):
         src = (ROOT / 'recipes' / 'modelscope' / 'recovery_core.py').read_bytes()
-        bundle = (ROOT / 'aetherhub_assets' / 'bundle' / 'recipes' / 'modelscope' / 'recovery_core.py').read_bytes()
+        bundle_path = ROOT / 'aetherhub_assets' / 'bundle' / 'recipes' / 'modelscope' / 'recovery_core.py'
+        if bundle_path.is_file():
+            bundle = bundle_path.read_bytes()
+        else:
+            # Clean git checkouts do not commit ignored aetherhub_assets/bundle/; verify sync_wheel_assets reproduces it
+            spec = importlib.util.spec_from_file_location('_sync_wheel_assets_parity', ROOT / 'scripts' / 'sync_wheel_assets.py')
+            sync_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(sync_mod)
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_bundle = Path(tmp) / 'bundle'
+                sync_mod.sync(root=ROOT, bundle=tmp_bundle)
+                bundle = (tmp_bundle / 'recipes' / 'modelscope' / 'recovery_core.py').read_bytes()
         self.assertEqual(
             hashlib.sha256(src).hexdigest(),
             hashlib.sha256(bundle).hexdigest(),
