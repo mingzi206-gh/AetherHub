@@ -745,9 +745,36 @@ export function ComputeView({
     }
   };
 
+  const hasStrongLocalGpu = Boolean(
+    localNodeReady || (local?.gpus?.length && local.gpus.some((g) => g.total_mib >= 4096)),
+  );
+
   return (
-    <div className="mx-auto max-w-[1060px] space-y-5">
-      <div className="flex flex-wrap items-center justify-end gap-2">
+    <div className="mx-auto max-w-[1060px] space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-1.5 text-[12.5px]">
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1 font-medium text-ink">
+            <span className={`h-1.5 w-1.5 rounded-full ${nodeCount > 0 ? 'bg-ok' : 'bg-line-2'}`} />
+            {tx('Ready Nodes', '可用节点')}
+            <span className="font-mono font-semibold tabular-nums">{nodeCount}</span>
+          </span>
+          {localNodeReady && (
+            <span className="rounded-md bg-surface-2 px-2 py-1 text-[12px] text-ink-3">
+              {tx('Local', '本机')} <span className="font-mono text-ink-2">1</span>
+            </span>
+          )}
+          {state.release.machines.length > 0 && (
+            <span className="rounded-md bg-surface-2 px-2 py-1 text-[12px] text-ink-3">
+              SSH <span className="font-mono text-ink-2">{state.release.machines.length}</span>
+            </span>
+          )}
+          {connectedClouds.length > 0 && (
+            <span className="rounded-md bg-surface-2 px-2 py-1 text-[12px] text-ink-3">
+              {tx('Cloud', '云平台')} <span className="font-mono text-ink-2">{connectedClouds.length}</span>
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <button
             type="button"
             onClick={togglePause}
@@ -792,6 +819,7 @@ export function ComputeView({
             <HugeiconsIcon icon={PlusSignIcon} className="h-3.5 w-3.5" />
             {tx('Add Compute Node', '添加算力节点')}
           </button>
+        </div>
       </div>
 
       {/* Persistent inline login guide banner when waiting for browser login */}
@@ -809,180 +837,93 @@ export function ComputeView({
         </div>
       )}
 
-      {/* Compute nodes: the machines a deployment can run on right now */}
-      <section className="space-y-3">
-        <div className="flex items-center gap-2">
-          <h2 className="section-title">{tx('Compute nodes', '算力节点')}</h2>
-          <span className="chip chip-neutral font-mono">{nodeCount}</span>
-        </div>
-
-        {nodeCount === 0 ? (
-          <div className="node-empty">
-            <HugeiconsIcon icon={ServerStack01Icon} className="h-6 w-6 text-ink-4" />
-            <p className="empty-title">{tx('No compute node yet', '还没有算力节点')}</p>
-            <p className="max-w-[440px] text-[14px] leading-snug text-ink-3">
-              {tx(
-                'Attach a local engine, an SSH host or one free cloud GPU. A node becomes a deploy target the moment it is connected.',
-                '接入本机引擎、SSH 机器或任意一个免费云 GPU；连接成功后即可作为部署目标。',
-              )}
-            </p>
-            <button
-              type="button"
-              onClick={() => setAddNodeOpen(true)}
-              className="mt-0.5 inline-flex items-center gap-1.5 rounded-lg solid px-3.5 py-2 text-[14px] font-medium transition"
-            >
-              <HugeiconsIcon icon={PlusSignIcon} className="h-4 w-4" />
-              {tx('Add compute node', '添加算力节点')}
-            </button>
-          </div>
-        ) : (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(285px,1fr))] items-stretch gap-3">
-            {localNodeReady && (
-              <article className="node-card">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line/70 bg-surface-2 text-ink-2">
-                      <BrandLogo text={['ollama']} fallback={CpuIcon} size={18} scope="provider" />
-                    </span>
-                    <div className="min-w-0">
-                      <h3 className="truncate text-[13.5px] font-semibold leading-tight text-ink">{tx('Local GPU', '本机 GPU')}</h3>
-                      <p className="mt-0.5 truncate text-[12px] text-ink-3">Ollama / llama.cpp</p>
-                    </div>
-                  </div>
-                  <span className="chip chip-neutral shrink-0">{tx('Local', '本机')}</span>
-                </div>
-                <p className="truncate font-mono text-[12px] text-ink-3">
-                  {local?.gpus?.length
-                    ? local.gpus
-                        .map((g) =>
-                          g.unified_memory && g.unified_total_mib
-                            ? `Unified ${Math.round(g.unified_total_mib / 1024)}G`
-                            : `${Math.round(g.total_mib / 1024)}G`,
-                        )
-                        .join(' · ')
-                    : tx('CPU mode', 'CPU 模式')}
-                </p>
-                <div className="modal-foot mt-auto border-t border-line/60 pt-2">
-                  <span className="text-[12px] text-ink-4">{tx('Free', '免费')}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLocalForm(state.local.settings);
-                      setLocalModalOpen(true);
-                    }}
-                    className="text-[12px] font-medium text-ink-2 transition-colors hover:text-ink"
-                  >
-                    {tx('Configure', '配置')}
-                  </button>
-                </div>
-              </article>
+      {nodeCount === 0 && (
+        <div className="node-empty">
+          <HugeiconsIcon icon={ServerStack01Icon} className="h-6 w-6 text-ink-4" />
+          <p className="empty-title">{tx('No compute node yet', '还没有算力节点')}</p>
+          <p className="max-w-[440px] text-[14px] leading-snug text-ink-3">
+            {tx(
+              'Attach a local engine, an SSH host or one free cloud GPU. A node becomes a deploy target the moment it is connected.',
+              '接入本机引擎、SSH 机器或任意一个免费云 GPU；连接成功后即可作为部署目标。',
             )}
-
-            {state.release.machines.map((m) => (
-              <article key={m.id} className="node-card">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line/70 bg-surface-2 text-ink-2">
-                      <BrandLogo text={[m.alias, 'nvidia']} fallback={ServerStack01Icon} size={18} scope="provider" />
-                    </span>
-                    <div className="min-w-0">
-                      <h3 className="truncate font-mono text-[13.5px] font-semibold leading-tight text-ink">{m.alias}</h3>
-                      <p className="mt-0.5 truncate text-[12px] text-ink-3">{tx('SSH host', 'SSH 机器')}</p>
-                    </div>
-                  </div>
-                  <span className="chip chip-neutral shrink-0">{tx('Self-hosted', '自有')}</span>
-                </div>
-                <p className="truncate font-mono text-[12px] text-ink-3">
-                  {m.devices.length
-                    ? m.devices
-                        .map((g) => `${g.name} ${Math.round(g.free / 1024)}/${Math.round(g.total / 1024)}G`)
-                        .join(' · ')
-                    : `${tx('Disk free', '磁盘空闲')} ${m.disk_gib}G`}
-                </p>
-                <div className="modal-foot mt-auto border-t border-line/60 pt-2">
-                  <span className="text-[12px] text-ink-4">
-                    {tx(
-                      m.devices.length === 1 ? '1 GPU' : `${m.devices.length} GPUs`,
-                      `${m.devices.length} 块 GPU`,
-                    )}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void removeSsh(m.id, m.alias)}
-                    className="text-[12px] font-medium text-ink-2 transition-colors hover:text-err"
-                  >
-                    {tx('Remove', '移除')}
-                  </button>
-                </div>
-              </article>
-            ))}
-
-            {connectedClouds.map((p) => {
-              const isColabPool = p.id === 'colab-a100';
-              const snap = cloudSnap(p);
-              const loginEntry = LOGIN_LABELS[snap?.login || ''];
-              const runtimeEntry = RUNTIME_LABELS[snap?.runtime || ''];
-              const expired = snap?.login === 'expired';
-              return (
-                <article key={p.id} className="node-card">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line/70 bg-surface-2 text-ink-2">
-                        <BrandLogo text={[p.id, p.name, p.url]} fallback={CloudIcon} size={18} scope="provider" />
-                      </span>
-                      <div className="min-w-0">
-                        <h3
-                          className="truncate text-[13.5px] font-semibold leading-tight text-ink"
-                          title={isColabPool ? tx('Google Colab Multi-Account Pool', 'Google Colab 多账号池') : tProvider(p.id, p.name)}
-                        >
-                          {isColabPool ? tx('Colab Account Pool', 'Colab 多账号池') : tProvider(p.id, p.name)}
-                        </h3>
-                        <p className="mt-0.5 truncate text-[12px] text-ink-3">
-                          {runtimeEntry ? (isZh ? runtimeEntry.zh : runtimeEntry.en) : tx('Cloud GPU', '云 GPU')}
-                        </p>
-                      </div>
-                    </div>
-                    <span className={`chip shrink-0 ${expired ? 'chip-warn' : 'chip-ok'}`}>
-                      {loginEntry ? (isZh ? loginEntry.zh : loginEntry.en) : tx('Connected', '已连接')}
-                    </span>
-                  </div>
-                  <p className="truncate font-mono text-[12px] text-ink-3">
-                    {isColabPool
-                      ? `96G / 15G · ${(snap?.accounts || []).length} ${tx('accounts', '账号')}`
-                      : `${p.vram_gib}G`}
-                  </p>
-                  <div className="modal-foot mt-auto border-t border-line/60 pt-2">
-                    <span className="truncate text-[12px] text-ink-4">{tProviderCost(p.id, p.cost)}</span>
-                    {p.url && (
-                      <button
-                        type="button"
-                        onClick={() => openExternalUrl(p.url)}
-                        className="inline-flex shrink-0 items-center gap-1 text-[12px] font-medium text-ink-2 transition-colors hover:text-ink"
-                      >
-                        {tx('Console', '控制台')}
-                        <HugeiconsIcon icon={ArrowUpRight01Icon} className="h-3 w-3" />
-                      </button>
-                    )}
-                  </div>
-                </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
+          </p>
+          <button
+            type="button"
+            onClick={() => setAddNodeOpen(true)}
+            className="mt-0.5 inline-flex items-center gap-1.5 rounded-lg solid px-3.5 py-2 text-[14px] font-medium transition"
+          >
+            <HugeiconsIcon icon={PlusSignIcon} className="h-4 w-4" />
+            {tx('Add compute node', '添加算力节点')}
+          </button>
+        </div>
+      )}
 
       {/* Section 1: Local & Own SSH Machines */}
       <section className="space-y-2.5">
-        <h2 className="text-[13px] font-medium text-ink-3">
-          {tx('Local & Self-Hosted', '本机与自有机器')}
-        </h2>
-        <div className={`grid grid-cols-1 gap-3 ${state.release.machines.length > 0 ? 'lg:grid-cols-2' : ''}`}>
-          {/* Local GPU Card */}
+        <div className="flex items-center justify-between">
+          <h2 className="text-[13px] font-medium text-ink-3">
+            {tx('Local & Self-Hosted', '本机与自有机器')}
+          </h2>
+          <button
+            type="button"
+            onClick={() => setSshModalOpen(true)}
+            className="inline-flex items-center gap-1 text-[12px] font-medium text-ink-3 transition-colors hover:text-ink"
+          >
+            <HugeiconsIcon icon={PlusSignIcon} className="h-3 w-3" />
+            {tx('Add SSH GPU', '添加自有 SSH 主机')}
+          </button>
+        </div>
+
+        {/* Local GPU: compact single bar on laptops without active local engine/discrete GPU; full card when ready */}
+        {!hasStrongLocalGpu ? (
+          <article className="surface-card flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+              <div className="grid size-7 shrink-0 place-items-center rounded-md border border-line/70 bg-surface-2 text-ink-2">
+                <HugeiconsIcon icon={CpuIcon} className="h-3.5 w-3.5" />
+              </div>
+              <span className="text-[13px] font-semibold text-ink">{tx('Local GPU', '本机 GPU')}</span>
+              {local?.gpus?.length ? (
+                local.gpus.map((g) => (
+                  <span
+                    key={g.uuid}
+                    className="inline-flex items-center gap-1 rounded-md bg-surface-3 px-1.5 py-0.5 text-[11.5px] text-ink-2"
+                  >
+                    <span>{g.name}</span>
+                    {g.total_mib > 0 && (
+                      <span className="font-mono text-ink-3">{Math.round(g.total_mib / 1024)}G</span>
+                    )}
+                  </span>
+                ))
+              ) : (
+                <span className="text-[12px] text-ink-4">{tx('CPU mode', 'CPU 模式')}</span>
+              )}
+              <span className="inline-flex items-center gap-1 text-[11.5px] text-ink-4">
+                <span className={`h-1.5 w-1.5 rounded-full ${local?.ollama?.running ? 'bg-ok' : 'bg-line-2'}`} />
+                Ollama {local?.ollama?.running ? tx('Running', '运行中') : tx('Stopped', '未启动')}
+              </span>
+              <span className="inline-flex items-center gap-1 text-[11.5px] text-ink-4">
+                <span className={`h-1.5 w-1.5 rounded-full ${local?.llama?.running || local?.llama?.binary ? 'bg-ok' : 'bg-line-2'}`} />
+                llama.cpp {local?.llama?.running ? tx('Online', '在线') : local?.llama?.binary ? tx('Ready', '就绪') : tx('Not Set', '未配置')}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setLocalForm(state.local.settings);
+                setLocalModalOpen(true);
+              }}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-2 hover:border-ink hover:text-ink"
+            >
+              <HugeiconsIcon icon={Settings02Icon} className="h-3.5 w-3.5" />
+              {tx('Configure', '配置')}
+            </button>
+          </article>
+        ) : (
           <article className="surface-card p-3.5">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2.5">
                 <div className="grid size-8 shrink-0 place-items-center rounded-lg border border-line/70 bg-surface-2 text-ink">
-                  <HugeiconsIcon icon={CpuIcon} className="h-4 w-4" />
+                  <BrandLogo text={['ollama']} fallback={CpuIcon} size={18} scope="provider" />
                 </div>
                 <div>
                   <div className="flex items-center gap-2">
@@ -1086,59 +1027,64 @@ export function ComputeView({
               </div>
             </div>
           </article>
+        )}
 
-          {/* SSH Machines */}
-          {state.release.machines.map((m) => (
-            <article
-              key={m.id}
-              className="surface-card flex flex-col justify-between p-3.5"
-            >
-              <div>
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <div className="grid size-8 shrink-0 place-items-center rounded-lg border border-line/70 bg-surface-2 text-ink">
-                      <HugeiconsIcon icon={HardDriveIcon} className="h-4 w-4" />
+        {/* Self-Hosted SSH Machines: independent equal-height 2-col grid; single/odd last card spans full width */}
+        {state.release.machines.length > 0 && (
+          <div className="grid grid-cols-1 items-stretch gap-3 md:grid-cols-2">
+            {state.release.machines.map((m, idx) => {
+              const spanFull = idx === state.release.machines.length - 1 && state.release.machines.length % 2 === 1;
+              return (
+                <article
+                  key={m.id}
+                  className={`surface-card flex h-full flex-col gap-2.5 p-3.5 ${spanFull ? 'md:col-span-2' : ''}`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <div className="grid size-8 shrink-0 place-items-center rounded-lg border border-line/70 bg-surface-2 text-ink">
+                        <BrandLogo text={[m.alias, 'nvidia']} fallback={HardDriveIcon} size={18} scope="provider" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <h3 className="truncate font-mono text-[13.5px] font-semibold text-ink">{m.alias}</h3>
+                          <span className="shrink-0 rounded-md bg-surface-3 px-1.5 py-0.5 text-[11.5px] font-medium leading-none text-ink-2">
+                            {tx('Self-Hosted', '自有主机')}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[12px] text-ink-3">
+                          SSH Linux · {tx('Disk free', '磁盘空闲')} <span className="font-mono">{m.disk_gib} GB</span>
+                        </p>
+                      </div>
                     </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h3 className="font-mono text-[13.5px] font-semibold text-ink">{m.alias}</h3>
-                        <span className="rounded-md bg-surface-3 px-1.5 py-0.5 text-[11.5px] font-medium leading-none text-ink-2">
-                          {tx('Self-Hosted', '自有主机')}
+                    <button
+                      type="button"
+                      onClick={() => void removeSsh(m.id, m.alias)}
+                      className="rounded-md p-1.5 text-ink-4 hover:bg-err-soft hover:text-err"
+                      title={tx('Remove host', '移除机器')}
+                    >
+                      <HugeiconsIcon icon={Delete02Icon} className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className={`grid grid-cols-1 gap-1.5 ${spanFull && m.devices.length > 1 ? 'sm:grid-cols-2' : ''}`}>
+                    {m.devices.map((g) => (
+                      <div
+                        key={g.uuid}
+                        className="flex items-center justify-between rounded-md border border-line/80 bg-surface px-2.5 py-1.5 text-[12px]"
+                      >
+                        <span className="truncate font-medium text-ink">
+                          GPU {g.index} · {g.name}
+                        </span>
+                        <span className="shrink-0 font-mono text-[11.5px] text-ink-3 tabular-nums">
+                          {Math.round(g.free / 1024)}/{Math.round(g.total / 1024)} GB
                         </span>
                       </div>
-                      <p className="mt-0.5 text-[12px] text-ink-3">
-                        SSH Linux · {tx('Disk free', '磁盘空闲')} <span className="font-mono">{m.disk_gib} GB</span>
-                      </p>
-                    </div>
+                    ))}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void removeSsh(m.id, m.alias)}
-                    className="rounded-md p-1.5 text-ink-4 hover:bg-err-soft hover:text-err"
-                    title={tx('Remove host', '移除机器')}
-                  >
-                    <HugeiconsIcon icon={Delete02Icon} className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                <div className="mt-2.5 space-y-1">
-                  {m.devices.map((g) => (
-                    <div
-                      key={g.uuid}
-                      className="flex items-center justify-between rounded-md border border-line/80 bg-surface px-2.5 py-1.5 text-[12px]"
-                    >
-                      <span className="font-medium text-ink">
-                        GPU {g.index} · {g.name}
-                      </span>
-                      <span className="font-mono text-[11.5px] text-ink-3">
-                        {Math.round(g.free / 1024)}/{Math.round(g.total / 1024)} GB
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </article>
-          ))}
-        </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* Section 2: Cloud GPU Providers */}
@@ -1160,8 +1106,9 @@ export function ComputeView({
               ? unconfiguredClouds
               : cloudProviders.filter((p) => !starterIds.has(p.id));
           const displayedClouds = showMoreClouds ? [...primaryClouds, ...secondaryClouds] : primaryClouds;
+          const nonColabClouds = displayedClouds.filter((p) => p.id !== 'colab-a100');
           const orderedClouds = [
-            ...displayedClouds.filter((p) => p.id !== 'colab-a100'),
+            ...nonColabClouds,
             ...displayedClouds.filter((p) => p.id === 'colab-a100'),
           ];
           return (
@@ -1191,8 +1138,9 @@ export function ComputeView({
           </div>
         </div>
         <div className="grid grid-cols-1 items-stretch gap-3 md:grid-cols-2">
-          {orderedClouds.map((p) => {
+          {orderedClouds.map((p, idx) => {
             const isColabPool = p.id === 'colab-a100';
+            const spanFull = isColabPool || (idx === nonColabClouds.length - 1 && nonColabClouds.length % 2 === 1);
             const snap = isColabPool ? platforms['colab-a100'] || platforms['colab-t4'] : platforms[p.id];
             const accounts = snap?.accounts || [];
             const anyColabRunning =
@@ -1238,7 +1186,7 @@ export function ComputeView({
             return (
               <article
                 key={p.id}
-                className={`surface-card relative flex h-full flex-col gap-2.5 p-3.5 ${isColabPool ? 'md:col-span-2' : ''}`}
+                className={`surface-card relative flex h-full flex-col gap-2.5 p-3.5 ${spanFull ? 'md:col-span-2' : ''}`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-2.5">
