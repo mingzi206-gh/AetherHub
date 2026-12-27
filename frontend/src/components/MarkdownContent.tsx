@@ -20,7 +20,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     }
   };
   return (
-    <div className="my-2.5 overflow-hidden rounded-xl border border-ink bg-ink text-line">
+    <div className="my-2.5 overflow-hidden rounded-lg border border-ink bg-ink text-line">
       <div className="flex items-center justify-between border-b border-surface/10 bg-ink px-3 py-1.5 text-[14px] text-ink-4">
         <span className="font-mono tracking-wide">{lang || 'code'}</span>
         <button
@@ -329,7 +329,7 @@ export function MarkdownContent({ content, reasoning, streaming }: MarkdownConte
   return (
     <div className="min-w-0 text-[14px] leading-relaxed text-ink [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
       {thought && (
-        <div className="mb-2.5 overflow-hidden rounded-xl border border-line bg-surface-3">
+        <div className="mb-2.5 overflow-hidden rounded-lg border border-line bg-surface-3">
           <button
             type="button"
             onClick={() => setThinkOpen((v) => !v)}

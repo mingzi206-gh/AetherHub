@@ -465,7 +465,7 @@ export function ChatWorkspace({
   if (!activeService && threads.every((t) => t.messages.length === 0)) {
     return (
       <div className="mx-auto flex h-full max-w-[680px] flex-col items-center justify-center text-center">
-        <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl solid">
+        <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-lg solid">
           <HugeiconsIcon icon={ZapIcon} className="h-5 w-5" />
         </div>
         <h2 className="text-[15px] font-semibold text-ink">{tx('No active text model yet', '暂无运行中的文字模型')}</h2>
@@ -491,7 +491,7 @@ export function ChatWorkspace({
   return (
     <div
       className={`flex h-full min-h-0 overflow-hidden bg-surface ${
-        mode === 'workspace' ? 'rounded-2xl border border-line shadow-none' : ''
+        mode === 'workspace' ? 'rounded-lg border border-line shadow-none' : ''
       }`}
     >
       {/* Collapsible Multi-Thread Sidebar (workspace mode, or wide drawer) */}
@@ -793,7 +793,7 @@ export function ChatWorkspace({
           <div className={`mx-auto space-y-5 ${mode === 'workspace' ? 'max-w-[820px]' : 'max-w-[740px]'}`}>
             {messages.length === 0 && (
               <div className="flex flex-col items-center justify-center py-16 text-center">
-                <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-2xl solid">
+                <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-lg solid">
                   <HugeiconsIcon icon={ZapIcon} className="h-4.5 w-4.5" />
                 </div>
                 <p className="text-[14px] font-semibold text-ink">{activeService?.title || tx('Quick Chat', '快速试聊')}</p>
@@ -823,7 +823,7 @@ export function ChatWorkspace({
                       type="button"
                       disabled={!activeService}
                       onClick={() => setInput(prompt)}
-                      className="rounded-xl border border-line bg-surface px-3 py-2 text-left text-[14px] text-ink-2 shadow-none transition-colors hover:border-ink hover:text-ink disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:border-line disabled:hover:text-ink-2"
+                      className="rounded-lg border border-line bg-surface px-3 py-2 text-left text-[14px] text-ink-2 shadow-none transition-colors hover:border-ink hover:text-ink disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:border-line disabled:hover:text-ink-2"
                     >
                       {prompt}
                     </button>
@@ -838,7 +838,7 @@ export function ChatWorkspace({
               return (
                 <div key={idx} className={`group flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}>
                   {m.role === 'user' ? (
-                    <div className="max-w-[82%] space-y-2 rounded-2xl solid px-4 py-2.5 text-[14px] leading-relaxed shadow-none">
+                    <div className="max-w-[82%] space-y-2 rounded-lg solid px-4 py-2.5 text-[14px] leading-relaxed shadow-none">
                       {m.images && m.images.length > 0 && (
                         <div className="flex flex-wrap gap-1.5">
                           {m.images.map((src, i) => (
@@ -854,7 +854,7 @@ export function ChatWorkspace({
                       <div className="whitespace-pre-wrap">{m.content}</div>
                     </div>
                   ) : (
-                    <div className="w-full max-w-full rounded-2xl border border-line bg-surface px-4 py-3.5 shadow-none">
+                    <div className="w-full max-w-full rounded-lg border border-line bg-surface px-4 py-3.5 shadow-none">
                       <MarkdownContent
                         content={m.content}
                         reasoning={m.reasoning}
@@ -903,7 +903,7 @@ export function ChatWorkspace({
             })}
 
             {error && (
-              <div className="rounded-xl border border-err-line bg-err-soft px-3.5 py-2.5 text-[14px] text-err">
+              <div className="rounded-lg border border-err-line bg-err-soft px-3.5 py-2.5 text-[14px] text-err">
                 {error}
               </div>
             )}
@@ -934,7 +934,7 @@ export function ChatWorkspace({
                 ))}
               </div>
             )}
-            <div className="flex items-end gap-2 rounded-2xl border border-line-2 bg-surface-2 px-3.5 py-2.5 transition focus-within:border-ink focus-within:bg-surface">
+            <div className="flex items-end gap-2 rounded-lg border border-line-2 bg-surface-2 px-3.5 py-2.5 transition focus-within:border-ink focus-within:bg-surface">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -950,7 +950,7 @@ export function ChatWorkspace({
                 type="button"
                 disabled={!activeService || streaming || pendingImages.length >= 4}
                 onClick={() => fileInputRef.current?.click()}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-ink-3 transition-colors hover:bg-line/70 hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-ink-3 transition-colors hover:bg-line/70 hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
                 title={activeService ? tx('Attach images (for vision / mmproj models, or paste via Ctrl+V)', '附加图片（支持视觉 / mmproj 模型，也可直接 Ctrl+V 粘贴）') : tx('No active text model', '无运行中的文字模型')}
               >
                 <HugeiconsIcon icon={ImagePlusIcon} className="h-4 w-4" />
@@ -988,7 +988,7 @@ export function ChatWorkspace({
                 <button
                   type="button"
                   onClick={handleStop}
-                  className="flex h-8 shrink-0 items-center gap-1 rounded-xl bg-err px-3 text-[14px] font-medium text-white transition hover:bg-err"
+                  className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-err px-3 text-[14px] font-medium text-white transition hover:bg-err"
                   title={tx('Stop generation', '停止生成')}
                 >
                   <HugeiconsIcon icon={SquareIcon} className="h-3 w-3 fill-current" />
@@ -998,7 +998,7 @@ export function ChatWorkspace({
                 <button
                   type="button"
                   onClick={onOpenDeploy}
-                  className="flex h-8 shrink-0 items-center gap-1 rounded-xl solid px-3 text-[14px] font-medium transition hover:solid"
+                  className="flex h-8 shrink-0 items-center gap-1 rounded-lg solid px-3 text-[14px] font-medium transition hover:solid"
                 >
                   {tx('Deploy', '去部署')}
                 </button>
@@ -1007,7 +1007,7 @@ export function ChatWorkspace({
                   type="button"
                   onClick={() => void handleSend()}
                   disabled={!activeService || (!input.trim() && pendingImages.length === 0)}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl solid transition hover:solid disabled:opacity-35"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg solid transition hover:solid disabled:opacity-35"
                   title={tx('Send (Enter)', '发送（Enter）')}
                 >
                   <HugeiconsIcon icon={SentIcon} className="h-3.5 w-3.5" />

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
-import { ArrowDown01Icon, ArrowLeft01Icon, ArrowRight01Icon, Cancel01Icon, CloudIcon, Copy01Icon, CpuIcon, Delete02Icon, HardDriveIcon, LinkSquare01Icon, PauseIcon, PlayIcon, PlusSignIcon, RefreshIcon, Settings02Icon, SquareLock01Icon, Tick02Icon } from '@hugeicons/core-free-icons';
+import { ArrowDown01Icon, ArrowLeft01Icon, ArrowRight01Icon, ArrowUpRight01Icon, Cancel01Icon, CloudIcon, Copy01Icon, CpuIcon, Delete02Icon, HardDriveIcon, LinkSquare01Icon, PauseIcon, PlayIcon, PlusSignIcon, RefreshIcon, ServerStack01Icon, Settings02Icon, SquareLock01Icon, Tick02Icon } from '@hugeicons/core-free-icons';
 import type { AppState, ColabSettings, LocalRuntimeSettings, PlatformStatus } from '../types';
 import { apiRequest, copyToClipboard, formatRelativeTime, openExternalUrl } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import { BrandLogo } from './BrandLogo';
 
 const DEFAULT_COLAB_FORM: ColabSettings = {
   gpu_order: ['G4', 'A100', 'H100', 'L4'],
@@ -132,6 +133,7 @@ export function ComputeView({
   const [colabAuthBusy, setColabAuthBusy] = useState<'start' | 'complete' | ''>('');
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
   const [showMoreClouds, setShowMoreClouds] = useState(false);
+  const [addNodeOpen, setAddNodeOpen] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -544,6 +546,67 @@ export function ComputeView({
   const cloudProviders = state.catalog.providers.filter((p) => p.id !== 'local-gpu' && p.id !== 'colab-t4');
   const local = state.local;
 
+  // A compute node is a target a deployment can run on right now: the local engine,
+  // one of our own SSH hosts, or a cloud account that is already signed in.
+  const localNodeReady = Boolean(local?.ollama?.running || local?.llama?.running || local?.llama?.binary);
+  const cloudSnap = (p: (typeof cloudProviders)[number]) =>
+    p.id === 'colab-a100' ? platforms['colab-a100'] || platforms['colab-t4'] : platforms[p.id];
+  const cloudConnected = (p: (typeof cloudProviders)[number]) => {
+    const snap = cloudSnap(p);
+    return snap?.login === 'ready' || snap?.login === 'expired';
+  };
+  const connectedClouds = cloudProviders.filter(cloudConnected);
+  const nodeCount = (localNodeReady ? 1 : 0) + state.release.machines.length + connectedClouds.length;
+
+  const cloudNodeAction = (id: string) => {
+    if (id.startsWith('modelscope')) {
+      return () => {
+        setMsTokenText('');
+        setMsTokenModalOpen(true);
+      };
+    }
+    if (id === 'kaggle') return () => void triggerLogin('kaggle');
+    if (id === 'radeon') return () => void startRadeonRccAuth();
+    return () => openColabAuthModal('', false);
+  };
+
+  // Every kind of machine the hub can attach, in the order the picker offers them.
+  const nodeTypes = [
+    {
+      id: 'local',
+      icon: CpuIcon,
+      brands: ['ollama'],
+      connected: localNodeReady,
+      name: tx('Local GPU', '本机 GPU'),
+      cost: tx('Free · this machine', '免费 · 本机'),
+      note: tx('Ollama or llama.cpp served here, with no network hop', '本机直连 Ollama / llama.cpp，无网络跳转'),
+      action: () => {
+        setLocalForm(state.local.settings);
+        setLocalModalOpen(true);
+      },
+    },
+    {
+      id: 'ssh',
+      icon: ServerStack01Icon,
+      brands: ['nvidia'],
+      connected: state.release.machines.length > 0,
+      name: tx('Self-hosted SSH host', '自有 SSH 机器'),
+      cost: tx('Your own hardware', '自有硬件'),
+      note: tx('Any Linux box you already own with an NVIDIA GPU', '任意已有 NVIDIA 显卡的 Linux 机器'),
+      action: () => setSshModalOpen(true),
+    },
+    ...cloudProviders.map((p) => ({
+      id: p.id,
+      icon: CloudIcon,
+      brands: [p.id, p.name, p.url],
+      connected: cloudConnected(p),
+      name: p.id === 'colab-a100' ? tx('Google Colab Pool', 'Google Colab 多账号池') : tProvider(p.id, p.name),
+      cost: tProviderCost(p.id, p.cost),
+      note: tProviderNote(p.id, p.note),
+      action: cloudNodeAction(p.id),
+    })),
+  ];
+
   const togglePause = async () => {
     try {
       const next = !state.status_probes_paused;
@@ -678,17 +741,17 @@ export function ComputeView({
           </button>
           <button
             type="button"
-            onClick={() => setSshModalOpen(true)}
+            onClick={() => setAddNodeOpen(true)}
             className="inline-flex items-center gap-1.5 rounded-lg solid px-3.5 py-2 text-[14px] font-medium transition"
           >
             <HugeiconsIcon icon={PlusSignIcon} className="h-4 w-4" />
-            {tx('Add SSH Host', '添加 SSH 机器')}
+            {tx('Add Compute Node', '添加算力节点')}
           </button>
       </div>
 
       {/* Persistent inline login guide banner when waiting for browser login */}
       {loginGuide && (
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-line-2 bg-surface px-4 py-3 text-[14px] text-ink">
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-line-2 bg-surface px-4 py-3 text-[14px] text-ink">
           <span>{loginGuide}</span>
           <button
             type="button"
@@ -701,14 +764,170 @@ export function ComputeView({
         </div>
       )}
 
+      {/* Compute nodes: the machines a deployment can run on right now */}
+      <section className="space-y-3">
+        <div className="flex items-center gap-2">
+          <h2 className="section-title">{tx('Compute nodes', '算力节点')}</h2>
+          <span className="chip chip-neutral font-mono">{nodeCount}</span>
+        </div>
+
+        {nodeCount === 0 ? (
+          <div className="node-empty">
+            <HugeiconsIcon icon={ServerStack01Icon} className="h-6 w-6 text-ink-4" />
+            <p className="empty-title">{tx('No compute node yet', '还没有算力节点')}</p>
+            <p className="max-w-[440px] text-[14px] leading-snug text-ink-3">
+              {tx(
+                'Attach a local engine, an SSH host or one free cloud GPU. A node becomes a deploy target the moment it is connected.',
+                '接入本机引擎、SSH 机器或任意一个免费云 GPU；连接成功后即可作为部署目标。',
+              )}
+            </p>
+            <button
+              type="button"
+              onClick={() => setAddNodeOpen(true)}
+              className="mt-0.5 inline-flex items-center gap-1.5 rounded-lg solid px-3.5 py-2 text-[14px] font-medium transition"
+            >
+              <HugeiconsIcon icon={PlusSignIcon} className="h-4 w-4" />
+              {tx('Add compute node', '添加算力节点')}
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 lg:grid-cols-3">
+            {localNodeReady && (
+              <article className="node-card">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <BrandLogo text={['ollama']} fallback={CpuIcon} size={20} scope="provider" />
+                    <div className="min-w-0">
+                      <h3 className="truncate text-[14px] font-semibold text-ink">{tx('Local GPU', '本机 GPU')}</h3>
+                      <p className="truncate text-[14px] text-ink-3">Ollama / llama.cpp</p>
+                    </div>
+                  </div>
+                  <span className="chip chip-neutral">{tx('Local', '本机')}</span>
+                </div>
+                <p className="truncate font-mono text-[14px] text-ink-3">
+                  {local?.gpus?.length
+                    ? local.gpus
+                        .map((g) =>
+                          g.unified_memory && g.unified_total_mib
+                            ? `Unified ${Math.round(g.unified_total_mib / 1024)}G`
+                            : `${Math.round(g.total_mib / 1024)}G`,
+                        )
+                        .join(' · ')
+                    : tx('CPU mode', 'CPU 模式')}
+                </p>
+                <div className="modal-foot mt-auto">
+                  <span className="text-[14px] text-ink-4">{tx('Free', '免费')}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocalForm(state.local.settings);
+                      setLocalModalOpen(true);
+                    }}
+                    className="text-[14px] font-medium text-ink-2 transition-colors hover:text-ink"
+                  >
+                    {tx('Configure', '配置')}
+                  </button>
+                </div>
+              </article>
+            )}
+
+            {state.release.machines.map((m) => (
+              <article key={m.id} className="node-card">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <BrandLogo text={[m.alias, 'nvidia']} fallback={ServerStack01Icon} size={20} scope="provider" />
+                    <div className="min-w-0">
+                      <h3 className="truncate font-mono text-[14px] font-semibold text-ink">{m.alias}</h3>
+                      <p className="truncate text-[14px] text-ink-3">{tx('SSH host', 'SSH 机器')}</p>
+                    </div>
+                  </div>
+                  <span className="chip chip-neutral">{tx('Self-hosted', '自有')}</span>
+                </div>
+                <p className="truncate font-mono text-[14px] text-ink-3">
+                  {m.devices.length
+                    ? m.devices
+                        .map((g) => `${g.name} ${Math.round(g.free / 1024)}/${Math.round(g.total / 1024)}G`)
+                        .join(' · ')
+                    : `${tx('Disk free', '磁盘空闲')} ${m.disk_gib}G`}
+                </p>
+                <div className="modal-foot mt-auto">
+                  <span className="text-[14px] text-ink-4">
+                    {tx(
+                      m.devices.length === 1 ? '1 GPU' : `${m.devices.length} GPUs`,
+                      `${m.devices.length} 块 GPU`,
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void removeSsh(m.id, m.alias)}
+                    className="text-[14px] font-medium text-ink-2 transition-colors hover:text-err"
+                  >
+                    {tx('Remove', '移除')}
+                  </button>
+                </div>
+              </article>
+            ))}
+
+            {connectedClouds.map((p) => {
+              const isColabPool = p.id === 'colab-a100';
+              const snap = cloudSnap(p);
+              const loginEntry = LOGIN_LABELS[snap?.login || ''];
+              const runtimeEntry = RUNTIME_LABELS[snap?.runtime || ''];
+              const expired = snap?.login === 'expired';
+              return (
+                <article key={p.id} className="node-card">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <BrandLogo text={[p.id, p.name, p.url]} fallback={CloudIcon} size={20} scope="provider" />
+                      <div className="min-w-0">
+                        <h3
+                          className="truncate text-[14px] font-semibold text-ink"
+                          title={isColabPool ? tx('Google Colab Multi-Account Pool', 'Google Colab 多账号池') : tProvider(p.id, p.name)}
+                        >
+                          {isColabPool ? tx('Colab Account Pool', 'Colab 多账号池') : tProvider(p.id, p.name)}
+                        </h3>
+                        <p className="truncate text-[14px] text-ink-3">
+                          {runtimeEntry ? (isZh ? runtimeEntry.zh : runtimeEntry.en) : tx('Cloud GPU', '云 GPU')}
+                        </p>
+                      </div>
+                    </div>
+                    <span className={`chip ${expired ? 'chip-warn' : 'chip-ok'}`}>
+                      {loginEntry ? (isZh ? loginEntry.zh : loginEntry.en) : tx('Connected', '已连接')}
+                    </span>
+                  </div>
+                  <p className="truncate font-mono text-[14px] text-ink-3">
+                    {isColabPool
+                      ? `96G / 15G · ${(snap?.accounts || []).length} ${tx('accounts', '账号')}`
+                      : `${p.vram_gib}G`}
+                  </p>
+                  <div className="modal-foot mt-auto">
+                    <span className="truncate text-[14px] text-ink-4">{tProviderCost(p.id, p.cost)}</span>
+                    {p.url && (
+                      <button
+                        type="button"
+                        onClick={() => openExternalUrl(p.url)}
+                        className="inline-flex shrink-0 items-center gap-1 text-[14px] font-medium text-ink-2 transition-colors hover:text-ink"
+                      >
+                        {tx('Console', '控制台')}
+                        <HugeiconsIcon icon={ArrowUpRight01Icon} className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       {/* Section 1: Local & Own SSH Machines */}
       <section className="space-y-3">
         <h2 className="text-[14px] font-medium text-ink-3">
           {tx('Local & Self-Hosted', '本机与自有机器')}
         </h2>
-        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+        <div className={`grid grid-cols-1 gap-3.5 ${state.release.machines.length > 0 ? 'lg:grid-cols-2' : ''}`}>
           {/* Local GPU Card */}
-          <article className="rounded-xl border border-line bg-surface p-4">
+          <article className="rounded-lg border border-line bg-surface p-4">
             <div className="flex items-start justify-between gap-2">
               <div className="flex items-center gap-2.5">
                 <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-surface-3 text-ink">
@@ -821,7 +1040,7 @@ export function ComputeView({
           {state.release.machines.map((m) => (
             <article
               key={m.id}
-              className="flex flex-col justify-between rounded-xl border border-line bg-surface p-4"
+              className="flex flex-col justify-between rounded-lg border border-line bg-surface p-4"
             >
               <div>
                 <div className="flex items-start justify-between gap-2">
@@ -964,7 +1183,7 @@ export function ComputeView({
             return (
               <article
                 key={p.id}
-                className="relative flex flex-col justify-between rounded-xl border border-line bg-surface p-4"
+                className="relative flex flex-col justify-between rounded-lg border border-line bg-surface p-4"
               >
                 <div>
                   <div className="flex items-start justify-between gap-2">
@@ -998,13 +1217,14 @@ export function ComputeView({
                           </button>
 
                           {colabPopoverOpen && (
-                            <div className="absolute right-0 top-7 z-40 w-[320px] rounded-xl border border-line-2 bg-surface p-3.5 space-y-3">
+                            <div className="absolute right-0 top-7 z-40 w-[320px] rounded-lg border border-line-2 bg-surface p-3.5 space-y-3">
                               <div className="flex items-center justify-between border-b border-surface-3 pb-2">
                                 <span className="text-[14px] font-semibold text-ink">{tx('Colab Scheduling & Safety', 'Colab 调度与安全阀')}</span>
                                 <button
                                   type="button"
                                   onClick={() => setColabPopoverOpen(false)}
-                                  className="text-ink-4 hover:text-ink"
+                                  className="btn btn-quiet size-7"
+                                  aria-label={tx('Close', '关闭')}
                                 >
                                   <HugeiconsIcon icon={Cancel01Icon} className="h-3.5 w-3.5" />
                                 </button>
@@ -1534,15 +1754,15 @@ export function ComputeView({
       {/* Add / Re-authorize Google Colab Account Modal */}
       {colabAuthOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+          className="modal-scrim"
           onClick={() => setColabAuthOpen(false)}
         >
           <form
             onSubmit={completeColabOAuth}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[460px] rounded-2xl border border-line bg-surface p-6 space-y-4"
+            className="w-full max-w-[460px] modal-panel space-y-4 p-6"
           >
-            <div className="flex items-center justify-between">
+            <div className="modal-head">
               <div className="flex items-center gap-2">
                 <HugeiconsIcon icon={SquareLock01Icon} className="h-4 w-4 text-ink" />
                 <h3 className="text-[15px] font-semibold text-ink">
@@ -1554,7 +1774,8 @@ export function ComputeView({
               <button
                 type="button"
                 onClick={() => setColabAuthOpen(false)}
-                className="text-ink-3 hover:text-ink"
+                className="btn btn-quiet size-8"
+                aria-label={tx('Close', '关闭')}
               >
                 <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
@@ -1595,7 +1816,7 @@ export function ComputeView({
               </div>
 
               {colabAuthUrl && (
-                <div className="space-y-3 rounded-xl border border-line bg-surface-2 p-3.5">
+                <div className="space-y-3 rounded-lg border border-line bg-surface-2 p-3.5">
                   <div className="space-y-1.5">
                     <div className="text-[14px] font-medium text-ink">{tx('Step 1: Approve in your target Google account browser', '第 1 步：在目标 Google 账号浏览器中同意授权')}</div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -1664,20 +1885,83 @@ export function ComputeView({
         </div>
       )}
 
+      {/* Add compute node: pick the kind of machine, then hand over to its own sign-in flow */}
+      {addNodeOpen && (
+        <div className="modal-scrim" onClick={() => setAddNodeOpen(false)}>
+          <div onClick={(e) => e.stopPropagation()} className="modal-panel max-h-[85dvh] w-full max-w-[560px] gap-4 p-6">
+            <div className="modal-head">
+              <div className="space-y-1">
+                <h3 className="modal-title">
+                  <HugeiconsIcon icon={ServerStack01Icon} className="h-4 w-4 text-ink" />
+                  {tx('Add compute node', '添加算力节点')}
+                </h3>
+                <p className="modal-desc">
+                  {tx(
+                    'Pick the kind of machine to attach. Each option continues in its own sign-in or setup step.',
+                    '选择要接入的机器类型，随后进入对应的登录或配置步骤。',
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddNodeOpen(false)}
+                className="text-ink-3 transition-colors hover:text-ink"
+                aria-label={tx('Close', '关闭')}
+              >
+                <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 overflow-y-auto sm:grid-cols-2">
+              {nodeTypes.map((type) => (
+                <button
+                  key={type.id}
+                  type="button"
+                  onClick={() => {
+                    setAddNodeOpen(false);
+                    type.action();
+                  }}
+                  className="node-type-card"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <BrandLogo text={type.brands} fallback={type.icon} size={20} scope="provider" />
+                    <span className="truncate text-[14px] font-semibold text-ink">{type.name}</span>
+                  </div>
+                  <p className="text-[14px] leading-snug text-ink-3">{type.note}</p>
+                  <div className="modal-foot mt-auto">
+                    <span className="truncate text-[14px] text-ink-4">{type.cost}</span>
+                    {type.connected ? (
+                      <span className="chip chip-ok shrink-0">{tx('Connected', '已连接')}</span>
+                    ) : (
+                      <HugeiconsIcon icon={ArrowUpRight01Icon} className="h-3.5 w-3.5 shrink-0 text-ink-4" />
+                    )}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Add SSH Machine Modal */}
       {sshModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+          className="modal-scrim"
           onClick={() => setSshModalOpen(false)}
         >
           <form
             onSubmit={addSshMachine}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[440px] rounded-2xl border border-line bg-surface p-6 space-y-4"
+            className="w-full max-w-[440px] modal-panel space-y-4 p-6"
           >
-            <div className="flex items-center justify-between">
+            <div className="modal-head">
               <h3 className="text-[15px] font-semibold text-ink">{tx('Add Self-Hosted NVIDIA SSH Machine', '添加自有 NVIDIA SSH 机器')}</h3>
-              <button type="button" onClick={() => setSshModalOpen(false)} className="text-ink-3 hover:text-ink">
+              <button
+                type="button"
+                onClick={() => setSshModalOpen(false)}
+                className="btn btn-quiet size-8"
+                aria-label={tx('Close', '关闭')}
+              >
                 <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
             </div>
@@ -1722,17 +2006,22 @@ export function ComputeView({
       {/* Local Runtime Settings Modal */}
       {localModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+          className="modal-scrim"
           onClick={() => setLocalModalOpen(false)}
         >
           <form
             onSubmit={saveLocalSettings}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[460px] rounded-2xl border border-line bg-surface p-6 space-y-4"
+            className="w-full max-w-[460px] modal-panel space-y-4 p-6"
           >
-            <div className="flex items-center justify-between">
+            <div className="modal-head">
               <h3 className="text-[15px] font-semibold text-ink">{tx('Local Inference Engine Settings', '本机推理引擎设置')}</h3>
-              <button type="button" onClick={() => setLocalModalOpen(false)} className="text-ink-3 hover:text-ink">
+              <button
+                type="button"
+                onClick={() => setLocalModalOpen(false)}
+                className="btn btn-quiet size-8"
+                aria-label={tx('Close', '关闭')}
+              >
                 <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
             </div>
@@ -1802,7 +2091,7 @@ export function ComputeView({
       {/* ModelScope Official Access Token Login Modal */}
       {msTokenModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+          className="modal-scrim"
           onClick={() => !msTokenBusy && setMsTokenModalOpen(false)}
         >
           <form
@@ -1827,9 +2116,9 @@ export function ComputeView({
                 setMsTokenBusy(false);
               }
             }}
-            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-line bg-surface p-6"
+            className="w-full max-w-[460px] modal-panel space-y-4 p-6"
           >
-            <div className="flex items-start justify-between gap-2">
+            <div className="modal-head">
               <div className="flex items-center gap-2">
                 <HugeiconsIcon icon={SquareLock01Icon} className="h-4 w-4 text-ink" />
                 <h3 className="text-[15px] font-semibold text-ink">{tx('ModelScope · Official Access Token', '魔搭 ModelScope · 官方 Token 登录')}</h3>
@@ -1838,7 +2127,8 @@ export function ComputeView({
                 type="button"
                 disabled={msTokenBusy}
                 onClick={() => setMsTokenModalOpen(false)}
-                className="text-ink-3 hover:text-ink"
+                className="btn btn-quiet size-8"
+                aria-label={tx('Close', '关闭')}
               >
                 <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
@@ -1849,7 +2139,7 @@ export function ComputeView({
                 '免 F12 抓 Cookie、免滑块验证：使用魔搭官方访问令牌自动换取 Notebook 会话并本地安全保存，会话过期时自动无感续登（同时覆盖 NVIDIA 24G 与 AMD 192G）。',
               )}
             </p>
-            <div className="flex items-center justify-between rounded-xl border border-line bg-surface-2 px-3.5 py-2.5 text-[14px]">
+            <div className="flex items-center justify-between modal-step">
               <span className="text-ink-2">{tx('Step 1: Copy your token from ModelScope', '第 1 步：前往魔搭访问令牌页复制令牌')}</span>
               <button
                 type="button"
@@ -1872,7 +2162,7 @@ export function ComputeView({
                 className="w-full rounded-lg border border-line-2 px-3 py-2 font-mono text-[14px] outline-none focus:border-ink"
               />
             </div>
-            <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="modal-foot">
               <button
                 type="button"
                 disabled={msTokenBusy}
@@ -1909,7 +2199,7 @@ export function ComputeView({
       {/* Headless Linux / Meta Muse Cookie Import Modal */}
       {cookieModalProvider && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[1px]"
+          className="modal-scrim"
           onClick={() => !cookieBusy && setCookieModalProvider(null)}
         >
           <form
@@ -1934,9 +2224,9 @@ export function ComputeView({
                 setCookieBusy(false);
               }
             }}
-            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-line bg-surface p-5"
+            className="modal-panel space-y-4 p-5"
           >
-            <div className="flex items-start justify-between gap-2">
+            <div className="modal-head">
               <div>
                 <h3 className="text-[15px] font-semibold text-ink">
                   {cookieModalProvider === 'modelscope' ? tx('ModelScope', '魔搭 ModelScope') : 'AMD Radeon Cloud'} ·{''}
@@ -1953,7 +2243,8 @@ export function ComputeView({
                 type="button"
                 disabled={cookieBusy}
                 onClick={() => setCookieModalProvider(null)}
-                className="rounded-lg p-1 text-ink-4 hover:bg-surface-3 hover:text-ink"
+                className="btn btn-quiet size-8"
+                aria-label={tx('Close', '关闭')}
               >
                 <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
@@ -2004,7 +2295,7 @@ export function ComputeView({
       {/* AMD Radeon Cloud Official RCC Device-Link Authorization Modal */}
       {rccModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+          className="modal-scrim"
           onClick={() => {
             stopRccPolling();
             setRccModalOpen(false);
@@ -2012,9 +2303,9 @@ export function ComputeView({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-line bg-surface p-6"
+            className="w-full max-w-[460px] modal-panel space-y-4 p-6"
           >
-            <div className="flex items-center justify-between">
+            <div className="modal-head">
               <div className="flex items-center gap-2">
                 <HugeiconsIcon icon={SquareLock01Icon} className="h-4 w-4 text-ink" />
                 <h3 className="text-[15px] font-semibold text-ink">{tx('Radeon Cloud Official Device Link (RCC)', 'Radeon Cloud 官方链接授权 (RCC)')}</h3>
@@ -2037,7 +2328,7 @@ export function ComputeView({
               )}
             </p>
             {rccUrl && (
-              <div className="space-y-2.5 rounded-xl border border-line bg-surface-2 p-3.5">
+              <div className="space-y-2.5 rounded-lg border border-line bg-surface-2 p-3.5">
                 <div className="truncate font-mono text-[14px] text-ink-2" title={rccUrl}>
                   {rccUrl}
                 </div>
@@ -2100,14 +2391,14 @@ export function ComputeView({
       {/* Headless Playwright Remote Browser Login Modal */}
       {rbModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+          className="modal-scrim"
           onClick={() => void closeRemoteBrowserModal(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[460px] space-y-4 rounded-2xl border border-line bg-surface p-6"
+            className="w-full max-w-[460px] modal-panel space-y-4 p-6"
           >
-            <div className="flex items-center justify-between">
+            <div className="modal-head">
               <div className="flex items-center gap-2">
                 <HugeiconsIcon icon={SquareLock01Icon} className="h-4 w-4 text-ink" />
                 <h3 className="text-[15px] font-semibold text-ink">
@@ -2118,7 +2409,8 @@ export function ComputeView({
               <button
                 type="button"
                 onClick={() => void closeRemoteBrowserModal(false)}
-                className="text-ink-3 hover:text-ink"
+                className="btn btn-quiet size-8"
+                aria-label={tx('Close', '关闭')}
               >
                 <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
@@ -2130,7 +2422,7 @@ export function ComputeView({
               )}
             </p>
             {rbUrl && (
-              <div className="space-y-2.5 rounded-xl border border-line bg-surface-2 p-3.5">
+              <div className="space-y-2.5 rounded-lg border border-line bg-surface-2 p-3.5">
                 <div className="truncate font-mono text-[14px] text-ink-2" title={rbUrl}>
                   {rbUrl}
                 </div>
@@ -2187,14 +2479,14 @@ export function ComputeView({
       {/* Cross-Device Encrypted Sync (.ahauth) & 5-Min Pairing Code Modal */}
       {syncModalOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+          className="modal-scrim"
           onClick={() => !syncBusy && setSyncModalOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-[500px] space-y-4 rounded-2xl border border-line bg-surface p-6"
+            className="w-full max-w-[500px] modal-panel space-y-4 p-6"
           >
-            <div className="flex items-center justify-between">
+            <div className="modal-head">
               <div>
                 <h3 className="text-[15px] font-semibold text-ink">
                   {tx('Encrypted Cross-Device Sync (Desktop ⇄ Headless Linux / Meta Muse)', '跨设备加密同步 (桌面端 ⇄ 无头 Linux / Meta Muse)')}
@@ -2210,7 +2502,8 @@ export function ComputeView({
                 type="button"
                 disabled={syncBusy}
                 onClick={() => setSyncModalOpen(false)}
-                className="text-ink-3 hover:text-ink"
+                className="btn btn-quiet size-8"
+                aria-label={tx('Close', '关闭')}
               >
                 <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
               </button>
@@ -2272,7 +2565,7 @@ export function ComputeView({
                   {syncBusy ? tx('Encrypting bundle…', '正在加密打包…') : tx('Generate Encrypted Bundle (.ahauth · 15m TTL)', '生成加密同步包 (.ahauth · 15 分钟有效)')}
                 </button>
                 {syncExported && (
-                  <div className="space-y-2.5 rounded-xl border border-line bg-surface-2 p-3.5 text-[14px]">
+                  <div className="space-y-2.5 rounded-lg border border-line bg-surface-2 p-3.5 text-[14px]">
                     <div className="flex items-center justify-between">
                       <span className="text-ink-3">{tx('One-Time Passcode', '一次性解密口令')}</span>
                       <div className="flex items-center gap-2">

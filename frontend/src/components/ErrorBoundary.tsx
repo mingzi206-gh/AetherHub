@@ -27,8 +27,8 @@ export class ErrorBoundary extends Component<Props, State> {
     if (this.state.error) {
       return (
         <div className="flex h-full items-center justify-center p-8">
-          <div className="max-w-md rounded-2xl border border-line bg-surface p-6 text-center">
-            <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-err-soft text-err">
+          <div className="max-w-md rounded-lg border border-line bg-surface p-6 text-center">
+            <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-lg bg-err-soft text-err">
               <HugeiconsIcon icon={Alert02Icon} className="h-5 w-5" />
             </div>
             <h2 className="text-[15px] font-semibold text-ink">

@@ -6,6 +6,7 @@ import {
   CodeIcon,
   CpuIcon,
   Delete02Icon,
+  EyeIcon,
   FlashIcon,
   FolderOpenIcon,
   Image01Icon,
@@ -20,6 +21,7 @@ import {
 } from '@hugeicons/core-free-icons';
 import type { AppState, HfInspectFile, HfInspectResponse, ModelInfo, WebAppPreset } from '../types';
 import { apiRequest, formatContext } from '../lib/api';
+import { BrandLogo } from './BrandLogo';
 import { localizeModelDesc, localizeTag, txFor, useI18n, type Locale } from '../lib/i18n';
 
 interface ModelsViewProps {
@@ -688,29 +690,29 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
 
     return (
       <article key={fam.key} className="surface-card flex flex-col p-4 transition-colors">
-        <div className="flex items-start gap-3">
-          <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-surface-2 text-ink-2">
-            <HugeiconsIcon icon={cardIcon(fam)} size={20} />
+        <div className="flex items-start gap-3.5">
+          <span className="grid size-11 shrink-0 place-items-center rounded-lg bg-surface-2 text-ink-2">
+            <BrandLogo text={[fam.title, m.id, m.name, m.source]} fallback={cardIcon(fam)} size={24} />
           </span>
           <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <h3 className="truncate text-[15px] font-semibold tracking-tight text-ink" title={tooltipDetail}>
+            <div className="flex min-w-0 items-baseline gap-2">
+              <h3 className="shrink-0 text-[15px] font-semibold tracking-tight text-ink" title={tooltipDetail}>
                 {fam.title}
               </h3>
-              <span className="shrink-0 rounded-lg bg-surface-3 px-1.5 py-0.5 text-[14px] font-medium text-ink-2">
-                {fam.tag}
+              <span className="truncate font-mono text-[14px] text-ink-4" title={m.source}>
+                {m.source}
               </span>
             </div>
-            <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[14px] text-ink-4">
-              <span>{tx(`${m.min_vram_gib}G VRAM`, `${m.min_vram_gib}G 显存`)}</span>
-              <span>{formatContext(m.max_context || m.default_context)}</span>
-              {m.quant && <span>{m.quant}</span>}
-              {m.download_gib ? <span>{m.download_gib} GB</span> : null}
-              {hasVision && (
-                <span className="rounded bg-ok-soft px-1 py-0.5 font-sans font-medium text-ok">
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <span className="rounded-lg bg-surface-3 px-1.5 py-0.5 text-[14px] font-medium text-ink-2">
+                {fam.tag}
+              </span>
+              {hasVision && !fam.tag.includes('看图') && !fam.tag.includes('Vision') ? (
+                <span className="inline-flex items-center gap-1 rounded-lg bg-ok-soft px-1.5 py-0.5 text-[14px] font-medium text-ok">
+                  <HugeiconsIcon icon={EyeIcon} size={14} className="shrink-0" />
                   {tx('Vision', '看图')}
                 </span>
-              )}
+              ) : null}
             </div>
           </div>
           <span className={`shrink-0 rounded-lg px-2 py-0.5 text-[14px] font-medium ${fitBadge.cls}`}>
@@ -718,7 +720,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
           </span>
         </div>
 
-        <p className="mt-4 line-clamp-3 text-[15px] leading-relaxed text-ink-2">
+        <p className="mt-4 line-clamp-2 text-[15px] leading-relaxed text-ink-2">
             {fam.isCustom && m.description?.startsWith('来自')
               ? tx(
                   `Source ${m.source}${m.download_gib ? ` · ${m.download_gib} GB` : ''} · Up to ${formatContext(m.max_context || m.default_context)} ctx`,
@@ -731,7 +733,25 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 )}
         </p>
 
-        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-4">
+        <dl className="mt-4 grid grid-cols-3 gap-x-4 gap-y-3.5 border-t border-line pt-4">
+          {[
+            { label: tx('Params', '参数'), value: m.params ? `${m.params}B` : '—' },
+            { label: tx('VRAM', '显存'), value: `${m.min_vram_gib}G` },
+            { label: tx('Context', '上下文'), value: formatContext(m.max_context || m.default_context) },
+            { label: tx('Quant', '量化'), value: m.quant || '—' },
+            { label: tx('Weights', '权重'), value: m.download_gib ? `${m.download_gib} GB` : '—' },
+            { label: tx('License', '许可'), value: m.license || '—' },
+          ].map((cell) => (
+            <div key={cell.label} className="min-w-0">
+              <dt className="truncate text-[14px] text-ink-4">{cell.label}</dt>
+              <dd className="mt-1 truncate font-mono text-[14px] tabular-nums text-ink-2" title={cell.value}>
+                {cell.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+
+        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3.5">
           {fam.variants.length > 1 ? (
             <div className="flex flex-wrap items-center gap-1.5">
               {fam.variants.map((v) => {
@@ -788,20 +808,19 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
 
     return (
       <article key={fam.key} className="surface-card flex flex-col p-4 transition-colors">
-        <div className="flex items-start gap-3">
-          <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-surface-2 text-ink-2">
-            <HugeiconsIcon icon={Icon} size={20} />
+        <div className="flex items-start gap-3.5">
+          <span className="grid size-11 shrink-0 place-items-center rounded-lg bg-surface-2 text-ink-2">
+            <BrandLogo text={[fam.title, activeVar.id]} fallback={Icon} size={24} />
           </span>
           <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <h3 className="truncate text-[15px] font-semibold tracking-tight text-ink">{fam.title}</h3>
-              <span className="shrink-0 rounded-lg bg-surface-3 px-1.5 py-0.5 text-[14px] font-medium text-ink-2">
+            <div className="flex min-w-0 items-baseline gap-2">
+              <h3 className="shrink-0 text-[15px] font-semibold tracking-tight text-ink">{fam.title}</h3>
+              <span className="truncate font-mono text-[14px] text-ink-4">{activeVar.id}</span>
+            </div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <span className="rounded-lg bg-surface-3 px-1.5 py-0.5 text-[14px] font-medium text-ink-2">
                 {fam.tag}
               </span>
-            </div>
-            <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[14px] text-ink-4">
-              <span>{tx(`${activeVar.minVramGib}G VRAM`, `${activeVar.minVramGib}G 显存`)}</span>
-              <span>{tx(`${fam.variants.length} builds`, `${fam.variants.length} 个版本`)}</span>
             </div>
           </div>
           <span className={`shrink-0 rounded-lg px-2 py-0.5 text-[14px] font-medium ${fitBadge.cls}`}>
@@ -809,11 +828,24 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
           </span>
         </div>
 
-        <p className="mt-4 line-clamp-3 text-[15px] leading-relaxed text-ink-2">
+        <p className="mt-4 line-clamp-2 text-[15px] leading-relaxed text-ink-2">
             {activeVar.description}
         </p>
 
-        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-4">
+        <dl className="mt-4 grid grid-cols-3 gap-x-4 gap-y-3.5 border-t border-line pt-4">
+          {[
+            { label: tx('Min VRAM', '最低显存'), value: `${activeVar.minVramGib}G` },
+            { label: tx('Builds', '可选版本'), value: String(fam.variants.length) },
+            { label: tx('Kind', '类型'), value: fam.kind === 'video' ? tx('Video', '视频') : tx('Image', '图像') },
+          ].map((cell) => (
+            <div key={cell.label} className="min-w-0">
+              <dt className="truncate text-[14px] text-ink-4">{cell.label}</dt>
+              <dd className="mt-1 truncate font-mono text-[14px] tabular-nums text-ink-2">{cell.value}</dd>
+            </div>
+          ))}
+        </dl>
+
+        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3.5">
           {fam.variants.length > 1 ? (
             <div className="flex flex-wrap items-center gap-1.5">
               {fam.variants.map((v) => {
@@ -834,9 +866,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                 );
               })}
             </div>
-          ) : (
-            <span className="font-mono text-[14px] text-ink-3">{tx(`~${activeVar.minVramGib}G VRAM`, `约需 ${activeVar.minVramGib}G 显存`)}</span>
-          )}
+          ) : null}
 
           <button
             type="button"
@@ -1187,7 +1217,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
         </div>
 
         {inspected && (inspected.kind === 'space' || inspected.kind === 'image_model') && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-2 px-4 py-3 text-[14px]">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-surface-2 px-4 py-3 text-[14px]">
             <div className="min-w-0">
               <div className="font-semibold text-ink">
                 {tx(
@@ -1230,7 +1260,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
 
         {inspected &&
           (inspected.kind === 'safetensors' || inspected.kind === 'audio' || inspected.kind === 'video_model') && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-2 px-4 py-3 text-[14px]">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-surface-2 px-4 py-3 text-[14px]">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2 font-semibold text-ink">
                   <span className="rounded solid px-1.5 py-0.5 font-mono text-[14px] font-medium">
@@ -1286,7 +1316,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
           inspected.kind !== 'audio' &&
           inspected.kind !== 'video_model' &&
           Array.isArray(inspected.files) && (
-            <div className="overflow-hidden rounded-xl border border-line">
+            <div className="overflow-hidden rounded-lg border border-line">
               {inspected.resolved_from && (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ok-line bg-ok-soft/70 px-3.5 py-2 text-[14px] text-ok">
                   <span>
@@ -1458,7 +1488,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
             {visibleOllamaModels.map((m) => (
               <article
                 key={`ollama:${m.name}`}
-                className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface p-4 transition-colors hover:border-line-2"
+                className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface p-4 transition-colors hover:border-line-2"
               >
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -1488,7 +1518,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
       )}
 
       {isEmpty && (
-        <div className="rounded-xl border border-line bg-surface px-6 py-12 text-center">
+        <div className="rounded-lg border border-line bg-surface px-6 py-12 text-center">
           {tab === 'mine' && !q ? (
             <div className="mx-auto max-w-md space-y-2.5">
               <div className="text-[14px] font-semibold text-ink">{tx('No imported or saved models yet', '还没有导入或收藏模型')}</div>

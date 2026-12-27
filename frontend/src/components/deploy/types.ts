@@ -46,6 +46,7 @@ export interface DeployWorkspaceProps {
   onBack: () => void;
   onOpenCompute: () => void;
   onRefreshState: () => Promise<void>;
+  onStepChange?: (step: number) => void;
   onSubmitted: () => void;
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
