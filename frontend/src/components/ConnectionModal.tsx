@@ -31,8 +31,8 @@ const DEFAULT_GW_SETTINGS: GatewaySettings = {
   fallback_enabled: false,
   fallback_main: '',
   fallback_fast: '',
-  context_guard_mode: 'safe',
-  compact_tools_on_pressure: true,
+  context_guard_mode: 'clamp_only',
+  compact_tools_on_pressure: false,
   loop_guard_enabled: true,
 };
 
@@ -830,7 +830,7 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                               {gwSettings.context_guard_mode === 'safe'
                                 ? tx('Guard On', '防爆开')
                                 : gwSettings.context_guard_mode === 'clamp_only'
-                                  ? tx('Clamp Only', '仅限流')
+                                  ? tx('Clamp Only', '仅钳位')
                                   : tx('Off', '已关闭')}
                             </span>
                           </span>
@@ -929,8 +929,8 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                               </div>
                               <p className="text-[14px] leading-relaxed text-ink-3">
                                 {tx(
-                                  'Clamps excessive max_tokens and batch-prunes old reasoning & large tool outputs past 85% context (preserving active tool pairs and KV cache).',
-                                  '自动钳位过高 max_tokens；超 85% 窗口时批量清理旧思考与历史大工具输出（成对保工具链、保 KV 缓存）。',
+                                  'Clamp Only (default) caps excessive max_tokens without mutating history so client /compact works reliably; Standard also batch-prunes old turns past 85% while preserving tool pairs and KV cache.',
+                                  '默认「仅钳位」只限制过高 max_tokens、不改写会话历史以兼容客户端原生 /compact；「标准防爆」在超 85% 窗口时额外批量清理历史轮次（成对保工具链、保 KV 缓存）。',
                                 )}
                               </p>
                             </div>
@@ -948,18 +948,6 @@ print(len(img.data[0].b64_json), img.data[0].revised_prompt)`;
                                     className="rounded border-line-2 accent-ink"
                                   />
                                   {tx('Repetition Loop Breaker', '复读死循环熔断')}
-                                </label>
-                                <label className="inline-flex cursor-pointer items-center gap-1.5">
-                                  <input
-                                    type="checkbox"
-                                    checked={gwSettings.compact_tools_on_pressure}
-                                    disabled={savingSettings}
-                                    onChange={(e) =>
-                                      void saveGatewaySettings({ compact_tools_on_pressure: e.target.checked })
-                                    }
-                                    className="rounded border-line-2 accent-ink"
-                                  />
-                                  {tx('Compact Tool Schemas Under Pressure', '超压精简工具描述')}
                                 </label>
                               </div>
 

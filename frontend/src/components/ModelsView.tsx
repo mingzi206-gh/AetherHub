@@ -689,71 +689,69 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
       .join('·');
 
     return (
-      <article key={fam.key} className="surface-card flex flex-col p-4 transition-colors">
-        <div className="flex items-start gap-3.5">
-          <span className="grid size-11 shrink-0 place-items-center rounded-lg bg-surface-2 text-ink-2">
-            <BrandLogo text={[fam.title, m.id, m.name, m.source]} fallback={cardIcon(fam)} size={24} />
+      <article key={fam.key} className="surface-card flex flex-col gap-2.5 px-3.5 py-3 transition-colors">
+        <div className="flex items-start gap-2.5">
+          <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-line/70 bg-surface-2 text-ink-2">
+            <BrandLogo text={[fam.title, m.id, m.name, m.source]} fallback={cardIcon(fam)} size={20} />
           </span>
           <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-baseline gap-2">
-              <h3 className="shrink-0 text-[15px] font-semibold tracking-tight text-ink" title={tooltipDetail}>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h3 className="truncate text-[14px] font-semibold leading-tight tracking-tight text-ink" title={tooltipDetail}>
                 {fam.title}
               </h3>
-              <span className="truncate font-mono text-[14px] text-ink-4" title={m.source}>
-                {m.source}
-              </span>
-            </div>
-            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-              <span className="rounded-lg bg-surface-3 px-1.5 py-0.5 text-[14px] font-medium text-ink-2">
+              <span className="shrink-0 rounded-md bg-surface-3 px-1.5 py-0.5 text-[11.5px] font-medium leading-none text-ink-2">
                 {fam.tag}
               </span>
               {hasVision && !fam.tag.includes('看图') && !fam.tag.includes('Vision') ? (
-                <span className="inline-flex items-center gap-1 rounded-lg bg-ok-soft px-1.5 py-0.5 text-[14px] font-medium text-ok">
-                  <HugeiconsIcon icon={EyeIcon} size={14} className="shrink-0" />
+                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-ok-soft px-1.5 py-0.5 text-[11.5px] font-medium leading-none text-ok">
+                  <HugeiconsIcon icon={EyeIcon} size={11} className="shrink-0" />
                   {tx('Vision', '看图')}
                 </span>
               ) : null}
             </div>
+            <p className="mt-0.5 truncate font-mono text-[11.5px] leading-snug text-ink-4" title={m.source}>
+              {m.source}
+            </p>
           </div>
-          <span className={`shrink-0 rounded-lg px-2 py-0.5 text-[14px] font-medium ${fitBadge.cls}`}>
+          <span className={`shrink-0 rounded-md px-2 py-0.5 text-[11.5px] font-medium leading-snug ${fitBadge.cls}`}>
             {fitBadge.text}
           </span>
         </div>
 
-        <p className="mt-4 line-clamp-2 text-[15px] leading-relaxed text-ink-2">
-            {fam.isCustom && m.description?.startsWith('来自')
-              ? tx(
-                  `Source ${m.source}${m.download_gib ? ` · ${m.download_gib} GB` : ''} · Up to ${formatContext(m.max_context || m.default_context)} ctx`,
-                  `来源 ${m.source}${m.download_gib ? ` · 权重 ${m.download_gib} GB` : ''} · 最高 ${formatContext(m.max_context || m.default_context)} 上下文`,
-                )
-              : localizedDesc ||
-                tx(
-                  `Requires ~${m.min_vram_gib}G VRAM; supports up to ${formatContext(m.max_context || m.default_context)} context.`,
-                  `约需 ${m.min_vram_gib}G 显存，支持最高 ${formatContext(m.max_context || m.default_context)} 上下文。`,
-                )}
+        <p className="line-clamp-2 text-[12.5px] leading-[1.45] text-ink-2">
+          {fam.isCustom && m.description?.startsWith('来自')
+            ? tx(
+                `Source ${m.source}${m.download_gib ? ` · ${m.download_gib} GB` : ''} · Up to ${formatContext(m.max_context || m.default_context)} ctx`,
+                `来源 ${m.source}${m.download_gib ? ` · 权重 ${m.download_gib} GB` : ''} · 最高 ${formatContext(m.max_context || m.default_context)} 上下文`,
+              )
+            : localizedDesc ||
+              tx(
+                `Requires ~${m.min_vram_gib}G VRAM; supports up to ${formatContext(m.max_context || m.default_context)} context.`,
+                `约需 ${m.min_vram_gib}G 显存，支持最高 ${formatContext(m.max_context || m.default_context)} 上下文。`,
+              )}
         </p>
 
-        <dl className="mt-4 grid grid-cols-3 gap-x-4 gap-y-3.5 border-t border-line pt-4">
+        <dl className="grid grid-cols-3 gap-x-3 gap-y-1 rounded-md border border-line/70 bg-surface px-2.5 py-1.5">
           {[
             { label: tx('Params', '参数'), value: m.params ? `${m.params}B` : '—' },
             { label: tx('VRAM', '显存'), value: `${m.min_vram_gib}G` },
-            { label: tx('Context', '上下文'), value: formatContext(m.max_context || m.default_context) },
+            { label: tx('Ctx', '上下文'), value: formatContext(m.max_context || m.default_context) },
             { label: tx('Quant', '量化'), value: m.quant || '—' },
-            { label: tx('Weights', '权重'), value: m.download_gib ? `${m.download_gib} GB` : '—' },
+            { label: tx('Size', '权重'), value: m.download_gib ? `${m.download_gib} GB` : '—' },
             { label: tx('License', '许可'), value: m.license || '—' },
           ].map((cell) => (
-            <div key={cell.label} className="min-w-0">
-              <dt className="truncate text-[14px] text-ink-4">{cell.label}</dt>
-              <dd className="mt-1 truncate font-mono text-[14px] tabular-nums text-ink-2" title={cell.value}>
+            <div key={cell.label} className="flex min-w-0 items-baseline gap-1.5 text-[11.5px] leading-[1.45]">
+              <dt className="shrink-0 text-ink-3">{cell.label}</dt>
+              <dd className="min-w-0 truncate font-mono font-medium tabular-nums text-ink" title={cell.value}>
                 {cell.value}
               </dd>
             </div>
           ))}
         </dl>
 
-        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3.5">
+        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line/80 pt-2.5">
           {fam.variants.length > 1 ? (
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1">
               {fam.variants.map((v) => {
                 const isSelected = v.id === activeVar.id;
                 return (
@@ -761,7 +759,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                     key={v.id}
                     type="button"
                     onClick={() => setSelectedVariants((prev) => ({ ...prev, [fam.key]: v.id }))}
-                    className={`rounded-lg px-2.5 py-1 text-[14px] transition-colors ${
+                    className={`rounded-md px-2 py-0.5 text-[12px] transition-colors ${
                       isSelected
                         ? 'bg-surface-3 font-medium text-ink'
                         : 'text-ink-3 hover:bg-surface-2 hover:text-ink'
@@ -775,12 +773,12 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
             </div>
           ) : null}
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
             {fam.isCustom && (
               <button
                 type="button"
                 onClick={() => void deleteCustom(m.id, m.name)}
-                className="rounded-lg p-1.5 text-ink-4 transition-colors hover:bg-err-soft hover:text-err"
+                className="rounded-md p-1 text-ink-4 transition-colors hover:bg-err-soft hover:text-err"
                 title={tx('Remove saved model', '移除收藏')}
               >
                 <HugeiconsIcon icon={Delete02Icon} className="h-3.5 w-3.5" />
@@ -789,7 +787,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
             <button
               type="button"
               onClick={() => onDeployModel(m.id)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-line-2 bg-surface px-3.5 py-2 text-[14px] font-medium text-ink transition-colors hover:border-ink hover:bg-surface-2"
+              className="inline-flex items-center gap-1 rounded-md border border-line-2 bg-surface px-2.5 py-1 text-[12.5px] font-medium text-ink transition-colors hover:border-ink hover:bg-surface-2"
             >
               <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />
               {tx('Deploy', '部署')}
@@ -807,47 +805,45 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
     const Icon = fam.kind === 'video' ? Video01Icon : Image01Icon;
 
     return (
-      <article key={fam.key} className="surface-card flex flex-col p-4 transition-colors">
-        <div className="flex items-start gap-3.5">
-          <span className="grid size-11 shrink-0 place-items-center rounded-lg bg-surface-2 text-ink-2">
-            <BrandLogo text={[fam.title, activeVar.id]} fallback={Icon} size={24} />
+      <article key={fam.key} className="surface-card flex flex-col gap-2.5 px-3.5 py-3 transition-colors">
+        <div className="flex items-start gap-2.5">
+          <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-line/70 bg-surface-2 text-ink-2">
+            <BrandLogo text={[fam.title, activeVar.id]} fallback={Icon} size={20} />
           </span>
           <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-baseline gap-2">
-              <h3 className="shrink-0 text-[15px] font-semibold tracking-tight text-ink">{fam.title}</h3>
-              <span className="truncate font-mono text-[14px] text-ink-4">{activeVar.id}</span>
-            </div>
-            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-              <span className="rounded-lg bg-surface-3 px-1.5 py-0.5 text-[14px] font-medium text-ink-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h3 className="truncate text-[14px] font-semibold leading-tight tracking-tight text-ink">{fam.title}</h3>
+              <span className="shrink-0 rounded-md bg-surface-3 px-1.5 py-0.5 text-[11.5px] font-medium leading-none text-ink-2">
                 {fam.tag}
               </span>
             </div>
+            <p className="mt-0.5 truncate font-mono text-[11.5px] leading-snug text-ink-4">{activeVar.id}</p>
           </div>
-          <span className={`shrink-0 rounded-lg px-2 py-0.5 text-[14px] font-medium ${fitBadge.cls}`}>
+          <span className={`shrink-0 rounded-md px-2 py-0.5 text-[11.5px] font-medium leading-snug ${fitBadge.cls}`}>
             {fitBadge.text}
           </span>
         </div>
 
-        <p className="mt-4 line-clamp-2 text-[15px] leading-relaxed text-ink-2">
-            {activeVar.description}
+        <p className="line-clamp-2 text-[12.5px] leading-[1.45] text-ink-2">
+          {activeVar.description}
         </p>
 
-        <dl className="mt-4 grid grid-cols-3 gap-x-4 gap-y-3.5 border-t border-line pt-4">
+        <dl className="grid grid-cols-3 gap-x-3 gap-y-1 rounded-md border border-line/70 bg-surface px-2.5 py-1.5">
           {[
-            { label: tx('Min VRAM', '最低显存'), value: `${activeVar.minVramGib}G` },
-            { label: tx('Builds', '可选版本'), value: String(fam.variants.length) },
+            { label: tx('VRAM', '显存'), value: `${activeVar.minVramGib}G` },
+            { label: tx('Builds', '版本'), value: String(fam.variants.length) },
             { label: tx('Kind', '类型'), value: fam.kind === 'video' ? tx('Video', '视频') : tx('Image', '图像') },
           ].map((cell) => (
-            <div key={cell.label} className="min-w-0">
-              <dt className="truncate text-[14px] text-ink-4">{cell.label}</dt>
-              <dd className="mt-1 truncate font-mono text-[14px] tabular-nums text-ink-2">{cell.value}</dd>
+            <div key={cell.label} className="flex min-w-0 items-baseline gap-1.5 text-[11.5px] leading-[1.45]">
+              <dt className="shrink-0 text-ink-3">{cell.label}</dt>
+              <dd className="min-w-0 truncate font-mono font-medium tabular-nums text-ink">{cell.value}</dd>
             </div>
           ))}
         </dl>
 
-        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3.5">
+        <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line/80 pt-2.5">
           {fam.variants.length > 1 ? (
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1">
               {fam.variants.map((v) => {
                 const isSelected = v.id === activeVar.id;
                 return (
@@ -855,7 +851,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
                     key={v.id}
                     type="button"
                     onClick={() => setSelectedVariants((prev) => ({ ...prev, [fam.key]: v.id }))}
-                    className={`rounded-lg px-2.5 py-1 text-[14px] transition-colors ${
+                    className={`rounded-md px-2 py-0.5 text-[12px] transition-colors ${
                       isSelected
                         ? 'bg-surface-3 font-medium text-ink'
                         : 'text-ink-3 hover:bg-surface-2 hover:text-ink'
@@ -871,7 +867,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
           <button
             type="button"
             onClick={() => onDeployModel(activeVar.id)}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink transition-colors hover:border-ink hover:bg-surface-2"
+            className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-md border border-line-2 bg-surface px-2.5 py-1 text-[12.5px] font-medium text-ink transition-colors hover:border-ink hover:bg-surface-2"
           >
             <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />
             {tx('Deploy', '部署')}
@@ -887,7 +883,7 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
     visibleOllamaModels.length === 0;
 
   return (
-    <div className="mx-auto max-w-[1060px] space-y-5">
+    <div className="mx-auto max-w-[1060px] space-y-4">
       {/* Unified Omnibar + Intent Tabs */}
       <section className="space-y-3">
         <form
@@ -1454,59 +1450,64 @@ export function ModelsView({ state, onRefresh, onDeployModel, onOpenLinkDeploy, 
 
       {/* Two-Column Family-Grouped Catalog */}
       {visibleLanguageFamilies.length > 0 && (
-        <section className="space-y-2.5">
+        <section className="space-y-2">
           {tab === 'all' && (
-            <h2 className="px-0.5 text-[14px] font-semibold text-ink-4">
+            <h2 className="px-0.5 text-[13px] font-semibold text-ink-3">
               {tx('Chat & Multimodal', '对话与多模态')}
             </h2>
           )}
-          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {visibleLanguageFamilies.map(renderLanguageCard)}
           </div>
         </section>
       )}
 
       {visibleVisualFamilies.length > 0 && (
-        <section className="space-y-2.5">
+        <section className="space-y-2">
           {tab === 'all' && (
-            <h2 className="px-0.5 text-[14px] font-semibold text-ink-4">
+            <h2 className="px-0.5 text-[13px] font-semibold text-ink-3">
               {tx('Image & Video', '图像与视频创作')}
             </h2>
           )}
-          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {visibleVisualFamilies.map(renderVisualCard)}
           </div>
         </section>
       )}
 
       {visibleOllamaModels.length > 0 && (
-        <section className="space-y-2.5">
-          <h2 className="px-0.5 text-[14px] font-semibold text-ink-4">
+        <section className="space-y-2">
+          <h2 className="px-0.5 text-[13px] font-semibold text-ink-3">
             {tx(`Local Ollama (${visibleOllamaModels.length})`, `本机 Ollama (${visibleOllamaModels.length})`)}
           </h2>
-          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {visibleOllamaModels.map((m) => (
               <article
                 key={`ollama:${m.name}`}
-                className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface p-4 transition-colors hover:border-line-2"
+                className="surface-card flex items-center justify-between gap-3 px-3.5 py-3 transition-colors"
               >
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <h3 className="truncate font-mono text-[14px] font-semibold text-ink">{m.name}</h3>
-                    <span className="rounded-lg bg-ok-soft px-1.5 py-0.5 text-[14px] font-medium text-ok">
-                      {tx('Local Ollama', '本机 Ollama')}
-                    </span>
-                  </div>
-                  <div className="mt-1.5 flex items-center gap-2 font-mono text-[14px] text-ink-3">
-                    {m.size_gib && <span>{m.size_gib} GB</span>}
-                    {m.parameter_size && <span>· {m.parameter_size}</span>}
-                    {m.quantization && <span>· {m.quantization}</span>}
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line/70 bg-surface-2 text-ink-2">
+                    <BrandLogo text={[m.name, 'ollama']} fallback={CpuIcon} size={18} />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <h3 className="truncate font-mono text-[13.5px] font-semibold text-ink">{m.name}</h3>
+                      <span className="rounded-md bg-ok-soft px-1.5 py-0.5 text-[11.5px] font-medium leading-none text-ok">
+                        {tx('Local Ollama', '本机 Ollama')}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 flex items-center gap-2 font-mono text-[11.5px] text-ink-3">
+                      {m.size_gib && <span>{m.size_gib} GB</span>}
+                      {m.parameter_size && <span>· {m.parameter_size}</span>}
+                      {m.quantization && <span>· {m.quantization}</span>}
+                    </div>
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => onDeployModel(`ollama:${m.name}`)}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line-2 bg-surface px-3 py-1.5 text-[14px] font-medium text-ink transition-colors hover:border-ink hover:bg-surface-2"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line-2 bg-surface px-2.5 py-1 text-[12.5px] font-medium text-ink transition-colors hover:border-ink hover:bg-surface-2"
                 >
                   <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />
                   {tx('Deploy', '部署')}

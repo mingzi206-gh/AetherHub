@@ -14,9 +14,24 @@ const logoUrlBySlug = new Map(
   Object.entries(LOGO_URLS).map(([path, url]) => [path.replace(/^.*\/([^/]+)\.svg$/, '$1'), url]),
 );
 
+const svgMaskUri = (svg: string) => `data:image/svg+xml,${encodeURIComponent(svg)}`;
+
+// Square-proportioned mask overrides for cloud brands whose vendored SVG is a wide horizontal
+// wordmark (which shrinks to hairline height inside an 18–24px icon box).
+const COMPACT_ICON_MASK_URLS: Record<string, string> = {
+  // AMD official square corner-arrow emblem (1:1 aspect ratio)
+  amd: svgMaskUri(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M2 2h20v20l-5.5-5.5v-9h-9L2 2zM7.5 8.6L2 14.1V22h7.9l5.5-5.5H7.5V8.6z"/></svg>',
+  ),
+  // Kaggle official "k" monogram extracted from kaggle.svg and centered in a 1:1 viewBox
+  kaggle: svgMaskUri(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2.09 6.83 8 8"><path fill="#000" d="M.1025 7.3475c-.0681 0-.1022.0341-.1022.102v6.752c0 .0681.034.1022.1022.1022h.7049c.068 0 .1022-.034.1022-.1023v-1.481l.4187-.3985 1.5016 1.91c.041.0477.0884.0716.143.0716h.9091c.0476 0 .0748-.0135.0817-.0407.0135-.041.0066-.075-.0206-.1023l-1.9816-2.4618 1.9002-1.8384c.0204-.0205.0237-.051.01-.092-.0137-.0339-.0408-.051-.0816-.051h-.9398c-.0477 0-.0953.024-.143.0716L.9096 11.607V7.4496c0-.0679-.0342-.102-.1022-.102z"/></svg>',
+  ),
+};
+
 /** Bundled URL for a resolved mark, or null when the slug has no bundled file. */
 export function brandLogoUrl(slug: string): string | null {
-  return logoUrlBySlug.get(slug) ?? null;
+  return COMPACT_ICON_MASK_URLS[slug] ?? logoUrlBySlug.get(slug) ?? null;
 }
 
 // Model vendors: whose weights these are, never the hardware they happen to run on.
@@ -31,7 +46,7 @@ const VENDOR_RULES: Array<[RegExp, string]> = [
   [/gemma|paligemma|medgemma|\bgemini\b/i, 'google'],
   [/deepmind|\bimagen\b|\bveo\b/i, 'deepmind'],
   [/\bern[ei]e|baidu/i, 'baidu'],
-  [/hunyuan|doubao|seed-oss|bytedance|tencent/i, 'bytedance'],
+  [/doubao|seed-oss|bytedance/i, 'bytedance'],
   [/minimax|abab/i, 'minimax'],
   [/sonar|perplexity/i, 'perplexity'],
   [/nemotron|nvidia/i, 'nvidia'],

@@ -106,14 +106,19 @@
   --color-rail-active: #2a2a2a;
   --color-rail-active-line: transparent;
 
-  /* Vendor logos: only the brands that would disappear on the dark canvas move. */
-  --logo-anthropic: #6a6a6a;
-  --logo-apple: #b4b4b4;
+  /* Vendor logos: lift monochrome and low-luminance marks so they stay crisp on dark cards. */
+  --logo-amd: #ff474f;
+  --logo-anthropic: #d4d4d8;
+  --logo-apple: #e4e4e7;
   --logo-baidu: #747aeb;
-  --logo-elevenlabs: #595959;
-  --logo-moonshotai: #595959;
-  --logo-ollama: #595959;
-  --logo-zdotai: #767676;
+  --logo-elevenlabs: #d4d4d8;
+  --logo-googlecolab: #ffb519;
+  --logo-huggingface: #f5c518;
+  --logo-kaggle: #38c6ff;
+  --logo-modelscope: #8b7bff;
+  --logo-moonshotai: #d4d4d8;
+  --logo-ollama: #e4e4e7;
+  --logo-zdotai: #c4c4cc;
 }
 
 /* Vendor logos (public/logos/*.svg): the brand colour each model mark is masked
@@ -132,9 +137,9 @@
   --logo-elevenlabs: #000000;
   --logo-flux: #5468ff;
   --logo-google: #4285f4;
-  --logo-googlecolab: #f9ab00;
+  --logo-googlecolab: #e08600;
   --logo-huggingface: #b08f00;
-  --logo-kaggle: #20beff;
+  --logo-kaggle: #149ee0;
   --logo-meta: #0467df;
   --logo-minimax: #e73562;
   --logo-mistralai: #fa520f;
@@ -406,11 +411,11 @@
   /* A node card is the same double frame as every surface: brand mark and name on
      top, the machine facts under it, one quiet action on the bottom row. */
   .node-card {
-    @apply surface-card flex flex-col gap-2.5 p-4;
+    @apply surface-card flex flex-col gap-2 p-3.5;
   }
 
   .node-type-card {
-    @apply surface-card flex w-full flex-col gap-2 rounded-lg p-3.5 text-left transition-colors;
+    @apply surface-card flex w-full flex-col gap-1.5 rounded-lg p-3 text-left transition-colors;
   }
 
   .node-type-card:hover {
