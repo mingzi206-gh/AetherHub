@@ -288,6 +288,35 @@ def _download_space_archive_locally(space_id, http_client=None, max_file_bytes=2
             client.close()
 
 
+def safe_extract_tar_gz(archive_path, target_dir):
+    """Safely extract a .tar.gz archive using filter='data' with strict member validation.
+
+    Rejects symlinks, hardlinks, device/FIFO entries, absolute paths, and path-traversal/prefix escapes
+    before extraction; falls back to validated member-list extraction on Python < 3.12 without `filter`.
+    """
+    target = Path(target_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    resolved_target = target.resolve()
+    with tarfile.open(archive_path, 'r:gz') as tar:
+        members = tar.getmembers()
+        for member in members:
+            if member.issym() or member.islnk() or member.isdev():
+                raise RuntimeError('Unsafe tar link/device member: ' + member.name)
+            if member.name.startswith(('/', '\\')) or Path(member.name).is_absolute():
+                raise RuntimeError('Unsafe absolute tar path: ' + member.name)
+            dest = (resolved_target / member.name).resolve()
+            try:
+                inside = dest.is_relative_to(resolved_target)
+            except AttributeError:
+                inside = (dest == resolved_target or resolved_target in dest.parents)
+            if not inside:
+                raise RuntimeError('Unsafe tar path: ' + member.name)
+        try:
+            tar.extractall(resolved_target, filter='data')
+        except TypeError:
+            tar.extractall(resolved_target, members=members)
+
+
 def stage_space_repo(gateway, space_id, remote_subdir, emit, *, mirror='auto', http_client=None):
     """Clone a Space directly on Radeon with mirror failover, falling back to local tar.gz upload."""
     remotes = (
@@ -337,12 +366,25 @@ target = pathlib.Path(TARGET)
 if target.exists():
     shutil.rmtree(target, ignore_errors=True)
 target.mkdir(parents=True, exist_ok=True)
+resolved_target = target.resolve()
 with tarfile.open(ARCHIVE, 'r:gz') as tar:
-    for member in tar.getmembers():
-        dest = (target / member.name).resolve()
-        if not str(dest).startswith(str(target.resolve())):
+    members = tar.getmembers()
+    for member in members:
+        if member.issym() or member.islnk() or member.isdev():
+            raise RuntimeError('Unsafe tar link/device member: ' + member.name)
+        if member.name.startswith(('/', '\\')) or pathlib.Path(member.name).is_absolute():
+            raise RuntimeError('Unsafe absolute tar path: ' + member.name)
+        dest = (resolved_target / member.name).resolve()
+        try:
+            inside = dest.is_relative_to(resolved_target)
+        except AttributeError:
+            inside = (dest == resolved_target or resolved_target in dest.parents)
+        if not inside:
             raise RuntimeError('Unsafe tar path: ' + member.name)
-    tar.extractall(target)
+    try:
+        tar.extractall(resolved_target, filter='data')
+    except TypeError:
+        tar.extractall(resolved_target, members=members)
 pathlib.Path(ARCHIVE).unlink(missing_ok=True)
 result = {'staged': True, 'method': 'local_tar_upload'}
 """

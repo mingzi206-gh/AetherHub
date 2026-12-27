@@ -12,12 +12,15 @@ ROOT = Path(__file__).resolve().parent.parent
 MODELSCOPE_LOGIN_API = 'https://www.modelscope.cn/api/v1/login'
 
 
-def load_image_core(config):
+def load_image_core(config=None):
     name = '_workbench_image_recovery'
     if name not in sys.modules:
-        candidate = Path(config['image_root']) / 'recovery_core.py' if config.get('image_root') else None
-        if not candidate or not candidate.is_file():
-            candidate = aetherhub_paths.asset_path('recipes', 'modelscope', 'recovery_core.py', code_root=ROOT)
+        packaged = aetherhub_paths.asset_path('recipes', 'modelscope', 'recovery_core.py', code_root=ROOT)
+        if packaged.is_file():
+            candidate = packaged
+        else:
+            image_root = (config or {}).get('image_root')
+            candidate = Path(image_root) / 'recovery_core.py' if image_root else packaged
         spec = importlib.util.spec_from_file_location(name, candidate)
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module

@@ -87,7 +87,11 @@ class ContextGuardUnitTests(unittest.TestCase):
             ],
             'max_tokens': 4096,
         }
-        guarded, report = context_guard.apply_context_guard(payload, context_limit=4096)
+        guarded, report = context_guard.apply_context_guard(
+            payload,
+            context_limit=4096,
+            settings={'context_guard_mode': 'safe'},
+        )
         self.assertIsNone(report['overflow_error'])
         self.assertGreaterEqual(report['trimmed_thinking'], 1)
         self.assertGreaterEqual(report['folded_tool_results'], 1)
@@ -144,10 +148,18 @@ class ContextGuardUnitTests(unittest.TestCase):
             ],
             'tools': verbose_tools,
         }
-        guarded, report = context_guard.apply_context_guard(payload, context_limit=4096)
-        self.assertTrue(report['compacted_tools'])
-        self.assertEqual(len(guarded['tools']), 12)
-        for idx, item in enumerate(guarded['tools']):
+        guarded, report = context_guard.apply_context_guard(
+            payload,
+            context_limit=4096,
+            settings={'context_guard_mode': 'safe', 'compact_tools_on_pressure': True},
+        )
+        # Safe mode must never mutate tools mid-conversation (preserves KV cache from token 0).
+        self.assertFalse(report['compacted_tools'])
+        self.assertEqual(guarded['tools'], verbose_tools)
+        compacted, did_compact = context_guard._compact_tools_schema(verbose_tools)
+        self.assertTrue(did_compact)
+        self.assertEqual(len(compacted), 12)
+        for idx, item in enumerate(compacted):
             self.assertEqual(item['function']['name'], f'tool_{idx}')
             self.assertEqual(item['function']['parameters']['required'], ['path'])
             self.assertEqual(item['function']['parameters']['properties']['path']['type'], 'string')

@@ -4,12 +4,16 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 from pathlib import Path
+import re
 import secrets
+import signal
 import socket
 import ssl
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 import warnings
@@ -35,7 +39,7 @@ import lifecycle_guardian
 import model_catalog
 import providers
 import release
-from routes import AppContext, register_all_routes
+from routes import AppContext, gateway_v1, register_all_routes
 import runtime_versions
 import verify as verifier
 
@@ -51,7 +55,151 @@ RECONCILER_KEY = web.AppKey('reconciler', RadeonReconciler)
 COLAB_REGISTRY_KEY = web.AppKey('colab_registry', ColabRuntimeRegistry)
 CLOUD_TASKS_KEY = web.AppKey('cloud_tasks', CloudTaskManager)
 AUTH_CONCIERGE_KEY = web.AppKey('auth_concierge', AuthConciergeManager)
+LOGIN_RATE_LIMITER_KEY = web.AppKey('login_rate_limiter', object)
+SHUTDOWN_HOOK_KEY = web.AppKey('shutdown_hook', object)
 _CLOUD_TASK_POLL_INTERVAL_SEC = 45.0
+_TRAFFIC_HEARTBEAT_SKIP_SEC = 15.0
+
+
+class LoginRateLimiter:
+    """Per-client exponential failure backoff limiter for /api/auth/login with injectable clock/reset."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = 5,
+        base_backoff_sec: float = 10.0,
+        max_backoff_sec: float = 300.0,
+        window_sec: float = 300.0,
+        max_entries: int = 1024,
+        clock=time.monotonic,
+    ):
+        self.max_failures = max(1, int(max_failures))
+        self.base_backoff_sec = max(1.0, float(base_backoff_sec))
+        self.max_backoff_sec = max(self.base_backoff_sec, float(max_backoff_sec))
+        self.window_sec = max(10.0, float(window_sec))
+        self.max_entries = max(32, int(max_entries))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict] = {}
+
+    def set_clock(self, clock_fn) -> None:
+        with self._lock:
+            self._clock = clock_fn
+
+    def reset(self, client_key: str | None = None) -> None:
+        with self._lock:
+            if client_key is None:
+                self._entries.clear()
+            else:
+                self._entries.pop(str(client_key), None)
+
+    def _prune_locked(self, now: float) -> None:
+        stale = [
+            k for k, v in self._entries.items()
+            if (now - float(v.get('last_failure') or 0.0)) > self.window_sec
+            and now >= float(v.get('blocked_until') or 0.0)
+        ]
+        for k in stale:
+            self._entries.pop(k, None)
+        while len(self._entries) > self.max_entries:
+            oldest = min(self._entries.items(), key=lambda kv: float(kv[1].get('last_failure') or 0.0))[0]
+            self._entries.pop(oldest, None)
+
+    def check(self, client_key: str) -> tuple[bool, float]:
+        key = str(client_key or 'unknown')
+        with self._lock:
+            now = float(self._clock())
+            entry = self._entries.get(key)
+            if not entry:
+                return True, 0.0
+            blocked_until = float(entry.get('blocked_until') or 0.0)
+            if now < blocked_until:
+                return False, blocked_until - now
+            if (now - float(entry.get('last_failure') or 0.0)) > self.window_sec:
+                self._entries.pop(key, None)
+            return True, 0.0
+
+    def record_failure(self, client_key: str) -> tuple[int, float]:
+        key = str(client_key or 'unknown')
+        with self._lock:
+            now = float(self._clock())
+            self._prune_locked(now)
+            entry = self._entries.get(key)
+            if not entry or (now - float(entry.get('last_failure') or 0.0)) > self.window_sec:
+                entry = {'failures': 0, 'last_failure': now, 'blocked_until': 0.0}
+                self._entries[key] = entry
+            entry['failures'] = int(entry['failures']) + 1
+            entry['last_failure'] = now
+            backoff = 0.0
+            if entry['failures'] >= self.max_failures:
+                exp = min(entry['failures'] - self.max_failures, 10)
+                backoff = min(self.max_backoff_sec, self.base_backoff_sec * (2 ** exp))
+                entry['blocked_until'] = now + backoff
+            return int(entry['failures']), backoff
+
+    def record_success(self, client_key: str) -> None:
+        with self._lock:
+            self._entries.pop(str(client_key or 'unknown'), None)
+
+
+_FORWARDED_HTTPS_RE = re.compile(r'(?:^|[;,\s])proto=https(?=$|[;,\s])', re.IGNORECASE)
+
+
+def _login_client_key(request) -> str:
+    peer = str(getattr(request, 'remote', '') or '').strip()
+    if _is_loopback_host(peer):
+        xff = str(request.headers.get('X-Forwarded-For') or '').strip()
+        if xff:
+            first = xff.split(',', 1)[0].strip()
+            if first:
+                return first[:128]
+    return peer or 'unknown'
+
+
+def _signal_self_graceful_shutdown(root: Path) -> bool:
+    """Trigger graceful in-process shutdown matching desktop.py's Windows Stop Event or POSIX SIGTERM."""
+    if os.name == 'nt':
+        try:
+            import ctypes
+            digest = hashlib.sha256(str(Path(root).resolve()).casefold().encode()).hexdigest()[:16]
+            event_name = f'Local\\AetherHubStop_{digest}'
+            k32 = ctypes.windll.kernel32
+            k32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+            k32.OpenEventW.restype = ctypes.c_void_p
+            k32.SetEvent.argtypes = [ctypes.c_void_p]
+            k32.SetEvent.restype = ctypes.c_int
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            k32.CloseHandle.restype = ctypes.c_int
+            handle = k32.OpenEventW(0x0002, False, event_name)
+            if handle:
+                try:
+                    if k32.SetEvent(handle):
+                        return True
+                finally:
+                    k32.CloseHandle(handle)
+        except Exception:
+            pass
+    try:
+        sig = signal.SIGTERM if os.name != 'nt' else signal.SIGINT
+        os.kill(os.getpid(), sig)
+        return True
+    except Exception:
+        return False
+
+
+def _is_https_request(request) -> bool:
+    if getattr(request, 'secure', False) or str(getattr(request, 'scheme', '') or '').lower() == 'https':
+        return True
+    xfp = str(request.headers.get('X-Forwarded-Proto') or '').strip()
+    if xfp:
+        first_proto = xfp.split(',', 1)[0].strip().lower()
+        if first_proto == 'https':
+            return True
+    fwd = str(request.headers.get('Forwarded') or '').strip()
+    if fwd and _FORWARDED_HTTPS_RE.search(fwd):
+        return True
+    return False
 
 
 def _save_config_file(manager, config):
@@ -229,7 +377,7 @@ def create_app(config=None, jobs=None):
     else:
         extra_hosts = set()
     loopback_hosts = {f'127.0.0.1:{bind_port}', f'localhost:{bind_port}', f'[::1]:{bind_port}', '127.0.0.1', 'localhost'}
-    allowed_origins = {f'http://127.0.0.1:{bind_port}', f'http://localhost:{bind_port}', 'null'}
+    allowed_origins = {f'http://127.0.0.1:{bind_port}', f'http://localhost:{bind_port}'}
 
     def _admin_authorized(request) -> bool:
         if not admin_token:
@@ -366,6 +514,10 @@ def create_app(config=None, jobs=None):
     app[COLAB_REGISTRY_KEY] = colab_registry
     app[CLOUD_TASKS_KEY] = cloud_tasks
     app[AUTH_CONCIERGE_KEY] = auth_concierge
+    login_limiter = LoginRateLimiter()
+    app[LOGIN_RATE_LIMITER_KEY] = login_limiter
+    traffic_heartbeat = gateway_v1.TrafficHeartbeat()
+    app[gateway_v1.TRAFFIC_HEARTBEAT_KEY] = traffic_heartbeat
 
     async def refresh_local(force=False):
         if force or local_cache['snapshot'] is None or time.monotonic() - local_cache['checked_at'] > 45:
@@ -395,7 +547,49 @@ def create_app(config=None, jobs=None):
         if not probe_state['paused']:
             probed_services = None
             try:
-                services = await asyncio.to_thread(providers.probe, config)
+                # Traffic-as-heartbeat: skip active /v1/models probes for nodes with inflight traffic
+                # or a successful 2xx response within the last 15s (prevents probe-killing long Prefill).
+                skip_reasons: dict[str, str] = {}
+                for sid, svc in (services_snap or {}).items():
+                    if not isinstance(svc, dict) or svc.get('status') != 'ready':
+                        continue
+                    if metrics.inflight_count(sid) > 0:
+                        skip_reasons[sid] = 'inflight'
+                        continue
+                    active_recent, reason = traffic_heartbeat.is_active_or_recent(
+                        sid,
+                        now_mono=ts_mono,
+                        recent_sec=_TRAFFIC_HEARTBEAT_SKIP_SEC,
+                    )
+                    if active_recent:
+                        skip_reasons[sid] = reason
+
+                if skip_reasons:
+                    try:
+                        services = await asyncio.to_thread(
+                            providers.probe,
+                            config,
+                            skip_service_ids=set(skip_reasons.keys()),
+                        )
+                    except TypeError:
+                        services = await asyncio.to_thread(providers.probe, config)
+                else:
+                    services = await asyncio.to_thread(providers.probe, config)
+
+                if not isinstance(services, dict):
+                    services = {}
+                for sid, skip_reason in skip_reasons.items():
+                    failure_counts[sid] = 0
+                    services[sid] = {
+                        'ready': True,
+                        'label': '在线',
+                        'status_code': 200,
+                        'consecutive_failures': 0,
+                        'unreachable': False,
+                        'skipped_probe': True,
+                        'skip_reason': skip_reason,
+                    }
+
                 for sid, info in list(services.items()):
                     if not isinstance(info, dict):
                         continue
@@ -571,6 +765,7 @@ def create_app(config=None, jobs=None):
             'release': delivery.snapshot(),
             'health': health,
             'alerts': (reconciler.alerts_snapshot() + colab_registry.alerts_snapshot())[:25],
+            'radeon_queue': reconciler.queue_status_snapshot(),
             'colab_leases': colab_registry.leases_snapshot(),
             'cloud_tasks': cloud_tasks.list_tasks(limit=15),
             'jobs': manager.recent(),
@@ -592,16 +787,55 @@ def create_app(config=None, jobs=None):
     async def auth_login(request):
         if not admin_token:
             return web.json_response({'authenticated': True})
+        client_key = _login_client_key(request)
+        allowed, retry_after = login_limiter.check(client_key)
+        if not allowed:
+            wait_sec = max(1, int(math.ceil(retry_after)))
+            return web.json_response(
+                {
+                    'authenticated': False,
+                    'error': f'登录尝试过于频繁，请在 {wait_sec} 秒后重试。',
+                    'retry_after': wait_sec,
+                },
+                status=429,
+                headers={'Retry-After': str(wait_sec)},
+            )
         try:
             body = await request.json()
         except Exception:
             body = {}
         cand = str((body or {}).get('token') or '').strip()
         if not cand or not secrets.compare_digest(cand, admin_token):
+            login_limiter.record_failure(client_key)
             return web.json_response({'authenticated': False, 'error': '口令无效。'}, status=401)
+        login_limiter.record_success(client_key)
         resp = web.json_response({'authenticated': True})
-        resp.set_cookie('aetherhub_admin', admin_token, httponly=True, samesite='Lax', path='/')
+        resp.set_cookie(
+            'aetherhub_admin',
+            admin_token,
+            httponly=True,
+            secure=_is_https_request(request),
+            samesite='Lax',
+            path='/',
+        )
         return resp
+
+    async def internal_shutdown(request):
+        peer = str(request.remote or '').strip()
+        if (
+            not _is_loopback_host(peer)
+            or request.headers.get('X-Forwarded-For')
+            or request.headers.get('Forwarded')
+            or request.headers.get('X-Real-IP')
+        ):
+            raise web.HTTPForbidden()
+        loop = asyncio.get_running_loop()
+        hook = app.get(SHUTDOWN_HOOK_KEY)
+        if callable(hook):
+            loop.call_later(0.02, hook)
+        else:
+            loop.call_later(0.05, _signal_self_graceful_shutdown, manager.root)
+        return web.json_response({'ok': True, 'shutting_down': True})
 
     async def events(request):
         response = web.StreamResponse(headers={
@@ -634,6 +868,7 @@ def create_app(config=None, jobs=None):
 
     app.router.add_get('/api/auth/status', auth_status)
     app.router.add_post('/api/auth/login', auth_login)
+    app.router.add_post('/api/internal/shutdown', internal_shutdown)
     app.router.add_get('/api/state', state)
     app.router.add_get('/api/events', events)
 

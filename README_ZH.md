@@ -83,6 +83,14 @@ docker compose up -d --build
 
 <sub>同时支持 **macOS Apple Silicon (Metal)**、**本机 CUDA / ROCm / Ollama** 与 **自有 SSH Linux 显卡服务器**。</sub>
 
+#### 账号认证、OAuth 权限范围与隐私说明
+
+- **魔搭无头登录与合规提示**：推荐直接使用魔搭官方个人中心 **AccessToken**（[modelscope.cn/my/access/token](https://modelscope.cn/my/access/token)）通过 `aetherhub auth modelscope --token-stdin` 登录，免滑块验证并支持会话过期自动续登。使用魔搭免费 DSW/Notebook 算力时请遵守平台使用条款与公平使用规范，任务完成后及时释放闲置实例。
+- **Colab / Kaggle 本地 OAuth 授权用途与范围**：两者均通过官方桌面 OAuth 2.0 PKCE 流程（`google-colab-cli` / `kaggle` 官方 SDK）经本机 `http://localhost` 回环回调（无头环境回退为一次性授权码）完成：
+  - **Google Colab** 申请 `profile`、`email`、`colaboratory`（用于查询 CCU 余额、管理运行时与代理推理）以及 `drive.file`（仅限访问本应用创建的模型缓存文件，不读取你的其他网盘文件）。
+  - **Kaggle** 申请官方 SDK 所需的 `resources.admin:*` 权限（用于查询 GPU 配额、启动/轮询 Notebook 与取消会话）。
+- **仅本机加密存储、零第三方上传**：所有令牌与会话仅保存在本机（Windows 使用 DPAPI，Linux/macOS 使用本机认证加密与 `0600` 私有文件，存放在 `~/.aetherhub/private/`、`~/.config/colab-cli/`、`~/.kaggle/`），绝不上传至任何第三方服务器，且所有 MCP 返回与报错均自动脱敏。MCP 侧付费 Colab 操作默认拦截，仅在宿主机显式设置 `AETHERHUB_MCP_ALLOW_PAID=1` 后放行。
+
 ### 第 3 步 · 部署模型并接入你的 AI 客户端
 
 1. 点击右上角 **+ Deploy Model（部署模型）**，选择模型或粘贴 Hugging Face / 魔搭链接，点击 **立即部署**。

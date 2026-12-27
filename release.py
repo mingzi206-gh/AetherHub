@@ -517,7 +517,7 @@ class Release:
             s = grant.get("service")
             if not isinstance(s, dict):
                 return []
-            if modality == "language" and s.get("kind") != "language":
+            if modality == "language" and s.get("kind") not in {"language", "audio", "media", "embedding", "rerank"}:
                 return []
             if modality == "visual" and s.get("kind") not in {"webapp", "image"}:
                 return []
@@ -735,6 +735,8 @@ class Release:
         is_webapp = model in radeon_apps.PRESETS or model.startswith(("space:", "hf-image:"))
         devices = []
         space_id = None
+        model_task = None
+        model_engine = None
         if image:
             if not machine and target != IMAGE_PROVIDER:
                 raise Attention("文生图 ComfyUI 需要魔搭 NVIDIA 或自有 SSH NVIDIA 机器。")
@@ -771,6 +773,8 @@ class Release:
                 raise Attention("上下文长度需为 1024 至 1048576 之间的整数。")
             title, min_mib = info["name"], int(info["min_vram_gib"] * 1024)
             client_stem = client_ids.model_stem(title, info)
+            model_task = info.get("task")
+            model_engine = info.get("engine")
             if not machine:
                 catalog.validate(
                     dict(provider=target, model=model, context=context), self.config, for_deployment=True
@@ -818,6 +822,8 @@ class Release:
             title=title,
             **({"client_model_stem": client_stem} if client_stem else {}),
             **({"space_id": space_id} if space_id else {}),
+            **({"task": model_task} if model_task else {}),
+            **({"engine": model_engine} if model_engine else {}),
             **({"colab_account": colab_account} if colab_account else {}),
             **({"colab_gpu_order": colab_gpu_order} if colab_gpu_order else {}),
             machine=target,
@@ -1026,6 +1032,7 @@ class Release:
                     "slug",
                     "instance_id",
                     "engine",
+                    "task",
                     "deployment_id",
                 ):
                     if conn.get(meta_k):
@@ -1160,15 +1167,40 @@ class Release:
         from modelscope_adapter import SPECS
 
         core = providers.load_image_core(config)
+        login_required_cls = getattr(core, "LoginRequired", None)
         try:
             client = core.ModelScopeClient(config["image_root"])
             until = time.monotonic() + 600
             last_state = None
             opened_page = False
+            refreshed_session = False
             while True:
+                try:
+                    notebooks = client.notebooks()
+                except Exception as exc:
+                    is_login_required = (
+                        (
+                            isinstance(login_required_cls, type)
+                            and issubclass(login_required_cls, BaseException)
+                            and isinstance(exc, login_required_cls)
+                        )
+                        or type(exc).__name__ == "LoginRequired"
+                    )
+                    if is_login_required and not refreshed_session:
+                        from compute import modelscope as compute_ms
+                        refreshed_session = True
+                        root_dir = Path(config.get("workbench_root", ROOT))
+                        if compute_ms.refresh_modelscope_session_from_token(config, root=root_dir):
+                            emit("魔搭登录态已过期，已通过 AccessToken 自动续登，正在重试…")
+                            client = core.ModelScopeClient(config["image_root"])
+                            notebooks = client.notebooks()
+                        else:
+                            raise
+                    else:
+                        raise
                 rows = [
                     r
-                    for r in client.notebooks()
+                    for r in notebooks
                     if r.get("AcceleratorType") == SPECS[provider]["accelerator"]
                     and r.get("ResourceType") == "free"
                     and (
@@ -1591,7 +1623,38 @@ class Release:
             else dict(port=port, base_url=base + "/v1", model=spec["model"], api_key="")
         )
 
+    @staticmethod
+    def _resolve_verify_mode(row, endpoint, meta_info=None):
+        """Determine verification probe mode from deployment row, endpoint, and catalog metadata."""
+        row_kind = str((row or {}).get("kind") or "").strip().lower()
+        if row_kind == "webapp":
+            return "webapp"
+        ep = endpoint if isinstance(endpoint, dict) else {}
+        meta = meta_info if isinstance(meta_info, dict) else {}
+        engine = str(ep.get("engine") or (row or {}).get("engine") or meta.get("engine") or "").strip().lower()
+        task = str(ep.get("task") or (row or {}).get("task") or meta.get("task") or "").strip().lower()
+        if row_kind == "image" and engine != "media" and not ep.get("base_url"):
+            return "image"
+        if row_kind == "embedding" or task == "embedding":
+            return "embedding"
+        if row_kind == "rerank" or task == "rerank":
+            return "rerank"
+        if row_kind == "audio" or engine == "audio" or task in {"asr", "tts", "audio"}:
+            return "audio"
+        if row_kind == "media" or engine == "media" or task in {"media", "video", "image"}:
+            return "media"
+        return "chat"
+
     def verify(self, identity, row, endpoint, cancel):
+        meta_info = self.client_metadata().get(row.get("model"), {})
+        verify_mode = self._resolve_verify_mode(row, endpoint, meta_info)
+        is_api_service = verify_mode in {"chat", "embedding", "rerank", "audio", "media"}
+        resolved_task = str(
+            (endpoint or {}).get("task") or row.get("task") or meta_info.get("task") or ""
+        ).strip().lower()
+        resolved_engine = str(
+            (endpoint or {}).get("engine") or row.get("engine") or meta_info.get("engine") or ""
+        ).strip().lower()
         candidate = dict(
             endpoint,
             id=identity,
@@ -1602,6 +1665,10 @@ class Release:
             devices=row["devices"],
             status="verifying",
         )
+        if resolved_task:
+            candidate["task"] = resolved_task
+        if resolved_engine:
+            candidate["engine"] = resolved_engine
         with self.lock:
             old = self.data["services"].get(identity)
             candidate["key"] = old["key"] if old and old.get("key") else "sk-" + secrets.token_urlsafe(32)
@@ -1612,13 +1679,12 @@ class Release:
                 for sid, s in registry.items()
                 if sid != identity and client_ids.valid(s.get(client_ids.FIELD))
             )
-            if row["kind"] == "language":
+            if is_api_service:
                 alias = old.get(client_ids.FIELD) if old else None
                 if not client_ids.valid(alias) or alias in reserved:
                     stem = row.get("client_model_stem")
                     if not stem:
-                        info = self.client_metadata().get(row.get("model"), {})
-                        stem = client_ids.model_stem(row.get("title") or info.get("name") or row.get("model"), info)
+                        stem = client_ids.model_stem(row.get("title") or meta_info.get("name") or row.get("model"), meta_info)
                     alias = client_ids.allocate(stem, identity, reserved)
                 candidate[client_ids.FIELD] = alias
             else:
@@ -1634,40 +1700,99 @@ class Release:
                 candidate[client_ids.FIELD] = alias
             self.inflight[identity] = candidate
         try:
-            if row["kind"] == "language":
-                import model_capabilities
+            if verify_mode == "webapp":
+                self.verify_webapp(endpoint, cancel)
+            elif verify_mode == "image":
+                self.verify_image(endpoint, cancel)
+            else:
                 actual_ctx = endpoint.get("actual_context")
                 if isinstance(actual_ctx, int) and actual_ctx >= 1024:
                     candidate["context"] = actual_ctx
-                meta_info = self.client_metadata().get(row.get("model"), {})
-                cap = model_capabilities.resolve_capabilities(
-                    meta_info,
-                    name_hint=f"{candidate.get('model') or ''} {row.get('model') or ''} {row.get('title') or ''}",
-                )
-                candidate["capabilities"] = cap
                 headers = {"Authorization": "Bearer " + candidate["key"]}
                 with session() as client:
-                    payload = {
-                        "model": candidate[client_ids.FIELD],
-                        "messages": [{"role": "user", "content": "17乘19是多少？只回答数字。"}],
-                        "max_tokens": cap["probe_max_tokens"],
-                        "temperature": 0.1,
-                        "stream": False,
-                    }
-                    model_capabilities.apply_thinking(payload, cap, enable=False)
-                    r = client.post(
-                        self.base + "/chat/completions", headers=headers, json=payload, timeout=180
-                    )
-                    r.raise_for_status()
-                    msg_obj = (r.json().get("choices") or [{}])[0].get("message") or {}
-                    answer_text = str(msg_obj.get("content") or "")
-                    reasoning_text = str(msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "")
-                    if not answer_text.strip() and not reasoning_text.strip():
-                        raise Attention("服务接口返回空响应，连通性校验未通过。")
-            elif row["kind"] == "webapp":
-                self.verify_webapp(endpoint, cancel)
-            else:
-                self.verify_image(endpoint, cancel)
+                    if verify_mode == "embedding":
+                        r = client.post(
+                            self.base + "/embeddings",
+                            headers=headers,
+                            json={"model": candidate[client_ids.FIELD], "input": "connectivity check"},
+                            timeout=120,
+                        )
+                        r.raise_for_status()
+                        edata = r.json()
+                        if not isinstance(edata, dict) or not (edata.get("data") or []):
+                            raise Attention("向量接口未返回有效 embedding 数据，连通性校验未通过。")
+                    elif verify_mode == "rerank":
+                        r = client.post(
+                            self.base + "/rerank",
+                            headers=headers,
+                            json={
+                                "model": candidate[client_ids.FIELD],
+                                "query": "connectivity check",
+                                "documents": ["doc a", "doc b"],
+                            },
+                            timeout=120,
+                        )
+                        r.raise_for_status()
+                        rdata = r.json()
+                        results = rdata.get("results") if isinstance(rdata, dict) else rdata
+                        if isinstance(rdata, dict) and results is None:
+                            results = rdata.get("data")
+                        if not isinstance(results, list) or not results:
+                            raise Attention("重排接口未返回有效 rerank 结果，连通性校验未通过。")
+                    elif verify_mode in {"audio", "media"}:
+                        upstream_base = str(endpoint.get("base_url") or "").rstrip("/")
+                        upstream_headers = (
+                            {"Authorization": "Bearer " + str(endpoint["api_key"])}
+                            if endpoint.get("api_key")
+                            else {}
+                        )
+                        if upstream_base:
+                            upstream_root = upstream_base[:-3] if upstream_base.endswith("/v1") else upstream_base
+                            upstream_models = (
+                                upstream_base + "/models"
+                                if upstream_base.endswith("/v1")
+                                else upstream_base + "/v1/models"
+                            )
+                            hr = client.get(upstream_root + "/health", headers=upstream_headers, timeout=30)
+                            hr.raise_for_status()
+                            mr = client.get(upstream_models, headers=upstream_headers, timeout=30)
+                            mr.raise_for_status()
+                            mdata = mr.json()
+                            if not isinstance(mdata, dict) or not isinstance(mdata.get("data"), list) or not mdata["data"]:
+                                raise Attention("音频/媒体服务 /v1/models 未返回有效模型列表，连通性校验未通过。")
+                        gw_r = client.get(self.base + "/models", headers=headers, timeout=30)
+                        gw_r.raise_for_status()
+                        gw_ids = [
+                            item.get("id")
+                            for item in (gw_r.json().get("data") or [])
+                            if isinstance(item, dict)
+                        ]
+                        if candidate[client_ids.FIELD] not in gw_ids:
+                            raise Attention("本机统一网关未注册该模型，连通性校验未通过。")
+                    else:
+                        import model_capabilities
+                        cap = model_capabilities.resolve_capabilities(
+                            meta_info,
+                            name_hint=f"{candidate.get('model') or ''} {row.get('model') or ''} {row.get('title') or ''}",
+                        )
+                        candidate["capabilities"] = cap
+                        payload = {
+                            "model": candidate[client_ids.FIELD],
+                            "messages": [{"role": "user", "content": "17乘19是多少？只回答数字。"}],
+                            "max_tokens": cap["probe_max_tokens"],
+                            "temperature": 0.1,
+                            "stream": False,
+                        }
+                        model_capabilities.apply_thinking(payload, cap, enable=False)
+                        r = client.post(
+                            self.base + "/chat/completions", headers=headers, json=payload, timeout=180
+                        )
+                        r.raise_for_status()
+                        msg_obj = (r.json().get("choices") or [{}])[0].get("message") or {}
+                        answer_text = str(msg_obj.get("content") or "")
+                        reasoning_text = str(msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "")
+                        if not answer_text.strip() and not reasoning_text.strip():
+                            raise Attention("服务接口返回空响应，连通性校验未通过。")
             if cancel.is_set():
                 raise Stopped("已结束本机等待。")
         except BaseException:
@@ -1832,7 +1957,7 @@ class Release:
                 services = [
                     dict(s)
                     for s in self.data["services"].values()
-                    if s.get("kind") == "language" and s.get("status") == "ready"
+                    if s.get("kind") in {"language", "audio", "media", "embedding", "rerank"} and s.get("status") == "ready"
                 ]
                 visual_services = [
                     dict(s)
@@ -1846,7 +1971,7 @@ class Release:
                     stored = s.get("key")
                     if (
                         s.get("id") == identity
-                        and s.get("kind") in {"language", "webapp", "image"}
+                        and s.get("kind") in {"language", "audio", "media", "embedding", "rerank", "webapp", "image"}
                         and s.get("status") in {"ready", "verifying"}
                         and isinstance(stored, str)
                         and stored

@@ -1,7 +1,15 @@
 """Day-0 vLLM OpenAI-compatible inference engine for native Safetensors / FP8 / AWQ / GPTQ models."""
+import os
 import re
 
 DEFAULT_VLLM_VERSION = 'latest'
+
+
+def resolve_trust_remote_code(explicit: bool | None = None) -> bool:
+    """Default False; enable trust_remote_code only via explicit confirmation or AETHERHUB_TRUST_REMOTE_CODE=1."""
+    if isinstance(explicit, bool):
+        return explicit
+    return str(os.environ.get('AETHERHUB_TRUST_REMOTE_CODE') or '').strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
 def infer_vllm_quantization(repository: str = '', tags=None) -> str | None:
@@ -43,6 +51,7 @@ def build_vllm_cli_args(
     gpu_memory_utilization: float = 0.90,
     tensor_parallel_size: int = 1,
     tool_call_parser: str | None = None,
+    trust_remote_code: bool | None = None,
 ) -> list[str]:
     args = [
         str(python_exe),
@@ -53,8 +62,9 @@ def build_vllm_cli_args(
         '--port', str(int(port)),
         '--max-model-len', str(int(context)),
         '--gpu-memory-utilization', f'{gpu_memory_utilization:.2f}',
-        '--trust-remote-code',
     ]
+    if resolve_trust_remote_code(trust_remote_code):
+        args.append('--trust-remote-code')
     if revision and re.fullmatch(r'[0-9a-f]{40}', str(revision)):
         args.extend(['--revision', str(revision)])
     if api_key:
@@ -159,6 +169,14 @@ def main():
         rev = artifact.get('revision')
         task_mode = str(cfg.get('task') or artifact.get('task') or 'chat').strip().lower()
 
+        def _resolve_trust_remote_code(cfg_obj, art_obj):
+            explicit = cfg_obj.get('trust_remote_code')
+            if explicit is None and isinstance(art_obj, dict):
+                explicit = art_obj.get('trust_remote_code')
+            if isinstance(explicit, bool):
+                return explicit
+            return str(os.environ.get('AETHERHUB_TRUST_REMOTE_CODE') or '').strip().lower() in {'1', 'true', 'yes', 'on'}
+
         args = [
             py_exe, '-m', 'vllm.entrypoints.openai.api_server',
             '--model', str(repo),
@@ -167,9 +185,10 @@ def main():
             '--port', str(port),
             '--max-model-len', str(cfg['context']),
             '--gpu-memory-utilization', str(cfg.get('gpu_memory_utilization', 0.90)),
-            '--trust-remote-code',
             '--api-key', api_key,
         ]
+        if _resolve_trust_remote_code(cfg, artifact):
+            args.append('--trust-remote-code')
         if rev and len(str(rev)) == 40:
             args.extend(['--revision', str(rev)])
         if cfg.get('quantization'):

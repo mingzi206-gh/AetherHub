@@ -83,6 +83,14 @@ docker compose up -d --build
 
 <sub>Also supports **macOS Apple Silicon (Metal)**, **Local CUDA / ROCm / Ollama**, and **Self-Hosted SSH Linux GPUs**.</sub>
 
+#### Authentication, OAuth Scopes & Privacy
+
+- **ModelScope headless sign-in**: Prefer your official personal center **AccessToken** ([modelscope.cn/my/access/token](https://modelscope.cn/my/access/token)) via `aetherhub auth modelscope --token-stdin` (no slider CAPTCHA, automatic session refresh). Free ModelScope DSW/Notebook GPUs remain subject to ModelScope's Terms of Service and fair-use rules — stop idle instances promptly.
+- **Colab & Kaggle local OAuth**: Both use the official installed-app OAuth 2.0 PKCE flows (`google-colab-cli` / `kaggle` SDK) via local `http://localhost` loopback callbacks (or one-time verification code in headless mode):
+  - **Google Colab** requests `profile`, `email`, `colaboratory` (quota/runtime management & inference proxy), and `drive.file` (scoped only to app-created model cache files, never full Drive access).
+  - **Kaggle** requests `resources.admin:*` (the official Kaggle SDK scope required to check GPU quota, launch/poll notebooks, and cancel sessions).
+- **Local-only encrypted storage**: All tokens and sessions stay strictly on your machine (Windows DPAPI on Windows; authenticated local encryption / `0600` private files under `~/.aetherhub/private/`, `~/.config/colab-cli/`, and `~/.kaggle/` on Linux/macOS). Credentials are never uploaded to third-party servers and are redacted from MCP outputs. Paid Colab actions via MCP stay locked unless you explicitly set `AETHERHUB_MCP_ALLOW_PAID=1` on the host.
+
 ### Step 3 · Deploy a Model & Connect Your AI App
 
 1. Click **+ Deploy Model**, pick a preset or paste any Hugging Face / ModelScope link, and click **Deploy Now**.

@@ -8,14 +8,17 @@ from __future__ import annotations
 
 from email.utils import parsedate_to_datetime
 from http.cookies import BaseCookie
+import os
 import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
 
 _LOCK = threading.RLock()
 _HOST = None
+_HOST_PID: int | None = None
 _CONFIG: dict | None = None
 _WATCHERS: dict[str, threading.Event] = {}
+_REQUIRED_HOST_METHODS = ('open_window', 'has_window', 'get_cookies', 'close_window')
 
 DEFAULT_WINDOW_WIDTH = 1320
 DEFAULT_WINDOW_HEIGHT = 840
@@ -34,30 +37,94 @@ PLATFORM_WINDOWS = {
 }
 
 
-def register_host(host, config: dict | None = None) -> None:
-    """Register the active pywebview desktop subwindow host (and optional app config)."""
-    global _HOST, _CONFIG
+def _host_is_usable_locked() -> bool:
+    """Check that the registered host exists, belongs to this process, and is alive."""
+    global _HOST, _HOST_PID, _CONFIG
+    if _HOST is None:
+        return False
+    cur_pid = os.getpid()
+    if _HOST_PID != cur_pid:
+        # Never reuse a host handle inherited across fork or stale foreign-PID state.
+        for ev in list(_WATCHERS.values()):
+            ev.set()
+        _WATCHERS.clear()
+        _HOST = None
+        _HOST_PID = None
+        _CONFIG = None
+        return False
+    for method_name in _REQUIRED_HOST_METHODS:
+        if not callable(getattr(_HOST, method_name, None)):
+            return False
+    alive_fn = getattr(_HOST, 'is_alive', None)
+    if callable(alive_fn):
+        try:
+            if not bool(alive_fn()):
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _active_host():
+    with _LOCK:
+        if not _host_is_usable_locked():
+            return None
+        return _HOST
+
+
+def register_host(host, config: dict | None = None, *, pid: int | None = None) -> None:
+    """Register the active pywebview desktop subwindow host (scoped strictly to the current PID)."""
+    global _HOST, _HOST_PID, _CONFIG
+    if host is None:
+        unregister_host()
+        return
+    for method_name in _REQUIRED_HOST_METHODS:
+        if not callable(getattr(host, method_name, None)):
+            raise TypeError(f'builtin_browser host missing required callable {method_name!r}')
     with _LOCK:
         _HOST = host
+        _HOST_PID = os.getpid() if pid is None else int(pid)
         if config is not None:
             _CONFIG = config
 
 
 def unregister_host() -> None:
     """Unregister host and stop any active login watchers."""
-    global _HOST, _CONFIG
+    global _HOST, _HOST_PID, _CONFIG
     with _LOCK:
         for ev in list(_WATCHERS.values()):
             ev.set()
         _WATCHERS.clear()
         _HOST = None
+        _HOST_PID = None
         _CONFIG = None
 
 
-def is_available() -> bool:
-    """Return True when running inside AetherHub's native desktop WebView2 shell."""
+def host_diagnostics() -> dict:
+    """Return process-isolation diagnostics for the built-in WebView2 host."""
     with _LOCK:
-        return _HOST is not None
+        cur_pid = os.getpid()
+        owner_pid = _HOST_PID
+        available = _host_is_usable_locked()
+        return {
+            'available': available,
+            'host_pid': owner_pid if available else None,
+            'current_pid': cur_pid,
+            'same_process': bool(available and owner_pid == cur_pid),
+        }
+
+
+def is_available() -> bool:
+    """Return True only when this exact process hosts an active native desktop WebView2 shell."""
+    with _LOCK:
+        return _host_is_usable_locked()
+
+
+if hasattr(os, 'register_at_fork'):
+    try:
+        os.register_at_fork(after_in_child=unregister_host)
+    except Exception:
+        pass
 
 
 def is_builtin_platform_url(url: str) -> tuple[str, str] | None:
@@ -237,8 +304,7 @@ def open_platform_window(
     config: dict | None = None,
 ) -> bool:
     """Open or focus a built-in WebView2 child window for the given platform key."""
-    with _LOCK:
-        host = _HOST
+    host = _active_host()
     if host is None:
         return False
     meta = PLATFORM_WINDOWS.get(key) or {}
@@ -274,8 +340,7 @@ def open_platform_window(
 
 
 def has_open_window(key: str) -> bool:
-    with _LOCK:
-        host = _HOST
+    host = _active_host()
     if host is None:
         return False
     try:
@@ -286,8 +351,7 @@ def has_open_window(key: str) -> bool:
 
 def extract_window_cookies(key: str, allowed_domains: set[str] | None = None) -> list[dict] | None:
     """Extract cookies (including HttpOnly) from an open built-in platform child window."""
-    with _LOCK:
-        host = _HOST
+    host = _active_host()
     if host is None:
         return None
     try:
@@ -305,7 +369,7 @@ def close_window(key: str) -> bool:
         ev = _WATCHERS.pop(key, None)
         if ev is not None:
             ev.set()
-        host = _HOST
+        host = _HOST if _host_is_usable_locked() else None
     if host is None:
         return False
     try:

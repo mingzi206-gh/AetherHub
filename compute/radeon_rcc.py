@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,12 @@ RCC_SITES = {
     'global': 'https://cloud.amd.com/radeon',
 }
 DEFAULT_RCC_SITE = 'china'
+_OFFICIAL_RCC_HOSTS = frozenset(
+    (urlsplit(u).hostname or '').lower().rstrip('.')
+    for u in RCC_SITES.values()
+    if urlsplit(u).hostname
+)
+_BLOCKED_METADATA_HOSTS = frozenset({'169.254.169.254', '0.0.0.0', '::'})
 
 
 def _data_root(config=None, root=ROOT) -> Path:
@@ -46,24 +53,107 @@ def _chmod_private(path: Path) -> None:
             pass
 
 
+def _extra_allowed_rcc_hosts() -> tuple[set[str], set[str]]:
+    """Parse optional operator-only AETHERHUB_RCC_ALLOWED_HOSTS (comma-separated host or host:port)."""
+    raw = str(os.environ.get('AETHERHUB_RCC_ALLOWED_HOSTS') or '').strip()
+    hosts: set[str] = set()
+    host_ports: set[str] = set()
+    if not raw:
+        return hosts, host_ports
+    for entry in raw.split(','):
+        item = entry.strip().lower()
+        if not item or '*' in item or any(c in item for c in ('/', '\\', '@', '?', '#', ' ', '\t', '\r', '\n')):
+            continue
+        if item.startswith('['):
+            parsed = urlsplit(f'https://{item}')
+            h = (parsed.hostname or '').lower().rstrip('.')
+            try:
+                p = parsed.port
+            except ValueError:
+                continue
+        elif ':' in item:
+            h_part, p_part = item.rsplit(':', 1)
+            h = h_part.strip().lower().rstrip('.')
+            if not p_part.isdigit():
+                continue
+            p = int(p_part)
+            if not (1 <= p <= 65535):
+                continue
+        else:
+            h = item.rstrip('.')
+            p = None
+        if not h or h in _BLOCKED_METADATA_HOSTS:
+            continue
+        try:
+            ip_obj = ipaddress.ip_address(h)
+            if ip_obj.is_link_local or ip_obj.is_unspecified:
+                continue
+        except ValueError:
+            pass
+        if p is not None:
+            host_ports.add(f'{h}:{p}')
+        else:
+            hosts.add(h)
+    return hosts, host_ports
+
+
+def validate_rcc_base_url(raw_url: str | None) -> str:
+    """Strictly validate an RCC base URL against official RCC_SITES hosts (or explicit AETHERHUB_RCC_ALLOWED_HOSTS)."""
+    cleaned = str(raw_url or '').strip().rstrip('/')
+    if not cleaned or any(ord(c) <= 32 for c in cleaned):
+        raise Attention('Radeon Cloud RCC 地址必须为合法的官方 HTTPS URL。')
+    parsed = urlsplit(cleaned)
+    if parsed.scheme != 'https' or not parsed.hostname:
+        raise Attention('Radeon Cloud RCC 地址必须为合法的官方 HTTPS URL。')
+    if parsed.username or parsed.password:
+        raise Attention('Radeon Cloud RCC 地址不允许包含认证凭据信息。')
+    if parsed.query or parsed.fragment:
+        raise Attention('Radeon Cloud RCC 地址不允许包含查询参数或锚点。')
+    if '..' in (parsed.path or '').split('/'):
+        raise Attention('Radeon Cloud RCC 地址路径无效。')
+    host = parsed.hostname.lower().rstrip('.')
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise Attention('Radeon Cloud RCC 地址端口无效。') from exc
+
+    if host in _OFFICIAL_RCC_HOSTS:
+        if port not in (None, 443):
+            raise Attention('官方 Radeon Cloud RCC 地址仅允许标准 HTTPS（443）端口。')
+        return cleaned
+
+    extra_hosts, extra_host_ports = _extra_allowed_rcc_hosts()
+    if host in extra_hosts and port in (None, 443):
+        return cleaned
+    if port is not None and f'{host}:{port}' in extra_host_ports:
+        return cleaned
+
+    allowed_str = ', '.join(sorted(_OFFICIAL_RCC_HOSTS))
+    raise Attention(
+        f'已拒绝非官方 Radeon Cloud RCC 域名（{host}）：仅允许官方 HTTPS 域名 {allowed_str}'
+        '（企业/测试环境可通过本机环境变量 AETHERHUB_RCC_ALLOWED_HOSTS 显式加白）。'
+    )
+
+
 def _resolve_base_url(site: str | None = None, base_url: str | None = None) -> tuple[str, str]:
     raw_url = str(base_url or os.environ.get('RCC_URL') or os.environ.get('RCC_DEFAULT_URL') or '').strip().rstrip('/')
     site_key = str(site or DEFAULT_RCC_SITE).strip().lower()
     if raw_url:
-        parsed = urlsplit(raw_url)
-        if parsed.scheme != 'https' or not parsed.hostname:
-            raise Attention('Radeon Cloud RCC 地址必须为合法的 HTTPS URL。')
-        return site_key or 'custom', raw_url
+        validated = validate_rcc_base_url(raw_url)
+        return site_key or 'custom', validated
     if site_key not in RCC_SITES:
         site_key = DEFAULT_RCC_SITE
-    return site_key, RCC_SITES[site_key]
+    return site_key, validate_rcc_base_url(RCC_SITES[site_key])
 
 
 def _load_external_rcc_cli_token() -> dict | None:
     """Optionally reuse a token already authorized via standalone `rcc auth login`."""
     env_tok = str(os.environ.get('RCC_TOKEN') or '').strip()
     if env_tok and not env_tok.startswith('rc-'):
-        _, url = _resolve_base_url(base_url=os.environ.get('RCC_URL') or os.environ.get('RCC_DEFAULT_URL'))
+        try:
+            _, url = _resolve_base_url(base_url=os.environ.get('RCC_URL') or os.environ.get('RCC_DEFAULT_URL'))
+        except Attention:
+            return None
         return {'access_token': env_tok, 'base_url': url, 'site': 'env', 'source': 'env'}
     candidates = [
         Path.home() / '.config' / 'rcc' / 'config.json',
@@ -91,7 +181,11 @@ def _load_external_rcc_cli_token() -> dict | None:
         if isinstance(entry, dict):
             tok = str(entry.get('access_token') or entry.get('token') or '').strip()
             if tok and not tok.startswith('rc-'):
-                url = str(entry.get('base_url') or entry.get('url') or RCC_SITES[DEFAULT_RCC_SITE]).rstrip('/')
+                raw_url = str(entry.get('base_url') or entry.get('url') or RCC_SITES[DEFAULT_RCC_SITE]).rstrip('/')
+                try:
+                    url = validate_rcc_base_url(raw_url)
+                except Attention:
+                    continue
                 return {
                     'access_token': tok,
                     'base_url': url,
@@ -187,11 +281,16 @@ def load_rcc_credential(
             if isinstance(data, dict):
                 tok = str(data.get('access_token') or '').strip()
                 if tok and not tok.startswith('rc-'):
-                    data.setdefault('base_url', RCC_SITES[DEFAULT_RCC_SITE])
-                    data.setdefault('site', DEFAULT_RCC_SITE)
-                    data.setdefault('source', 'aetherhub_rcc')
-                    if include_expired or not is_rcc_credential_expired(data, now=now):
-                        return data
+                    raw_base = data.get('base_url') or RCC_SITES[DEFAULT_RCC_SITE]
+                    try:
+                        data['base_url'] = validate_rcc_base_url(raw_base)
+                    except Attention:
+                        data = None
+                    if data is not None:
+                        data.setdefault('site', DEFAULT_RCC_SITE)
+                        data.setdefault('source', 'aetherhub_rcc')
+                        if include_expired or not is_rcc_credential_expired(data, now=now):
+                            return data
         except (OSError, ValueError):
             pass
     ext = _load_external_rcc_cli_token()
@@ -208,9 +307,10 @@ def save_rcc_credential(config, record: dict, *, root=ROOT) -> Path:
     tok = str(record.get('access_token') or '').strip()
     if not tok or tok.startswith('rc-'):
         raise Attention('无效的 Radeon Cloud RCC 令牌（仅接受官方 rcc_ 设备授权令牌，不接受模型转发 rc- Key）。')
+    safe_base = validate_rcc_base_url(record.get('base_url') or RCC_SITES[DEFAULT_RCC_SITE])
     path = rcc_token_path(config, root)
     atomic_json(path, {
-        'base_url': str(record.get('base_url') or RCC_SITES[DEFAULT_RCC_SITE]).rstrip('/'),
+        'base_url': safe_base,
         'site': str(record.get('site') or DEFAULT_RCC_SITE),
         'access_token': tok,
         'expires_at': str(record.get('expires_at') or ''),
@@ -223,12 +323,15 @@ def save_rcc_credential(config, record: dict, *, root=ROOT) -> Path:
 
 def _validate_handoff_url(url: str, base_url: str) -> str:
     raw = str(url or '').strip()
+    safe_base = validate_rcc_base_url(base_url)
     parsed = urlsplit(raw)
-    base = urlsplit(base_url)
-    if parsed.scheme != 'https' or not parsed.hostname:
+    base = urlsplit(safe_base)
+    if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
         raise Attention('Radeon Cloud 返回的授权链接格式异常。')
-    if parsed.hostname.lower() != (base.hostname or '').lower():
+    if parsed.hostname.lower().rstrip('.') != (base.hostname or '').lower().rstrip('.'):
         raise Attention('Radeon Cloud 授权链接域名与当前站点不匹配，已拒绝跳转。')
+    if parsed.port != base.port:
+        raise Attention('Radeon Cloud 授权链接端口与当前站点不匹配，已拒绝跳转。')
     return raw
 
 
@@ -319,7 +422,7 @@ def poll_rcc_auth(
     if tx_id != str(pending.get('transaction_id') or ''):
         raise Attention('授权事务编号不匹配，请使用最新生成的授权链接。')
     secret = str(pending.get('secret') or '')
-    url = str(pending.get('base_url') or RCC_SITES[DEFAULT_RCC_SITE]).rstrip('/')
+    url = validate_rcc_base_url(pending.get('base_url') or RCC_SITES[DEFAULT_RCC_SITE])
 
     client = session_factory()
     try:
@@ -525,9 +628,11 @@ def rcc_ensure_ssh_key(
         cred = load_rcc_credential(config, root=root)
         if not cred:
             return {'configured': False, 'reason': 'no_token'}
-        base_url = cred['base_url'].rstrip('/')
+        base_url = validate_rcc_base_url(cred['base_url'])
         headers = _rcc_headers(cred['access_token'])
         client = session_factory()
+    else:
+        base_url = validate_rcc_base_url(base_url)
     try:
         r = client.post(
             f'{base_url}/api/cli/ssh-key',
@@ -550,7 +655,7 @@ def rcc_probe_account_and_instance(config, *, root=ROOT, session_factory=session
     cred = load_rcc_credential(config, root=root)
     if not cred:
         return {'authenticated': False, 'via': 'rcc', 'reason': 'no_token'}
-    base = cred['base_url'].rstrip('/')
+    base = validate_rcc_base_url(cred['base_url'])
     hdr = _rcc_headers(cred['access_token'])
     client = session_factory()
     try:
@@ -613,7 +718,7 @@ def rcc_create_instance(
     cred = load_rcc_credential(config, root=root)
     if not cred:
         raise Attention('尚未完成 Radeon Cloud 官方 RCC 授权。')
-    base = cred['base_url'].rstrip('/')
+    base = validate_rcc_base_url(cred['base_url'])
     hdr = _rcc_headers(cred['access_token'])
     client = session_factory()
     try:
@@ -727,7 +832,7 @@ def rcc_open_current_instance(config, *, root=ROOT, session_factory=session) -> 
     cred = load_rcc_credential(config, root=root)
     if not cred:
         raise Attention('尚未完成 Radeon Cloud 官方 RCC 授权。')
-    base = cred['base_url'].rstrip('/')
+    base = validate_rcc_base_url(cred['base_url'])
     hdr = _rcc_headers(cred['access_token'])
     client = session_factory()
     try:
@@ -762,7 +867,7 @@ def rcc_delete_instance(config, *, root=ROOT, session_factory=session) -> dict:
     cred = load_rcc_credential(config, root=root)
     if not cred:
         return {'destroyed': False, 'reason': 'no_token'}
-    base = cred['base_url'].rstrip('/')
+    base = validate_rcc_base_url(cred['base_url'])
     client = session_factory()
     try:
         r = client.delete(
@@ -785,13 +890,18 @@ def rcc_logout(config, *, root=ROOT, session_factory=session) -> dict:
     path = rcc_token_path(config, root)
     cred = load_rcc_credential(config, root=root, include_expired=True)
     if cred and cred.get('source') == 'aetherhub_rcc':
-        client = session_factory()
         try:
-            client.post(f"{cred['base_url'].rstrip('/')}/api/cli/auth/logout", json={}, headers=_rcc_headers(cred['access_token']), timeout=10)
-        except Exception:
-            pass
-        finally:
-            client.close()
+            safe_base = validate_rcc_base_url(cred['base_url'])
+        except Attention:
+            safe_base = None
+        if safe_base:
+            client = session_factory()
+            try:
+                client.post(f"{safe_base}/api/cli/auth/logout", json={}, headers=_rcc_headers(cred['access_token']), timeout=10)
+            except Exception:
+                pass
+            finally:
+                client.close()
     path.unlink(missing_ok=True)
     rcc_pending_path(config, root).unlink(missing_ok=True)
     return {'logged_out': True}

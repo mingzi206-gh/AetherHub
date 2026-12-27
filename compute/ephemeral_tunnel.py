@@ -8,6 +8,7 @@ Provider failover order (browser-friendly first):
 """
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import platform
@@ -27,12 +28,70 @@ CF_RE = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com')
 LHR_RE = re.compile(r'https://[a-z0-9-]+\.lhr\.life')
 PINGGY_RE = re.compile(r'https://[a-z0-9-]+\.[a-z0-9.-]*pinggy(?:-free)?\.link')
 
-_CF_RELEASE_URLS = {
-    ('linux', 'x86_64'): 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64',
-    ('linux', 'aarch64'): 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64',
-    ('windows', 'amd64'): 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe',
-    ('darwin', 'arm64'): 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz',
+DEFAULT_CLOUDFLARED_VERSION = '2026.12.2'
+_CF_ASSET_NAMES = {
+    ('linux', 'x86_64'): 'cloudflared-linux-amd64',
+    ('linux', 'aarch64'): 'cloudflared-linux-arm64',
+    ('windows', 'amd64'): 'cloudflared-windows-amd64.exe',
+    ('darwin', 'arm64'): 'cloudflared-darwin-arm64.tgz',
 }
+# Verified official SHA256 digests from GitHub Releases (cloudflare/cloudflared).
+CLOUDFLARED_RELEASE_SHA256 = {
+    (DEFAULT_CLOUDFLARED_VERSION, 'cloudflared-linux-amd64'): '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2',
+    (DEFAULT_CLOUDFLARED_VERSION, 'cloudflared-linux-arm64'): '4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947',
+    (DEFAULT_CLOUDFLARED_VERSION, 'cloudflared-windows-amd64.exe'): '6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264',
+    (DEFAULT_CLOUDFLARED_VERSION, 'cloudflared-darwin-arm64.tgz'): '9a01239dc2fbdb1af4b7ea7230db612069ae2e6a2ca4466ee70e18b04b7156e3',
+}
+_SHA256_RE = re.compile(r'^[0-9a-fA-F]{64}$')
+_VERSION_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{1,39}$')
+
+
+def _normalize_platform(sys_name: str | None = None, arch: str | None = None) -> tuple[str, str]:
+    sys_n = (sys_name or platform.system()).lower()
+    arch_n = (arch or platform.machine()).lower()
+    if arch_n in {'x64', 'amd64', 'x86_64'}:
+        arch_n = 'amd64' if sys_n == 'windows' else 'x86_64'
+    elif arch_n in {'arm64', 'aarch64'}:
+        arch_n = 'arm64' if sys_n == 'darwin' else 'aarch64'
+    return sys_n, arch_n
+
+
+def resolve_cloudflared_release(sys_name: str | None = None, arch: str | None = None) -> tuple[str, str, str, str] | None:
+    """Resolve pinned (version, asset_name, download_url, expected_sha256) with optional env override.
+
+    Returns None (fail-closed) if the platform is unsupported, env format is invalid, or a custom
+    version is requested without a valid 64-hex AETHERHUB_CLOUDFLARED_SHA256.
+    """
+    sys_n, arch_n = _normalize_platform(sys_name, arch)
+    asset = _CF_ASSET_NAMES.get((sys_n, arch_n))
+    if not asset or asset.endswith('.tgz'):
+        return None
+    env_ver = (os.environ.get('AETHERHUB_CLOUDFLARED_VERSION') or '').strip()
+    version = env_ver or DEFAULT_CLOUDFLARED_VERSION
+    if not _VERSION_RE.fullmatch(version):
+        return None
+    env_sha = (os.environ.get('AETHERHUB_CLOUDFLARED_SHA256') or '').strip()
+    if env_sha:
+        if not _SHA256_RE.fullmatch(env_sha):
+            return None
+        expected_sha = env_sha.lower()
+    else:
+        expected_sha = CLOUDFLARED_RELEASE_SHA256.get((version, asset))
+        if not expected_sha:
+            return None
+    url = f'https://github.com/cloudflare/cloudflared/releases/download/{version}/{asset}'
+    return version, asset, url, expected_sha
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def find_cloudflared(data_root: Path | None = None) -> Path | None:
@@ -48,29 +107,39 @@ def find_cloudflared(data_root: Path | None = None) -> Path | None:
 
 
 def download_cloudflared(data_root: Path) -> Path | None:
-    """Best-effort rootless download of single-binary cloudflared into <data_root>/bin/."""
-    sys_name = platform.system().lower()
-    arch = platform.machine().lower()
-    if arch in {'x64', 'amd64', 'x86_64'}:
-        arch = 'amd64' if sys_name == 'windows' else 'x86_64'
-    elif arch in {'arm64', 'aarch64'}:
-        arch = 'arm64' if sys_name == 'darwin' else 'aarch64'
-    url = _CF_RELEASE_URLS.get((sys_name, arch))
-    if not url or url.endswith('.tgz'):
+    """Pinned, SHA256-verified rootless download of cloudflared into <data_root>/bin/."""
+    resolved = resolve_cloudflared_release()
+    if resolved is None:
         return None
+    _version, asset, url, expected_sha = resolved
     bin_dir = Path(data_root) / 'bin'
     bin_dir.mkdir(parents=True, exist_ok=True)
-    target = bin_dir / ('cloudflared.exe' if sys_name == 'windows' else 'cloudflared')
+    target = bin_dir / ('cloudflared.exe' if asset.endswith('.exe') else 'cloudflared')
+    if target.is_file():
+        try:
+            if _file_sha256(target).lower() == expected_sha:
+                if os.name != 'nt':
+                    target.chmod(0o755)
+                return target
+            target.unlink(missing_ok=True)
+        except OSError:
+            return None
     part = target.with_suffix(target.suffix + '.part')
+    s = gateway_session()
     try:
-        s = gateway_session()
+        hasher = hashlib.sha256()
         with s.get(url, stream=True, timeout=(15, 90), allow_redirects=True) as r:
             if not r.ok:
+                part.unlink(missing_ok=True)
                 return None
             with part.open('wb') as out:
                 for chunk in r.iter_content(256 * 1024):
                     if chunk:
                         out.write(chunk)
+                        hasher.update(chunk)
+        if hasher.hexdigest().lower() != expected_sha:
+            part.unlink(missing_ok=True)
+            return None
         part.replace(target)
         if os.name != 'nt':
             target.chmod(0o755)
@@ -78,6 +147,11 @@ def download_cloudflared(data_root: Path) -> Path | None:
     except Exception:
         part.unlink(missing_ok=True)
         return None
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
 
 
 def _is_url_reachable(url: str, probe_path: str = '/healthz', wait_sec: float = 12.0) -> bool:

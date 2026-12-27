@@ -22,17 +22,77 @@ import urllib.request
 SERVER_NAME = 'aetherhub'
 SERVER_VERSION = '2.3.0'
 DEFAULT_PROTOCOL_VERSION = '2024-11-05'
-PAID_MACHINES = frozenset({'colab-a100'})
+FREE_COLAB_MACHINES = frozenset({'colab-t4', 'colab-free', 'colab-cpu'})
+FREE_COLAB_ACCELS = frozenset({'T4', 'CPU', 'NONE'})
+PAID_MACHINES = frozenset({'colab-a100', 'colab-g4', 'colab-h100', 'colab-l4', 'colab-v100', 'colab-pro'})
+PAID_COLAB_ACCELS = frozenset({'A100', 'G4', 'H100', 'L4', 'V100', 'TPU'})
 MANUAL_BOOT_URLS = {
     'modelscope-nvidia': 'https://www.modelscope.cn/my/mynotebook',
     'modelscope-amd': 'https://www.modelscope.cn/my/mynotebook',
 }
 
 _SENSITIVE_KEY_RE = re.compile(
-    r'(api[_-]?key|gateway[_-]?key|secret|password|passwd|cookie|csrf|access[_-]?token|refresh[_-]?token|hf[_-]?token|modelscope[_-]?token)',
+    r'(api[_-]?key|gateway[_-]?key|secret|password|passwd|cookie|set[_-]?cookie|csrf|'
+    r'access[_-]?token|refresh[_-]?token|hf[_-]?token|modelscope[_-]?token|'
+    r'rcc[_-]?token|kaggle[_-]?key|kaggle[_-]?token|auth[_-]?token|id[_-]?token|'
+    r'admin[_-]?token|sdk[_-]?token|authorization|x-aetherhub-admin-token|'
+    r'x-workbench-token|passcode|private[_-]?key|m_session_id)',
     re.IGNORECASE,
 )
-_SECRET_VALUE_RE = re.compile(r'\b(sk-ah-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{12,})\b')
+_SECRET_VALUE_RE = re.compile(
+    r'(?:'
+    r'\bsk-ah-[A-Za-z0-9_-]{8,}\b'
+    r'|\bah-admin-[A-Za-z0-9_-]{8,}\b'
+    r'|\bhf_[A-Za-z0-9]{12,}\b'
+    r'|\brcc_[A-Za-z0-9._-]{8,}\b'
+    r'|\bms-[A-Za-z0-9_-]{12,}\b'
+    r'|\bKGAT_[A-Za-z0-9._-]{12,}\b'
+    r'|\bya29\.[A-Za-z0-9._-]{16,}'
+    r'|(?<![A-Za-z0-9_-])1//[A-Za-z0-9._-]{16,}'
+    r'|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b'
+    r')'
+)
+_CONTEXTUAL_SECRET_PATTERNS = (
+    (re.compile(r'(?i)\b(Authorization\s*:\s*Bearer\s+)[^\s\'",;}{]+'), r'\1[REDACTED]'),
+    (re.compile(r'(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}'), r'\1[REDACTED]'),
+    (re.compile(r'(?i)\b((?:Set-)?Cookie\s*:\s*)[^\r\n]+'), r'\1[REDACTED]'),
+    (re.compile(r'(?i)\b(m_session_id|__Host-oneclick[^=\s;]*|aetherhub_admin|sessionid|csrftoken|csrf_token)\s*=\s*[^;\s,\'"}]+'), r'\1=[REDACTED]'),
+    (
+        re.compile(
+            r'(?i)(["\']?(?:AccessToken|MODELSCOPE_API_TOKEN|MODELSCOPE_SDK_TOKEN|modelscope_token|'
+            r'HF_TOKEN|HUGGING_FACE_HUB_TOKEN|KAGGLE_KEY|KAGGLE_API_TOKEN|kaggle_key|'
+            r'AETHERHUB_ADMIN_TOKEN|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|'
+            r'access_token|refresh_token|api_key|client_secret)["\']?\s*[:=]\s*["\']?)'
+            r'([^\s"\',;}{]{8,})(["\']?)'
+        ),
+        r'\1[REDACTED]\3',
+    ),
+    (re.compile(r'(?i)("username"\s*:\s*"[^"]+"\s*,\s*"key"\s*:\s*")([^"]{8,})(")'), r'\1[REDACTED]\3'),
+    (re.compile(r'(?i)("key"\s*:\s*")([^"]{8,})("\s*,\s*"username"\s*:\s*"[^"]+")'), r'\1[REDACTED]\3'),
+)
+_DYNAMIC_SECRET_ENV_KEYS = (
+    'MODELSCOPE_API_TOKEN',
+    'MODELSCOPE_SDK_TOKEN',
+    'HF_TOKEN',
+    'HUGGING_FACE_HUB_TOKEN',
+    'KAGGLE_KEY',
+    'KAGGLE_API_TOKEN',
+    'AETHERHUB_ADMIN_TOKEN',
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_AUTH_TOKEN',
+    'RCC_ACCESS_TOKEN',
+)
+
+
+def _redact_text(text: str) -> str:
+    cleaned = _SECRET_VALUE_RE.sub('[REDACTED]', text)
+    for pattern, repl in _CONTEXTUAL_SECRET_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    for env_key in _DYNAMIC_SECRET_ENV_KEYS:
+        val = str(os.environ.get(env_key) or '').strip()
+        if len(val) >= 10 and val in cleaned:
+            cleaned = cleaned.replace(val, '[REDACTED]')
+    return cleaned
 
 
 def redact_secrets(value):
@@ -46,9 +106,169 @@ def redact_secrets(value):
         return cleaned
     if isinstance(value, list):
         return [redact_secrets(item) for item in value]
+    if isinstance(value, tuple):
+        return [redact_secrets(item) for item in value]
     if isinstance(value, str):
-        return _SECRET_VALUE_RE.sub('[REDACTED]', value)
+        return _redact_text(value)
     return value
+
+
+def _is_paid_env_enabled() -> bool:
+    return os.environ.get('AETHERHUB_MCP_ALLOW_PAID', '').strip().lower() in {'1', 'true', 'yes'}
+
+
+def _is_paid_deploy_request(machine: str, colab_gpu_order: list | None = None) -> tuple[bool, str]:
+    mach_low = str(machine or '').strip().lower()
+    if mach_low in PAID_MACHINES:
+        return True, mach_low
+    if mach_low.startswith('colab-') and mach_low not in FREE_COLAB_MACHINES:
+        return True, mach_low
+    if isinstance(colab_gpu_order, list):
+        for raw_gpu in colab_gpu_order:
+            gpu = str(raw_gpu or '').strip().upper()
+            if gpu and gpu not in FREE_COLAB_ACCELS:
+                return True, f'{mach_low or "colab"} (gpu={gpu})'
+    return False, ''
+
+
+def _paid_guardrail_response(action: str, target: str, *, machine: str = '', include_allow_paid_hint: bool = True) -> dict:
+    hint = (
+        'Set host environment variable AETHERHUB_MCP_ALLOW_PAID=1 in your MCP server config '
+        '(and obtain explicit user confirmation with allow_paid=true before retrying), '
+        'or choose a free node (radeon, modelscope-amd, modelscope-nvidia, kaggle, colab-t4, local-gpu).'
+        if include_allow_paid_hint
+        else 'Set host environment variable AETHERHUB_MCP_ALLOW_PAID=1 in your MCP server config to permit paid Colab actions, '
+        'or use a free Colab T4 / free cloud / SSH node instead.'
+    )
+    out = {
+        'submitted': False,
+        'ok': False,
+        'blocked_by_guardrail': True,
+        'guardrail_env': 'AETHERHUB_MCP_ALLOW_PAID',
+        'action': action,
+        'target': target,
+        'reason': (
+            f'Blocked by paid-GPU guardrail: {action} on {target} bills Colab Compute Units (CU). {hint}'
+        ),
+    }
+    if machine:
+        out['machine'] = machine
+    return out
+
+
+def _normalize_colab_account_key(raw: str) -> str:
+    val = str(raw or '').strip().lower()
+    if not val:
+        return ''
+    if val.startswith('token.'):
+        val = val[len('token.'):]
+    if val.endswith('.json'):
+        val = val[:-len('.json')]
+    return val
+
+
+def _match_colab_runtimes(runtimes: list, account: str = '', endpoint: str = '') -> list[dict]:
+    acc_key = _normalize_colab_account_key(account)
+    ep_clean = str(endpoint or '').strip()
+    matches: list[dict] = []
+    for item in runtimes or []:
+        if not isinstance(item, dict):
+            continue
+        if ep_clean and str(item.get('endpoint') or '').strip() != ep_clean:
+            continue
+        if acc_key:
+            item_keys = {
+                _normalize_colab_account_key(item.get('account') or ''),
+                _normalize_colab_account_key(item.get('account_label') or ''),
+            }
+            if acc_key not in item_keys:
+                continue
+        matches.append(item)
+    return matches
+
+
+def _is_paid_colab_runtime_entry(rt: dict) -> bool:
+    accel = str((rt or {}).get('accelerator') or '').strip().upper()
+    if not accel:
+        return True
+    if accel in FREE_COLAB_ACCELS:
+        return False
+    return True
+
+
+def _extract_radeon_credits_summary(platforms: dict, state: dict) -> tuple[dict, dict]:
+    """Build a normalized Radeon Cloud credit & quota summary and non-mutating enriched platforms dict."""
+    enriched_platforms = {k: (dict(v) if isinstance(v, dict) else v) for k, v in (platforms or {}).items()}
+    rad = enriched_platforms.get('radeon') if isinstance(enriched_platforms.get('radeon'), dict) else {}
+    login = str(rad.get('login') or 'unknown')
+    runtime = str(rad.get('runtime') or 'unknown')
+    unlimited = bool(rad.get('unlimited_credits'))
+
+    remaining = None
+    quota = rad.get('quota') if isinstance(rad.get('quota'), dict) else None
+    if quota is not None and isinstance(quota.get('remaining'), (int, float)) and not isinstance(quota.get('remaining'), bool):
+        remaining = quota['remaining']
+    elif isinstance(rad.get('credits_remaining'), (int, float)) and not isinstance(rad.get('credits_remaining'), bool):
+        remaining = rad['credits_remaining']
+    elif isinstance(rad.get('credits'), (int, float)) and not isinstance(rad.get('credits'), bool):
+        remaining = rad['credits']
+    else:
+        health_svcs = (state.get('health') or {}).get('services') or {}
+        if isinstance(health_svcs, dict):
+            for info in health_svcs.values():
+                if not isinstance(info, dict):
+                    continue
+                val = info.get('credits_remaining')
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    remaining = val
+                    break
+
+    if unlimited:
+        quota_state = 'unlimited'
+    elif remaining is not None:
+        quota_state = 'reported'
+    else:
+        raw_qs = str(rad.get('quota_state') or '').strip()
+        if raw_qs:
+            quota_state = raw_qs
+        elif login in {'unconfigured', 'expired'}:
+            quota_state = login
+        else:
+            quota_state = 'unavailable'
+
+    if rad:
+        if remaining is not None:
+            rad['credits_remaining'] = remaining
+            if not isinstance(rad.get('quota'), dict):
+                rad['quota'] = {'remaining': remaining, 'unit': 'credits'}
+            rad['quota_state'] = 'unlimited' if unlimited else 'reported'
+        elif unlimited:
+            rad['quota_state'] = 'unlimited'
+        enriched_platforms['radeon'] = rad
+
+    if unlimited:
+        summary_text = 'unlimited credits'
+    elif remaining is not None:
+        summary_text = f'{remaining} credits remaining'
+    elif login == 'unconfigured':
+        summary_text = 'unconfigured (sign in to Radeon Cloud to inspect credits)'
+    elif login == 'expired':
+        summary_text = 'session expired (re-authenticate to inspect credits)'
+    else:
+        summary_text = f'credits {quota_state}'
+
+    credits_obj: dict = {
+        'login': login,
+        'runtime': runtime,
+        'remaining': remaining,
+        'unit': 'credits',
+        'unlimited': unlimited,
+        'quota_state': quota_state,
+        'summary': summary_text,
+    }
+    if isinstance(rad.get('pool_status'), dict):
+        credits_obj['pool_status'] = dict(rad['pool_status'])
+    return enriched_platforms, credits_obj
 
 
 def validate_loopback_url(raw_url: str) -> str:
@@ -98,14 +318,16 @@ class AetherHubClient:
             'serve', '--daemon', '--host', host, '--port', str(port),
         ]
         try:
-            subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=15.0,
-                check=False,
-            )
+            run_kwargs: dict = {
+                'stdin': subprocess.DEVNULL,
+                'stdout': subprocess.DEVNULL,
+                'stderr': subprocess.DEVNULL,
+                'timeout': 15.0,
+                'check': False,
+            }
+            if os.name == 'nt':
+                run_kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            subprocess.run(cmd, **run_kwargs)
         except Exception:
             return False
         deadline = time.monotonic() + 12.0
@@ -187,7 +409,7 @@ class AetherHubClient:
                     detail = str(err_val.get('message') if isinstance(err_val, dict) else err_val)
             except ValueError:
                 pass
-            raise RuntimeError(f'AetherHub API HTTP {exc.code}: {detail[:300]}') from exc
+            raise RuntimeError(f'AetherHub API HTTP {exc.code}: {_redact_text(detail[:300])}') from exc
         except urllib.error.URLError as exc:
             if retry_boot and self._try_auto_start():
                 return self._request_json(
@@ -236,8 +458,9 @@ TOOL_DEFINITIONS = [
         'name': 'aetherhub_compute_status',
         'description': (
             'Inspect local GPU (CUDA / ROCm / Apple Silicon Metal unified memory), Ollama, llama.cpp, '
-            'self-hosted SSH hosts, and cloud GPU platforms (ModelScope 24G/192G, Radeon Cloud 48G, '
-            'Kaggle Dual T4, Google Colab pool) including auth, runtime, and remaining quotas.'
+            'self-hosted SSH hosts, and cloud GPU platforms (ModelScope 24G/192G, Radeon Cloud 48G '
+            'including remaining credits and quota state, Kaggle Dual T4, Google Colab pool) including '
+            'auth, runtime, and remaining quotas.'
         ),
         'inputSchema': {
             'type': 'object',
@@ -304,7 +527,8 @@ TOOL_DEFINITIONS = [
         'description': (
             'Submit an asynchronous model deployment to a compute node (returns batch_id & job_id). '
             'Radeon Cloud 48GB automatically queues and retries until a GPU lands. '
-            'Paid Colab Pro nodes (colab-a100) are blocked by default until the user explicitly confirms allow_paid=true.'
+            'Paid Colab Pro nodes (colab-a100, colab-g4, colab-h100, colab-l4, etc.) are blocked by default '
+            'unless the host sets AETHERHUB_MCP_ALLOW_PAID=1 (and the user explicitly confirms allow_paid=true).'
         ),
         'inputSchema': {
             'type': 'object',
@@ -581,6 +805,7 @@ class AetherHubMcpServer:
         state = self.client.get('/api/state')
         local = state.get('local') or {}
         ssh = (state.get('release') or {}).get('machines') or []
+        platforms, radeon_credits = _extract_radeon_credits_summary(comp.get('platforms') or {}, state)
         return {
             'refreshing': bool(comp.get('refreshing')),
             'local': {
@@ -593,7 +818,8 @@ class AetherHubMcpServer:
                 'llama_ready': bool((local.get('llama') or {}).get('running') or (local.get('llama') or {}).get('binary')),
             },
             'ssh_machines': ssh,
-            'cloud_platforms': comp.get('platforms') or {},
+            'cloud_platforms': platforms,
+            'radeon_credits': radeon_credits,
         }
 
     def _tool_list_models(self, args: dict) -> dict:
@@ -739,18 +965,15 @@ class AetherHubMcpServer:
         if not model or not machine:
             raise ValueError('model 与 machine 均为必填参数。')
 
-        allow_paid = bool(args.get('allow_paid')) or os.environ.get('AETHERHUB_MCP_ALLOW_PAID') == '1'
-        if machine in PAID_MACHINES and not allow_paid:
-            return {
-                'submitted': False,
-                'blocked_by_guardrail': True,
-                'machine': machine,
-                'reason': (
-                    f'Blocked by paid-GPU guardrail: {machine} bills Colab Compute Units (CU). '
-                    'Ask the user for explicit confirmation before retrying with allow_paid=true, '
-                    'or choose a free node (radeon, modelscope-amd, modelscope-nvidia, kaggle, colab-t4, local-gpu).'
-                ),
-            }
+        is_paid, paid_target = _is_paid_deploy_request(machine, args.get('colab_gpu_order'))
+        paid_allowed = _is_paid_env_enabled() and (args.get('allow_paid') is not False)
+        if is_paid and not paid_allowed:
+            return _paid_guardrail_response(
+                'aetherhub_deploy',
+                paid_target or machine,
+                machine=machine,
+                include_allow_paid_hint=True,
+            )
 
         row: dict = {'model': model, 'machine': machine}
         if isinstance(args.get('context'), int) and args['context'] >= 1024:
@@ -996,12 +1219,58 @@ class AetherHubMcpServer:
 
         raise ValueError(f'Unsupported auth_flow action: {action!r}')
 
+    def _guard_paid_colab_target(self, action_name: str, *, account: str = '', endpoint: str = '', target: str = '') -> dict | None:
+        """Enforce host-side AETHERHUB_MCP_ALLOW_PAID=1 before adopting, leasing, allocating, or submitting paid Colab work."""
+        if _is_paid_env_enabled():
+            return None
+        tgt_low = str(target or '').strip().lower()
+        if tgt_low in PAID_MACHINES or (tgt_low.startswith('colab-') and tgt_low not in FREE_COLAB_MACHINES):
+            return _paid_guardrail_response(action_name, tgt_low, include_allow_paid_hint=False)
+        try:
+            listing = self.client.get('/api/colab/runtimes')
+        except Exception:
+            return _paid_guardrail_response(
+                action_name,
+                endpoint or account or target or 'colab',
+                include_allow_paid_hint=False,
+            )
+        runtimes = listing.get('runtimes') if isinstance(listing, dict) else []
+        matches = _match_colab_runtimes(runtimes, account=account, endpoint=endpoint)
+        if not matches:
+            return _paid_guardrail_response(
+                action_name,
+                endpoint or account or target or 'colab (unverified/new runtime)',
+                include_allow_paid_hint=False,
+            )
+        paid_matches = [rt for rt in matches if _is_paid_colab_runtime_entry(rt)]
+        if paid_matches:
+            accels = sorted({str(rt.get('accelerator') or 'GPU').upper() for rt in paid_matches})
+            resp = _paid_guardrail_response(
+                action_name,
+                f"colab ({'/'.join(accels)})",
+                include_allow_paid_hint=False,
+            )
+            resp['accelerators'] = accels
+            return resp
+        return None
+
     def _tool_colab_runtimes(self, args: dict) -> dict:
         action = str(args.get('action') or 'list').strip().lower()
         if action == 'list':
             path = '/api/colab/runtimes?refresh=1' if bool(args.get('refresh')) else '/api/colab/runtimes'
             return self.client.get(path)
+        if action == 'allocate':
+            if not _is_paid_env_enabled():
+                return _paid_guardrail_response('colab_runtimes:allocate', 'colab', include_allow_paid_hint=False)
+            raise ValueError('Unsupported colab_runtimes action: "allocate". Use aetherhub_deploy or list/adopt/lease/unassign.')
         if action in {'adopt', 'lease'}:
+            blocked = self._guard_paid_colab_target(
+                f'colab_runtimes:{action}',
+                account=str(args.get('account') or ''),
+                endpoint=str(args.get('endpoint') or ''),
+            )
+            if blocked is not None:
+                return blocked
             body: dict = {
                 'account': str(args.get('account') or ''),
                 'endpoint': str(args.get('endpoint') or ''),
@@ -1031,8 +1300,19 @@ class AetherHubMcpServer:
             limit = max(1, min(int(args.get('limit') or 20), 50))
             return self.client.get(f'/api/cloud/tasks?limit={limit}')
         if action == 'submit':
+            target = str(args.get('target') or 'colab').strip()
+            target_low = target.lower()
+            if target_low == 'colab' or target_low.startswith('colab'):
+                blocked = self._guard_paid_colab_target(
+                    'cloud_task:submit',
+                    account=str(args.get('account') or ''),
+                    endpoint=str(args.get('endpoint') or ''),
+                    target=target,
+                )
+                if blocked is not None:
+                    return blocked
             body: dict = {
-                'target': str(args.get('target') or 'colab'),
+                'target': target or 'colab',
                 'command': str(args.get('command') or ''),
                 'script': str(args.get('script') or ''),
                 'workdir': str(args.get('workdir') or ''),
@@ -1098,12 +1378,12 @@ class AetherHubMcpServer:
         }
         fn = handlers.get(name)
         if fn is None:
-            return {'error': f'Unknown tool: {name}'}, True
+            return redact_secrets({'error': f'Unknown tool: {name}'}), True
         try:
             payload = redact_secrets(fn(args))
             return payload, False
         except Exception as exc:
-            return {'error': str(exc)}, True
+            return redact_secrets({'error': str(exc)}), True
 
     def handle_message(self, msg: dict) -> dict | None:
         """Process one JSON-RPC 2.0 message and return a response dict (or None for notifications)."""
@@ -1130,12 +1410,12 @@ class AetherHubMcpServer:
                     'serverInfo': {'name': SERVER_NAME, 'version': SERVER_VERSION},
                     'instructions': (
                         'AetherHub local & cloud GPU compute orchestrator MCP. '
-                        'Always check aetherhub_status and aetherhub_compute_status before deploying; '
-                        'prefer local or free cloud GPUs (ModelScope 192G/24G, Radeon 48G auto-queueing, '
-                        'Kaggle Dual T4, Colab free T4); never pass allow_paid=true without explicit user consent; '
-                        'use aetherhub_infer to offload subtasks to live deployed models, aetherhub_cloud_task for '
-                        'detached downloads/scripts immune to 30s timeouts, aetherhub_colab_runtimes to adopt/lease/'
-                        'unassign browser Colab GPUs, and aetherhub_stop_service when done.'
+                        'Always check aetherhub_status and aetherhub_compute_status (including Radeon Cloud remaining credits) '
+                        'before deploying; prefer local or free cloud GPUs (ModelScope 192G/24G, Radeon 48G auto-queueing, '
+                        'Kaggle Dual T4, Colab free T4); paid Colab nodes/adopt/tasks require host env AETHERHUB_MCP_ALLOW_PAID=1 '
+                        'and explicit user consent; use aetherhub_infer to offload subtasks to live deployed models, '
+                        'aetherhub_cloud_task for detached downloads/scripts immune to 30s timeouts, '
+                        'aetherhub_colab_runtimes to inspect/adopt/lease/unassign Colab GPUs, and aetherhub_stop_service when done.'
                     ),
                 },
             }
@@ -1161,7 +1441,7 @@ class AetherHubMcpServer:
 
         if req_id is None:
             return None
-        return {'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32601, 'message': f'Method not found: {method}'}}
+        return {'jsonrpc': '2.0', 'id': req_id, 'error': {'code': -32601, 'message': _redact_text(f'Method not found: {method}')}}
 
 
 def serve_stdio(server: AetherHubMcpServer, stdin=None, stdout=None):

@@ -123,27 +123,58 @@ class Relay:
         self.base = ''
         self.headers = {}
         self.queues = {}
+        self.active_non_probe_ids: set[str] = set()
         self.buffer = ''
         self.connect_lock = asyncio.Lock()
         self.send_lock = asyncio.Lock()
         self.stamp = None
         self.last_activity: float = 0.0
+        self.last_response_activity: float = 0.0
         self.last_error: str = ''
         self._consecutive_timeouts: int = 0
 
+    def has_active_streams(self, *, exclude_id: str | None = None) -> bool:
+        """Return True if at least one active non-probe inference/WebSocket stream is currently in flight."""
+        return any(
+            rid in self.queues and rid != exclude_id
+            for rid in self.active_non_probe_ids
+        )
+
     def note_activity(self):
-        self.last_activity = time.monotonic()
+        now = time.monotonic()
+        self.last_activity = now
+        self.last_response_activity = now
         self.last_error = ''
         self._consecutive_timeouts = 0
 
-    async def record_timeout(self, reason: str = '') -> bool:
+    async def record_timeout(self, reason: str = '', *, is_probe: bool = False) -> bool:
+        reason_str = str(reason or '')
+        is_probe_disconnect = reason_str.startswith('probe_disconnect')
+        is_probe_event = bool(
+            is_probe
+            or is_probe_disconnect
+            or any(reason_str.endswith(p) or f' {p}' in reason_str for p in _PROBE_PATHS)
+        )
+        # Never tear down the shared PTY WebSocket due to a health probe timeout/disconnect while
+        # active inference streams are in flight (prevents killing long Prefill / SSE generations).
+        if is_probe_event and self.has_active_streams():
+            log.info(
+                'Suppressing Radeon PTY relay reset on %s while %s active stream(s) are in flight',
+                reason_str or 'probe',
+                len(self.active_non_probe_ids),
+            )
+            return False
+        if is_probe_disconnect and self.last_response_activity > 0.0 and (time.monotonic() - self.last_response_activity) < 15.0:
+            log.info('Suppressing Radeon PTY relay reset on %s due to recent remote response activity', reason_str)
+            return False
+
         self._consecutive_timeouts += 1
-        self.last_error = f'timeout ({reason})' if reason else 'timeout'
+        self.last_error = f'timeout ({reason_str})' if reason_str else 'timeout'
         if self._consecutive_timeouts >= 2:
             log.warning(
                 'Radeon PTY relay hit %s consecutive timeouts (%s); closing WebSocket for reconnect',
                 self._consecutive_timeouts,
-                reason or 'unknown',
+                reason_str or 'unknown',
             )
             self._consecutive_timeouts = 0
             await self.close()
@@ -304,7 +335,9 @@ class Relay:
             async for message in self.ws:
                 if message.type == WSMsgType.TEXT:
                     for packet in self.decode(message.data):
-                        self.last_activity = time.monotonic()
+                        now = time.monotonic()
+                        self.last_activity = now
+                        self.last_response_activity = now
                         req_id = packet.get('id')
                         queue = self.queues.get(req_id)
                         if queue is not None:
@@ -354,20 +387,24 @@ class Relay:
             await self.close()
             raise
 
-    async def open(self, kind, **fields):
+    async def open(self, kind, *, is_probe: bool = False, **fields):
         await self.connect()
         identity = uuid.uuid4().hex
         queue = asyncio.Queue(maxsize=self.queue_maxsize)
         self.queues[identity] = queue
+        if not is_probe:
+            self.active_non_probe_ids.add(identity)
         try:
             await self.send({'id': identity, 'kind': kind, **fields})
         except Exception:
             self.queues.pop(identity, None)
+            self.active_non_probe_ids.discard(identity)
             raise
         return identity, queue
 
     async def release(self, identity, kind):
         self.queues.pop(identity, None)
+        self.active_non_probe_ids.discard(identity)
         if self.ws and not self.ws.closed:
             try:
                 await self.send({'id': identity, 'kind': kind})
@@ -454,6 +491,7 @@ async def forward(request):
         body = await request.read()
         identity, queue = await relay.open(
             'http',
+            is_probe=is_probe,
             method=request.method,
             path=request.rel_url.raw_path_qs,
             headers={k: v for k, v in request.headers.items() if k.lower() not in HOP},
@@ -490,7 +528,7 @@ async def forward(request):
     except asyncio.TimeoutError:
         log.warning('Bridge request timed out (%s %s)', request.method, request.path)
         if hasattr(relay, 'record_timeout'):
-            await relay.record_timeout(f'{request.method} {request.path}')
+            await relay.record_timeout(f'{request.method} {request.path}', is_probe=is_probe)
         if response and response.prepared:
             if request.transport:
                 request.transport.close()
@@ -500,8 +538,14 @@ async def forward(request):
             status=502,
         )
     except (ConnectionResetError, asyncio.CancelledError):
-        if response is None and is_probe and (time.monotonic() - started) >= 2.5 and hasattr(relay, 'record_timeout'):
-            asyncio.create_task(relay.record_timeout(f'probe_disconnect {request.path}'))
+        if (
+            response is None
+            and is_probe
+            and (time.monotonic() - started) >= 2.5
+            and hasattr(relay, 'record_timeout')
+            and not (hasattr(relay, 'has_active_streams') and relay.has_active_streams(exclude_id=identity))
+        ):
+            asyncio.create_task(relay.record_timeout(f'probe_disconnect {request.path}', is_probe=True))
         raise
     except Exception as error:
         log.warning('Bridge request failed (%s %s): %s', request.method, request.path, type(error).__name__)

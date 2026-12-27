@@ -4,6 +4,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
+import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -15,12 +17,24 @@ import requests
 from compute import radeon_rcc
 from gateway import session
 
+log = logging.getLogger('aetherhub.radeon_reconciler')
+
 RECLAIMED_INSTANCE_STATUSES = frozenset({'not_found', 'stopped', 'deleted', 'terminated'})
 ALIVE_INSTANCE_STATUSES = frozenset({'running', 'ready'})
+QUEUED_INSTANCE_STATUSES = frozenset({
+    'queued', 'allocating', 'pending', 'creating', 'starting', 'initializing', 'waiting_for_gpu',
+})
 STOP_JOB_ACTIONS = frozenset({'release_stop', 'stop_service', 'shutdown_all'})
+_POST_ALLOCATION_STAGE_HINTS = (
+    '下载推理引擎', '下载引擎源码', '编译', '下载模型权重', '下载视觉编码器',
+    '校验权重', '加载模型进显存', '云端服务已启动', '已开机就绪', '已通过官方 RCC 通道就绪',
+)
 
 DEFAULT_RECONCILE_INTERVAL_SEC = 60.0
 DEFAULT_KEEPALIVE_INTERVAL_SEC = 240.0
+DEFAULT_QUEUE_TIMEOUT_SEC = 1800.0
+DEFAULT_QUEUE_HEARTBEAT_SEC = 60.0
+DEFAULT_QUEUE_PROBE_INTERVAL_SEC = 30.0
 MAX_NET_BACKOFF_SEC = 300.0
 RECENT_TRAFFIC_WINDOW_SEC = 3600.0
 REQUEUE_WINDOW_SEC = 6 * 3600.0
@@ -176,10 +190,14 @@ class RadeonReconciler:
         bridge_manager=None,
         broadcast=None,
         rcc_probe_fn=None,
+        rcc_cancel_fn=None,
         clock_mono=time.monotonic,
         clock_wall=time.time,
         reconcile_interval_sec: float = DEFAULT_RECONCILE_INTERVAL_SEC,
         keepalive_interval_sec: float = DEFAULT_KEEPALIVE_INTERVAL_SEC,
+        queue_timeout_sec: float | None = None,
+        queue_heartbeat_interval_sec: float | None = None,
+        queue_probe_interval_sec: float = DEFAULT_QUEUE_PROBE_INTERVAL_SEC,
     ):
         self.config = config
         self.delivery = delivery
@@ -188,10 +206,14 @@ class RadeonReconciler:
         self.bridge_manager = bridge_manager
         self.broadcast = broadcast or (lambda *a, **kw: None)
         self.rcc_probe_fn = rcc_probe_fn or _lightweight_rcc_probe
+        self.rcc_cancel_fn = rcc_cancel_fn if rcc_cancel_fn is not None else radeon_rcc.rcc_delete_instance
         self.clock_mono = clock_mono
         self.clock_wall = clock_wall
         self.reconcile_interval_sec = max(0.0, float(reconcile_interval_sec))
         self.keepalive_interval_sec = max(0.0, float(keepalive_interval_sec))
+        self._explicit_queue_timeout_sec = queue_timeout_sec
+        self._explicit_queue_heartbeat_sec = queue_heartbeat_interval_sec
+        self.queue_probe_interval_sec = max(0.0, float(queue_probe_interval_sec))
         self._requeue_clock = (
             clock_wall if (clock_mono is time.monotonic and clock_wall is not time.time) else clock_mono
         )
@@ -203,6 +225,8 @@ class RadeonReconciler:
         self._net_error_streak: dict[str, int] = {}
         self._alerts: list[dict] = []
         self._requeue_ts: list[float] = []
+        self._queue_state: dict[str, dict] = {}
+        self._queue_timed_out: dict[str, dict] = {}
 
     def shutdown(self, wait: bool = False) -> None:
         try:
@@ -219,6 +243,547 @@ class RadeonReconciler:
             return
         with self.lock:
             self._alerts = [a for a in self._alerts if a.get('service_id') != service_id]
+
+    def queue_status_snapshot(self) -> dict[str, dict]:
+        """Return active and recently timed-out Radeon deployment queue telemetry for UI/logs."""
+        with self.lock:
+            out: dict[str, dict] = {}
+            for key, st in self._queue_state.items():
+                out[key] = {k: copy.deepcopy(v) for k, v in st.items() if not k.startswith('_')}
+            for key, st in self._queue_timed_out.items():
+                if key not in out:
+                    out[key] = {k: copy.deepcopy(v) for k, v in st.items() if not k.startswith('_')}
+            return out
+
+    def _resolve_queue_timeout_sec(self) -> float | None:
+        if self._explicit_queue_timeout_sec is not None:
+            val = float(self._explicit_queue_timeout_sec)
+            return val if val > 0 else None
+        gw = self._gateway_settings()
+        for raw in (
+            gw.get('radeon_queue_timeout_sec'),
+            (self.config or {}).get('radeon_queue_timeout_sec') if isinstance(self.config, dict) else None,
+            os.environ.get('AETHERHUB_RADEON_QUEUE_TIMEOUT_SEC'),
+        ):
+            if raw is False:
+                return None
+            if raw is None or raw == '':
+                continue
+            try:
+                num = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if num < 0:
+                return None
+            if num > 0:
+                return num
+        return DEFAULT_QUEUE_TIMEOUT_SEC
+
+    def _resolve_queue_heartbeat_sec(self) -> float:
+        if self._explicit_queue_heartbeat_sec is not None:
+            return max(1.0, float(self._explicit_queue_heartbeat_sec))
+        for raw in (
+            (self.config or {}).get('radeon_queue_heartbeat_sec') if isinstance(self.config, dict) else None,
+            os.environ.get('AETHERHUB_RADEON_QUEUE_HEARTBEAT_SEC'),
+        ):
+            if raw is None or raw == '':
+                continue
+            try:
+                num = float(raw)
+                if num > 0:
+                    return max(1.0, num)
+            except (TypeError, ValueError):
+                continue
+        return DEFAULT_QUEUE_HEARTBEAT_SEC
+
+    @staticmethod
+    def _format_duration_zh(seconds: float) -> str:
+        total = max(0, int(round(seconds)))
+        mins, secs = divmod(total, 60)
+        if mins >= 60:
+            hrs, mins = divmod(mins, 60)
+            return f'{hrs} 小时 {mins} 分 {secs} 秒'
+        if mins >= 1:
+            return f'{mins} 分 {secs} 秒'
+        return f'{secs} 秒'
+
+    @staticmethod
+    def _extract_pool_capacity(probe: dict) -> dict:
+        if not isinstance(probe, dict):
+            return {
+                'pool_status': 'probe_unavailable',
+                'pool_status_label': '池状态暂不可用',
+                'queue_position': None,
+                'queue_size': None,
+                'pool_available_slots': None,
+                'phase': '',
+                'gpu_allocated': False,
+                'remote_instance_status': '',
+                'credits_remaining': None,
+            }
+        if probe.get('authenticated') is not True:
+            reason = str(probe.get('reason') or '')
+            if reason == 'token_expired':
+                return {
+                    'pool_status': 'auth_expired',
+                    'pool_status_label': 'RCC 授权已过期',
+                    'queue_position': None,
+                    'queue_size': None,
+                    'pool_available_slots': None,
+                    'phase': 'auth_expired',
+                    'gpu_allocated': False,
+                    'remote_instance_status': '',
+                    'credits_remaining': None,
+                }
+            return {
+                'pool_status': 'probe_unavailable',
+                'pool_status_label': '池余量探测暂不可用',
+                'queue_position': None,
+                'queue_size': None,
+                'pool_available_slots': None,
+                'phase': reason,
+                'gpu_allocated': False,
+                'remote_instance_status': '',
+                'credits_remaining': None,
+            }
+
+        inst = probe.get('instance') if isinstance(probe.get('instance'), dict) else {}
+        qinfo = probe.get('queue') if isinstance(probe.get('queue'), dict) else radeon_rcc.extract_rcc_queue_info(inst)
+        inst_status = str(inst.get('status') or qinfo.get('status') or '').strip().lower()
+        phase = str(qinfo.get('phase') or inst.get('phase') or inst_status).strip().lower()
+        qpos = qinfo.get('queue_position')
+        qsize = qinfo.get('queue_size')
+        credits = probe.get('credits')
+        credits_val = float(credits) if isinstance(credits, (int, float)) and not isinstance(credits, bool) else None
+
+        # Check explicit pool capacity fields if provided by RCC API or mocks.
+        avail = None
+        for src in (probe, inst, qinfo):
+            if not isinstance(src, dict):
+                continue
+            for key in ('pool_available_slots', 'available_slots', 'free_gpus', 'remaining_slots', 'pool_available'):
+                raw = src.get(key)
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                    avail = max(0, int(raw))
+                    break
+            if avail is not None:
+                break
+        if avail is None and isinstance(qpos, int) and isinstance(qsize, int):
+            avail = max(0, qsize - qpos)
+
+        gpu_allocated = bool(
+            inst.get('ready') is True
+            or inst_status in ALIVE_INSTANCE_STATUSES
+            or qinfo.get('gpu_allocated') is True
+        )
+
+        if gpu_allocated:
+            p_status = 'gpu_allocated'
+            p_label = '已分配 GPU'
+        elif inst_status in {'pool_full', 'pool_wait_full', 'launch_queue_full'} or avail == 0 or inst_status in RECLAIMED_INSTANCE_STATUSES:
+            p_status = 'pool_full'
+            if isinstance(qpos, int) and isinstance(qsize, int):
+                p_label = f'资源池满员（排队 #{qpos}/{qsize}，余量 0）'
+            else:
+                p_label = '资源池满员（暂无空余 GPU）'
+        elif inst_status in QUEUED_INSTANCE_STATUSES or phase == 'waiting_for_gpu':
+            p_status = 'queued_waiting'
+            if isinstance(qpos, int) and isinstance(qsize, int):
+                p_label = f'排队中（#{qpos}/{qsize}）'
+            elif isinstance(qpos, int):
+                p_label = f'排队第 {qpos} 位'
+            else:
+                p_label = f'等待分配 GPU（{phase or inst_status}）'
+        else:
+            p_status = 'waiting'
+            p_label = f'等待空位（{inst_status or "unknown"}）'
+
+        return {
+            'pool_status': p_status,
+            'pool_status_label': p_label,
+            'queue_position': qpos,
+            'queue_size': qsize,
+            'pool_available_slots': avail,
+            'phase': phase,
+            'gpu_allocated': gpu_allocated,
+            'remote_instance_status': inst_status,
+            'credits_remaining': credits_val,
+        }
+
+    def _list_queued_radeon_rows(self) -> list[dict]:
+        """Collect Radeon batch rows currently waiting for a GPU slot (queued or pre-allocation running)."""
+        if self.delivery is None:
+            return []
+        data = getattr(self.delivery, 'data', None)
+        if not isinstance(data, dict):
+            return []
+        lock = getattr(self.delivery, 'lock', None)
+        if lock is not None:
+            with lock:
+                batches = copy.deepcopy(data.get('batches') or {})
+        else:
+            batches = copy.deepcopy(data.get('batches') or {})
+        rows_out: list[dict] = []
+        if not isinstance(batches, dict):
+            return rows_out
+        for batch_id, batch in batches.items():
+            if not isinstance(batch, dict):
+                continue
+            for idx, row in enumerate(batch.get('rows') or []):
+                if not isinstance(row, dict):
+                    continue
+                if row.get('machine') != 'radeon':
+                    continue
+                state = str(row.get('state') or '').strip().lower()
+                if state not in {'queued', 'running'}:
+                    continue
+                msg = str(row.get('message') or '')
+                if state == 'running' and any(hint in msg for hint in _POST_ALLOCATION_STAGE_HINTS):
+                    continue
+                rows_out.append({
+                    'key': f'{batch_id}:{idx}',
+                    'batch_id': str(batch_id),
+                    'row_index': idx,
+                    'job_id': str(row.get('job') or ''),
+                    'model': str(row.get('model') or ''),
+                    'title': str(row.get('title') or row.get('model') or f'radeon-{idx}'),
+                    'state': state,
+                    'message': msg,
+                })
+        return rows_out
+
+    def _update_row_and_job_log(
+        self,
+        batch_id: str,
+        row_index: int,
+        job_id: str,
+        *,
+        progress: dict,
+        message: str,
+        new_state: str | None = None,
+        timed_out: bool = False,
+    ) -> None:
+        if self.delivery is not None and isinstance(getattr(self.delivery, 'data', None), dict):
+            lock = getattr(self.delivery, 'lock', None)
+            def _apply_row():
+                batch = (self.delivery.data.get('batches') or {}).get(batch_id)
+                if not isinstance(batch, dict):
+                    return
+                rows = batch.get('rows') or []
+                if not (0 <= row_index < len(rows)) or not isinstance(rows[row_index], dict):
+                    return
+                row = rows[row_index]
+                row['queue_progress'] = copy.deepcopy(progress)
+                if new_state:
+                    row['state'] = new_state
+                    row['message'] = message
+                if timed_out:
+                    row['queue_timeout'] = True
+                    row.pop('job', None)
+                save_fn = getattr(self.delivery, 'save', None)
+                if callable(save_fn):
+                    try:
+                        save_fn()
+                    except Exception:
+                        pass
+            if lock is not None:
+                with lock:
+                    _apply_row()
+            else:
+                _apply_row()
+
+        if job_id and self.manager is not None:
+            runs = getattr(self.manager, 'runs', None)
+            m_lock = getattr(self.manager, 'lock', None)
+            if isinstance(runs, dict):
+                def _append_log():
+                    run = runs.get(job_id)
+                    if run is None:
+                        return
+                    val = getattr(run, 'value', None)
+                    if not isinstance(val, dict):
+                        return
+                    logs = val.setdefault('logs', [])
+                    logs.append(f'[radeon-queue] {message}')
+                    if len(logs) > 300:
+                        del logs[:-300]
+                if m_lock is not None:
+                    with m_lock:
+                        _append_log()
+                else:
+                    _append_log()
+
+    def _cancel_timed_out_deployment(self, item: dict, cap: dict) -> dict:
+        """Cleanly cancel the local waiting job and release any unallocated remote RCC queue reservation."""
+        job_id = item.get('job_id') or ''
+        local_cancelled = False
+        remote_cancelled = False
+
+        if job_id and self.manager is not None:
+            stop_fn = getattr(self.manager, 'stop', None)
+            if callable(stop_fn):
+                try:
+                    stop_fn(job_id)
+                    local_cancelled = True
+                except Exception:
+                    pass
+            if not local_cancelled:
+                runs = getattr(self.manager, 'runs', None)
+                if isinstance(runs, dict) and job_id in runs:
+                    cancel_ev = getattr(runs[job_id], 'cancel', None)
+                    if cancel_ev is not None and hasattr(cancel_ev, 'set'):
+                        cancel_ev.set()
+                        local_cancelled = True
+
+        remote_st = str(cap.get('remote_instance_status') or '').lower()
+        if (
+            not cap.get('gpu_allocated')
+            and remote_st in QUEUED_INSTANCE_STATUSES
+            and callable(self.rcc_cancel_fn)
+        ):
+            try:
+                res = self.rcc_cancel_fn(self.config)
+                remote_cancelled = bool(isinstance(res, dict) and res.get('destroyed'))
+            except Exception as exc:
+                log.warning('Failed to withdraw remote Radeon queue reservation on timeout: %s', exc)
+
+        return {'local_cancelled': local_cancelled, 'remote_cancelled': remote_cancelled}
+
+    def _reconcile_queued_deployments(
+        self,
+        now_mono: float,
+        now_wall: float,
+        *,
+        rcc_probe_cache: dict | None = None,
+    ) -> tuple[dict[str, dict], dict | None]:
+        """Track Radeon queued deployments, emit periodic heartbeats, and enforce configurable queue timeout."""
+        queued_rows = self._list_queued_radeon_rows()
+        active_keys = {item['key'] for item in queued_rows}
+
+        with self.lock:
+            for stale_key in list(self._queue_state.keys()):
+                if stale_key not in active_keys:
+                    self._queue_state.pop(stale_key, None)
+            if len(self._queue_timed_out) > 20:
+                for old_key in list(self._queue_timed_out.keys())[:-20]:
+                    self._queue_timed_out.pop(old_key, None)
+
+        if not queued_rows:
+            return {}, rcc_probe_cache
+
+        timeout_sec = self._resolve_queue_timeout_sec()
+        heartbeat_sec = self._resolve_queue_heartbeat_sec()
+        out: dict[str, dict] = {}
+        any_release_broadcast = False
+
+        for item in queued_rows:
+            key = item['key']
+            with self.lock:
+                st = self._queue_state.get(key)
+                if st is None or st.get('job_id') != item['job_id']:
+                    st = {
+                        'key': key,
+                        'batch_id': item['batch_id'],
+                        'row_index': item['row_index'],
+                        'job_id': item['job_id'],
+                        'model': item['model'],
+                        'title': item['title'],
+                        'queued_at_wall': round(now_wall, 2),
+                        '_queued_at_mono': now_mono,
+                        '_last_heartbeat_mono': None,
+                        '_last_probe_mono': None,
+                        'poll_count': 0,
+                        'heartbeat_count': 0,
+                        'status': 'waiting',
+                        'pool_status': 'waiting',
+                        'pool_status_label': '等待空位',
+                        'queue_position': None,
+                        'queue_size': None,
+                        'pool_available_slots': None,
+                        'credits_remaining': None,
+                        'phase': '',
+                        '_remote_instance_status': '',
+                        'gpu_allocated': False,
+                    }
+                    self._queue_state[key] = st
+                    self._queue_timed_out.pop(key, None)
+
+                st['poll_count'] = int(st['poll_count']) + 1
+                elapsed_sec = max(0.0, now_mono - float(st['_queued_at_mono']))
+                st['elapsed_sec'] = round(elapsed_sec, 1)
+                st['timeout_sec'] = round(timeout_sec, 1) if timeout_sec is not None else None
+                st['remaining_sec'] = (
+                    round(max(0.0, timeout_sec - elapsed_sec), 1)
+                    if timeout_sec is not None
+                    else None
+                )
+                last_probe = st.get('_last_probe_mono')
+                will_timeout = timeout_sec is not None and elapsed_sec >= timeout_sec
+                will_heartbeat = (
+                    st.get('_last_heartbeat_mono') is None
+                    or (now_mono - float(st['_last_heartbeat_mono'])) >= heartbeat_sec
+                )
+                need_probe = (
+                    last_probe is None
+                    or will_timeout
+                    or (now_mono - float(last_probe)) >= self.queue_probe_interval_sec
+                )
+
+            if need_probe:
+                if rcc_probe_cache is None:
+                    try:
+                        rcc_probe_cache = self.rcc_probe_fn(self.config) or {}
+                    except Exception as exc:
+                        rcc_probe_cache = {
+                            'authenticated': False,
+                            'reason': f'network_error:{type(exc).__name__}',
+                        }
+                cap = self._extract_pool_capacity(rcc_probe_cache)
+                with self.lock:
+                    st['_last_probe_mono'] = now_mono
+                    st['pool_status'] = cap['pool_status']
+                    st['pool_status_label'] = cap['pool_status_label']
+                    st['queue_position'] = cap['queue_position']
+                    st['queue_size'] = cap['queue_size']
+                    st['pool_available_slots'] = cap['pool_available_slots']
+                    st['credits_remaining'] = cap['credits_remaining']
+                    st['phase'] = cap['phase']
+                    st['_remote_instance_status'] = cap['remote_instance_status']
+                    st['gpu_allocated'] = cap['gpu_allocated']
+            else:
+                with self.lock:
+                    cap = {
+                        'pool_status': st['pool_status'],
+                        'pool_status_label': st['pool_status_label'],
+                        'queue_position': st['queue_position'],
+                        'queue_size': st['queue_size'],
+                        'pool_available_slots': st['pool_available_slots'],
+                        'credits_remaining': st['credits_remaining'],
+                        'phase': st['phase'],
+                        'remote_instance_status': st.get('_remote_instance_status', ''),
+                        'gpu_allocated': bool(st.get('gpu_allocated')),
+                    }
+
+            if cap['gpu_allocated']:
+                with self.lock:
+                    st['status'] = 'allocated'
+                    st['message'] = f"Radeon GPU 已分配就绪（累计排队 {self._format_duration_zh(elapsed_sec)}，轮询 {st['poll_count']} 次）"
+                    snap_item = {k: copy.deepcopy(v) for k, v in st.items() if not k.startswith('_')}
+                    self._queue_state.pop(key, None)
+                out[key] = snap_item
+                continue
+
+            if will_timeout:
+                assert timeout_sec is not None
+                teardown = self._cancel_timed_out_deployment(item, cap)
+                reason = (
+                    f"Radeon Cloud 排队等待超时（已等待 {self._format_duration_zh(elapsed_sec)}，"
+                    f"超过上限 {self._format_duration_zh(timeout_sec)}，累计轮询 {st['poll_count']} 次，"
+                    f"当前池状态：{cap['pool_status_label']}），已干净中止排队；请稍后重试或切换其他算力节点。"
+                )
+                with self.lock:
+                    st['status'] = 'timed_out'
+                    st['timed_out_at'] = round(now_wall, 2)
+                    st['reason'] = reason
+                    st['message'] = reason
+                    st['local_cancelled'] = teardown['local_cancelled']
+                    st['remote_cancelled'] = teardown['remote_cancelled']
+                    snap_item = {k: copy.deepcopy(v) for k, v in st.items() if not k.startswith('_')}
+                    self._queue_state.pop(key, None)
+                    self._queue_timed_out[key] = snap_item
+
+                log.warning(
+                    'Radeon deployment queue timed out (%s): elapsed=%.1fs timeout=%.1fs polls=%s pool=%s',
+                    key,
+                    elapsed_sec,
+                    timeout_sec,
+                    snap_item['poll_count'],
+                    cap['pool_status'],
+                )
+                self._update_row_and_job_log(
+                    item['batch_id'],
+                    item['row_index'],
+                    item['job_id'],
+                    progress=snap_item,
+                    message=reason,
+                    new_state='attention',
+                    timed_out=True,
+                )
+                self._emit_alert({
+                    'ts': round(now_wall, 2),
+                    'kind': 'radeon_queue_timeout',
+                    'service_id': f"queue:{key}",
+                    'batch_id': item['batch_id'],
+                    'row_index': item['row_index'],
+                    'machine': 'radeon',
+                    'title': item['title'],
+                    'message': reason,
+                    'elapsed_sec': snap_item['elapsed_sec'],
+                    'timeout_sec': snap_item['timeout_sec'],
+                    'poll_count': snap_item['poll_count'],
+                    'pool_status': cap['pool_status'],
+                    'queue_position': cap['queue_position'],
+                    'queue_size': cap['queue_size'],
+                    'pool_available_slots': cap['pool_available_slots'],
+                    'credits_remaining': cap['credits_remaining'],
+                    'local_cancelled': teardown['local_cancelled'],
+                    'remote_cancelled': teardown['remote_cancelled'],
+                })
+                try:
+                    self.broadcast('radeon_queue_timeout', copy.deepcopy(snap_item))
+                except Exception:
+                    pass
+                any_release_broadcast = True
+                out[key] = snap_item
+                continue
+
+            if will_heartbeat:
+                rem_part = (
+                    f"，剩余超时 {self._format_duration_zh(max(0.0, timeout_sec - elapsed_sec))}"
+                    if timeout_sec is not None
+                    else ''
+                )
+                hb_msg = (
+                    f"Radeon 排队心跳：已等待 {self._format_duration_zh(elapsed_sec)}"
+                    f"（轮询 {st['poll_count']} 次，当前池状态：{cap['pool_status_label']}{rem_part}）"
+                )
+                with self.lock:
+                    st['_last_heartbeat_mono'] = now_mono
+                    st['heartbeat_count'] = int(st['heartbeat_count']) + 1
+                    st['last_heartbeat_at'] = round(now_wall, 2)
+                    st['message'] = hb_msg
+                    snap_item = {k: copy.deepcopy(v) for k, v in st.items() if not k.startswith('_')}
+                log.info(
+                    'Radeon queue heartbeat (%s): elapsed=%.1fs polls=%s heartbeats=%s pool=%s avail=%s',
+                    key,
+                    elapsed_sec,
+                    snap_item['poll_count'],
+                    snap_item['heartbeat_count'],
+                    cap['pool_status'],
+                    cap['pool_available_slots'],
+                )
+                self._update_row_and_job_log(
+                    item['batch_id'],
+                    item['row_index'],
+                    item['job_id'],
+                    progress=snap_item,
+                    message=hb_msg,
+                )
+                try:
+                    self.broadcast('radeon_queue_heartbeat', copy.deepcopy(snap_item))
+                except Exception:
+                    pass
+                out[key] = snap_item
+            else:
+                with self.lock:
+                    out[key] = {k: copy.deepcopy(v) for k, v in st.items() if not k.startswith('_')}
+
+        if any_release_broadcast:
+            try:
+                self.broadcast('release')
+            except Exception:
+                pass
+        return out, rcc_probe_cache
 
     def _emit_alert(self, alert: dict) -> bool:
         """Deduplicate by (service_id, kind); insert newest first (capped at MAX_ALERTS) and broadcast."""
@@ -443,7 +1008,7 @@ class RadeonReconciler:
                         self._alerts = [a for a in self._alerts if a.get('service_id') != stale_sid]
             self._alerts = [
                 a for a in self._alerts
-                if a.get('kind') == 'radeon_requeued' or a.get('service_id') in ready_ids
+                if a.get('kind') in {'radeon_requeued', 'radeon_queue_timeout'} or a.get('service_id') in ready_ids
             ]
 
         # Clear alerts and reset state for any service that recovered (ready is True)
@@ -688,10 +1253,18 @@ class RadeonReconciler:
                 self._apply_cached_health(h, entry, bridge_alive)
                 reconciled_out[sid] = dict(entry)
 
+        # 5) Monitor queued Radeon deployments for periodic progress heartbeats and max queue timeout
+        queue_deployments, rcc_probe_cache = self._reconcile_queued_deployments(
+            now_mono,
+            now_wall,
+            rcc_probe_cache=rcc_probe_cache,
+        )
+
         return {
             'bridges': bridge_reconcile,
             'keepalive': keepalive_results,
             'reconciled': reconciled_out,
+            'queue_deployments': queue_deployments,
             'alerts': self.alerts_snapshot(),
             'any_radeon_ready': any_radeon_ready,
         }

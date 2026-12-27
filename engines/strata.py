@@ -1,22 +1,78 @@
 """Multi-platform Strata inference engine (CUDA & ROCm/HIP; Local / ModelScope / Radeon / Colab / Kaggle)."""
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 
 DEFAULT_STRATA_RELEASE = 'v0.2.29'
 DEFAULT_STRATA_CUDA_ASSET = 'strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz'
 DEFAULT_STRATA_ROCM_ASSET = 'strata-q4-lite-0.1.77-linux-x86_64-rocm.tar.gz'
-STRATA_MIRROR_PREFIXES = (
+# Fallback third-party GitHub reverse proxies used ONLY after official GitHub fails;
+# every downloaded payload is strictly verified against pinned/override SHA256 before extraction.
+STRATA_FALLBACK_MIRROR_PREFIXES = (
     'https://gh-proxy.org/',
     'https://cdn.gh-proxy.org/',
     'https://gh-proxy.com/',
     'https://ghfast.top/',
 )
+STRATA_MIRROR_PREFIXES = STRATA_FALLBACK_MIRROR_PREFIXES
+
+# Verified official SHA256 digests from GitHub Releases (Niko1221/Strata).
+STRATA_RELEASE_SHA256 = {
+    (DEFAULT_STRATA_RELEASE, DEFAULT_STRATA_CUDA_ASSET): 'e6e77574c29c99a69d4c3997058c7fbc15a4db94b6bdb4de3403d03264f9104c',
+    (DEFAULT_STRATA_RELEASE, 'src'): 'ae410010d8eec6157e40fc097fb0c8194c828f21da46466521b3e0cdcf845cf8',
+}
+_SHA256_RE = re.compile(r'^[0-9a-fA-F]{64}$')
+
+
+def _strata_asset_name(backend: str) -> str:
+    return DEFAULT_STRATA_ROCM_ASSET if backend == 'rocm' else DEFAULT_STRATA_CUDA_ASSET
+
+
+def _validate_sha256_env(env_name: str) -> str | None:
+    raw = (os.environ.get(env_name) or '').strip()
+    if not raw:
+        return None
+    if not _SHA256_RE.fullmatch(raw):
+        raise ValueError(f'Invalid {env_name}: expected 64-char hex SHA256')
+    return raw.lower()
+
+
+def resolve_strata_sha256(release_tag: str, backend: str) -> tuple[str | None, str | None]:
+    """Resolve pinned (binary_sha256, source_sha256) with explicit env override support."""
+    asset = _strata_asset_name(backend)
+    backend_env = 'AETHERHUB_STRATA_ROCM_SHA256' if backend == 'rocm' else 'AETHERHUB_STRATA_CUDA_SHA256'
+    bin_sha = (
+        _validate_sha256_env(backend_env)
+        or _validate_sha256_env('AETHERHUB_STRATA_BIN_SHA256')
+        or STRATA_RELEASE_SHA256.get((release_tag, asset))
+    )
+    src_sha = (
+        _validate_sha256_env('AETHERHUB_STRATA_SRC_SHA256')
+        or STRATA_RELEASE_SHA256.get((release_tag, 'src'))
+    )
+    return bin_sha, src_sha
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open('rb') as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def strata_artifact_urls(release_tag: str, backend: str, *, mirror_base: str = '') -> tuple[list[str], list[str]]:
-    """Build candidate URL lists (binary tarball, source tarball) with fast mirrors + optional custom base."""
-    asset = DEFAULT_STRATA_ROCM_ASSET if backend == 'rocm' else DEFAULT_STRATA_CUDA_ASSET
+    """Build candidate URL lists (binary tarball, source tarball).
+
+    Order: explicit user mirror_base (if configured) -> official GitHub release/codeload ->
+    labeled third-party fallback mirrors (all verified by SHA256 before extraction).
+    """
+    asset = _strata_asset_name(backend)
     gh_bin = f'https://github.com/Niko1221/Strata/releases/download/{release_tag}/{asset}'
     gh_src = f'https://codeload.github.com/Niko1221/Strata/tar.gz/refs/tags/{release_tag}'
     bin_urls: list[str] = []
@@ -25,9 +81,11 @@ def strata_artifact_urls(release_tag: str, backend: str, *, mirror_base: str = '
     if custom:
         bin_urls.append(f'{custom}/{asset}')
         src_urls.append(f'{custom}/strata-src-{release_tag}.tar.gz')
+    # Official GitHub sources first by default.
     bin_urls.append(gh_bin)
     src_urls.append(gh_src)
-    for prefix in STRATA_MIRROR_PREFIXES:
+    # Fallback mirrors (protected by mandatory SHA256 verification).
+    for prefix in STRATA_FALLBACK_MIRROR_PREFIXES:
         bin_urls.append(prefix + gh_bin)
         src_urls.append(prefix + gh_src)
     return bin_urls, src_urls
@@ -40,11 +98,27 @@ def stage_strata_tarballs_locally(
     *,
     mirror_base: str = '',
     emit=None,
+    expected_bin_sha256: str | None = None,
+    expected_src_sha256: str | None = None,
 ) -> tuple[Path, Path]:
-    """Download & cache Strata binary/source tarballs on the local host (using host proxy/network) for relay upload."""
-    import os
+    """Download, SHA256-verify, and cache Strata binary/source tarballs locally for relay upload."""
     import requests
     import urllib.request
+
+    resolved_bin_sha, resolved_src_sha = resolve_strata_sha256(release_tag, backend)
+    bin_sha = (expected_bin_sha256 or resolved_bin_sha or '').strip().lower()
+    src_sha = (expected_src_sha256 or resolved_src_sha or '').strip().lower()
+    if not _SHA256_RE.fullmatch(bin_sha):
+        backend_env = 'AETHERHUB_STRATA_ROCM_SHA256' if backend == 'rocm' else 'AETHERHUB_STRATA_CUDA_SHA256'
+        raise RuntimeError(
+            f'未找到 Strata {release_tag} ({backend}) 二进制包的固定 SHA256，已拒绝未校验下载；'
+            f'请设置环境变量 {backend_env} 或 AETHERHUB_STRATA_BIN_SHA256。'
+        )
+    if not _SHA256_RE.fullmatch(src_sha):
+        raise RuntimeError(
+            f'未找到 Strata {release_tag} 源码包的固定 SHA256，已拒绝未校验下载；'
+            '请设置环境变量 AETHERHUB_STRATA_SRC_SHA256。'
+        )
 
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -52,9 +126,11 @@ def stage_strata_tarballs_locally(
     bin_dest = cache_dir / f'strata-{backend}-{release_tag}.tar.gz'
     src_dest = cache_dir / f'strata-src-{release_tag}.tar.gz'
 
-    def _download_one(urls: list[str], dest: Path, label: str) -> Path:
-        if dest.is_file() and dest.stat().st_size > 1024:
-            return dest
+    def _download_one(urls: list[str], dest: Path, label: str, expected_sha: str) -> Path:
+        if dest.is_file() and dest.stat().st_size > 0:
+            if _file_sha256(dest).lower() == expected_sha:
+                return dest
+            dest.unlink(missing_ok=True)
         part = dest.with_suffix('.tar.gz.part')
         last_err: Exception | None = None
         sess = requests.Session()
@@ -69,17 +145,23 @@ def stage_strata_tarballs_locally(
                             p = requests.utils.select_proxy(url, reg())
                         if p:
                             proxies = {'http': p, 'https': p}
+                    is_fallback = any(url.startswith(pref) for pref in STRATA_FALLBACK_MIRROR_PREFIXES)
                     if emit:
                         host = url.split('/')[2] if '://' in url else url
-                        emit(f'本机中转拉取 {label}（源：{host}）…')
+                        tag = '回退镜像' if is_fallback else '官方源'
+                        emit(f'本机中转拉取 {label}（{tag}：{host}）…')
+                    hasher = hashlib.sha256()
                     with sess.get(url, stream=True, timeout=(10, 90), allow_redirects=True, proxies=proxies) as r:
                         r.raise_for_status()
                         with part.open('wb') as out:
                             for chunk in r.iter_content(1024 * 1024):
                                 if chunk:
                                     out.write(chunk)
-                    if part.stat().st_size < 1024:
-                        raise RuntimeError(f'{label} downloaded size too small')
+                                    hasher.update(chunk)
+                    actual_sha = hasher.hexdigest().lower()
+                    if actual_sha != expected_sha:
+                        part.unlink(missing_ok=True)
+                        raise RuntimeError(f'{label} SHA256 mismatch: expected {expected_sha}, got {actual_sha}')
                     part.replace(dest)
                     return dest
                 except Exception as exc:
@@ -89,7 +171,10 @@ def stage_strata_tarballs_locally(
             sess.close()
         raise RuntimeError(f'本机中转拉取 {label} 失败（已尝试 {len(urls)} 个源）：{last_err}')
 
-    return _download_one(bin_urls, bin_dest, f'strata-{backend}.tar.gz'), _download_one(src_urls, src_dest, 'strata-src.tar.gz')
+    return (
+        _download_one(bin_urls, bin_dest, f'strata-{backend}.tar.gz', bin_sha),
+        _download_one(src_urls, src_dest, 'strata-src.tar.gz', src_sha),
+    )
 
 # Known Frontier MoE defaults when a curated or custom .strata repository is deployed.
 STRATA_ARCH_RULES = (
@@ -112,6 +197,9 @@ def detect_strata_arch(repository: str = '', filename: str = '', explicit_arch: 
 
 
 def resolve_strata_release(config=None) -> str:
+    env_rel = (os.environ.get('AETHERHUB_STRATA_RELEASE') or '').strip()
+    if env_rel and re.fullmatch(r'v?[A-Za-z0-9._-]{2,40}', env_rel):
+        return env_rel
     cfg = config if isinstance(config, dict) else {}
     rv = cfg.get('runtime_versions') if isinstance(cfg.get('runtime_versions'), dict) else {}
     raw = str(rv.get('strata_release') or '').strip()
@@ -142,6 +230,35 @@ ROOT = Path(__file__).resolve().parent
 STRATA_RELEASE = '__STRATA_RELEASE__'
 BACKEND = '__BACKEND__'
 ARCH = '__ARCH__'
+STRATA_SHA256_TABLE = json.loads('__STRATA_SHA256_JSON__')
+_SHA256_RE = re.compile(r'^[0-9a-fA-F]{64}$')
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with Path(path).open('rb') as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _resolve_expected_sha256(release_tag, key_name, env_keys):
+    for env_key in env_keys:
+        val = (os.environ.get(env_key) or '').strip()
+        if val:
+            if not _SHA256_RE.fullmatch(val):
+                raise RuntimeError(f'Invalid {env_key}: expected 64-char hex SHA256')
+            return val.lower()
+    pinned = STRATA_SHA256_TABLE.get(f'{release_tag}:{key_name}')
+    if pinned and _SHA256_RE.fullmatch(pinned):
+        return pinned.lower()
+    raise RuntimeError(
+        f'Missing pinned SHA256 for Strata {release_tag} ({key_name}); '
+        f'refusing unverified download (set {" or ".join(env_keys)})'
+    )
 
 
 def _load_hub_tokens():
@@ -193,11 +310,16 @@ def _probe_urls(client, urls):
     return reachable, errors
 
 
-def _download_urls(client, urls, dest, save, stage='downloading_strata_runtime'):
+def _download_urls(client, urls, dest, save, stage='downloading_strata_runtime', expected_sha256=''):
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_file() and dest.stat().st_size > 1024:
-        return dest
+    expected = str(expected_sha256 or '').strip().lower()
+    if not _SHA256_RE.fullmatch(expected):
+        raise RuntimeError(f'Refusing to download {dest.name} without a valid 64-hex expected SHA256')
+    if dest.is_file() and dest.stat().st_size > 0:
+        if _file_sha256(dest).lower() == expected:
+            return dest
+        dest.unlink(missing_ok=True)
     part = dest.with_suffix(dest.suffix + '.part')
 
     save(stage, detail=f'探测 {len(urls)} 个下载源连通性…')
@@ -234,12 +356,15 @@ def _download_urls(client, urls, dest, save, stage='downloading_strata_runtime')
                         if now - last_save >= 5.0:
                             save(stage, written_bytes=received, total_bytes=total, source=host, detail=f'源：{host}')
                             last_save = now
-            if part.stat().st_size < 1024:
-                raise RuntimeError(f'{dest.name} downloaded size too small')
+            actual = _file_sha256(part).lower()
+            if actual != expected:
+                part.unlink(missing_ok=True)
+                raise RuntimeError(f'{dest.name} SHA256 mismatch from {host}: expected {expected}, got {actual}')
             part.replace(dest)
             return dest
         except Exception as exc:
             last_err = exc
+            part.unlink(missing_ok=True)
     raise RuntimeError(f'Failed to download {dest.name}: {last_err}')
 
 
@@ -268,11 +393,16 @@ def ensure_strata_runtime(client, save, release_tag, backend, mirror_base=''):
     gh_bin = f'https://github.com/Niko1221/Strata/releases/download/{release_tag}/{asset}'
     gh_src = f'https://codeload.github.com/Niko1221/Strata/tar.gz/refs/tags/{release_tag}'
     custom = (mirror_base or os.environ.get('AETHERHUB_STRATA_MIRROR_BASE') or '').strip().rstrip('/')
-    prefixes = ('https://gh-proxy.org/', 'https://cdn.gh-proxy.org/', 'https://gh-proxy.com/', 'https://ghfast.top/')
-    bin_urls = ([f'{custom}/{asset}'] if custom else []) + [gh_bin] + [p + gh_bin for p in prefixes]
-    src_urls = ([f'{custom}/strata-src-{release_tag}.tar.gz'] if custom else []) + [gh_src] + [p + gh_src for p in prefixes]
+    # Fallback mirrors tried only after official GitHub; every archive is SHA256-verified before extract.
+    fallback_prefixes = ('https://gh-proxy.org/', 'https://cdn.gh-proxy.org/', 'https://gh-proxy.com/', 'https://ghfast.top/')
+    bin_urls = ([f'{custom}/{asset}'] if custom else []) + [gh_bin] + [p + gh_bin for p in fallback_prefixes]
+    src_urls = ([f'{custom}/strata-src-{release_tag}.tar.gz'] if custom else []) + [gh_src] + [p + gh_src for p in fallback_prefixes]
 
-    bin_tar = _download_urls(client, bin_urls, ROOT / f'strata-{backend}.tar.gz', save)
+    backend_env = 'AETHERHUB_STRATA_ROCM_SHA256' if backend == 'rocm' else 'AETHERHUB_STRATA_CUDA_SHA256'
+    expected_bin_sha = _resolve_expected_sha256(release_tag, asset, (backend_env, 'AETHERHUB_STRATA_BIN_SHA256'))
+    expected_src_sha = _resolve_expected_sha256(release_tag, 'src', ('AETHERHUB_STRATA_SRC_SHA256',))
+
+    bin_tar = _download_urls(client, bin_urls, ROOT / f'strata-{backend}.tar.gz', save, expected_sha256=expected_bin_sha)
     stage = ROOT / '_strata_stage'
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(parents=True, exist_ok=True)
@@ -290,15 +420,21 @@ def ensure_strata_runtime(client, save, release_tag, backend, mirror_base=''):
     shutil.rmtree(stage, ignore_errors=True)
     bin_tar.unlink(missing_ok=True)
 
-    src_tar = _download_urls(client, src_urls, ROOT / 'strata-src.tar.gz', save)
+    src_tar = _download_urls(client, src_urls, ROOT / 'strata-src.tar.gz', save, expected_sha256=expected_src_sha)
+    term_root = (runtime / 'terminal').resolve()
+    term_root.mkdir(parents=True, exist_ok=True)
     with tarfile.open(src_tar) as tar:
         for m in tar.getmembers():
             if '/terminal/' not in m.name:
                 continue
+            if m.issym() or m.islnk() or m.isdev():
+                continue
             rel = m.name.split('/terminal/', 1)[1]
             if not rel or '..' in rel.split('/'):
                 continue
-            target = runtime / 'terminal' / rel
+            target = (term_root / rel).resolve()
+            if not target.is_relative_to(term_root):
+                continue
             if m.isdir():
                 target.mkdir(parents=True, exist_ok=True)
             elif m.isfile():
@@ -489,10 +625,12 @@ if __name__ == '__main__':
 
 def build_strata_worker_source(*, release: str = DEFAULT_STRATA_RELEASE, backend: str = 'auto', arch: str = 'auto') -> str:
     """Render a self-contained multi-platform Strata worker script."""
+    sha_map = {f'{rel}:{key}': digest for (rel, key), digest in STRATA_RELEASE_SHA256.items()}
     src = _REMOTE_STRATA_WORKER
     src = src.replace('__STRATA_RELEASE__', release)
     src = src.replace('__BACKEND__', backend)
     src = src.replace('__ARCH__', arch)
     src = src.replace('__CUDA_ASSET__', DEFAULT_STRATA_CUDA_ASSET)
     src = src.replace('__ROCM_ASSET__', DEFAULT_STRATA_ROCM_ASSET)
+    src = src.replace('__STRATA_SHA256_JSON__', json.dumps(sha_map, sort_keys=True))
     return src

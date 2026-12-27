@@ -429,12 +429,16 @@ os.execve(sys.executable, [sys.executable, '-u', str(entry)], env)
     )
 
 
-def _diffusers_image_runner_code(spec, weight_dir, stream_offload=True):
+def _diffusers_image_runner_code(spec, weight_dir, stream_offload=True, trust_remote_code=None):
+    explicit_trc = trust_remote_code if isinstance(trust_remote_code, bool) else (
+        spec.get('trust_remote_code') if isinstance(spec.get('trust_remote_code'), bool) else None
+    )
     return (
         f'REPO_ID = {repr(spec["space_id"])}\n'
         f'PORT = {int(spec["remote_port"])}\n'
         f'WEIGHT_DIR = {repr(weight_dir)}\n'
         f'OFFLOAD = {bool(stream_offload)!r}\n'
+        f'TRUST_REMOTE_CODE_CFG = {explicit_trc!r}\n'
         + r'''"""Managed Diffusers Gradio WebUI launcher for arbitrary HF image models on Radeon Cloud."""
 import os
 from pathlib import Path
@@ -456,6 +460,11 @@ if not is_official_hf:
     os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
 os.environ.setdefault('PYTORCH_HIP_ALLOC_CONF', 'expandable_segments:True')
 
+if isinstance(TRUST_REMOTE_CODE_CFG, bool):
+    trust_remote_code = TRUST_REMOTE_CODE_CFG
+else:
+    trust_remote_code = str(os.environ.get('AETHERHUB_TRUST_REMOTE_CODE') or '').strip().lower() in {'1', 'true', 'yes', 'on'}
+
 import gradio as gr
 import torch
 from diffusers import AutoPipelineForText2Image, DiffusionPipeline
@@ -463,9 +472,9 @@ from diffusers import AutoPipelineForText2Image, DiffusionPipeline
 dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
 hf_token_arg = None if is_official_hf else False
 try:
-    pipe = AutoPipelineForText2Image.from_pretrained(REPO_ID, torch_dtype=dtype, trust_remote_code=True, token=hf_token_arg)
+    pipe = AutoPipelineForText2Image.from_pretrained(REPO_ID, torch_dtype=dtype, trust_remote_code=trust_remote_code, token=hf_token_arg)
 except Exception:
-    pipe = DiffusionPipeline.from_pretrained(REPO_ID, torch_dtype=dtype, trust_remote_code=True, token=hf_token_arg)
+    pipe = DiffusionPipeline.from_pretrained(REPO_ID, torch_dtype=dtype, trust_remote_code=trust_remote_code, token=hf_token_arg)
 
 if torch.cuda.is_available():
     if OFFLOAD and hasattr(pipe, 'enable_model_cpu_offload'):
@@ -733,7 +742,12 @@ result = {'pid': proc.pid, 'weights_dir': weights_dir}
         emit(f"准备 Diffusers 生图服务：{spec['space_id']}（权重目录 {weight_dir}）…")
         gateway.put(
             'webapp-runner.py',
-            _diffusers_image_runner_code(spec, weight_dir, stream_offload=env.get('stream_loading_recommended', True)),
+            _diffusers_image_runner_code(
+                spec,
+                weight_dir,
+                stream_offload=env.get('stream_loading_recommended', True),
+                trust_remote_code=row.get('trust_remote_code', spec.get('trust_remote_code')),
+            ),
         )
         launch_code = (
             f'ROOT_DIR = {repr(spec["remote_root"])}\n'

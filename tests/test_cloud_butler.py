@@ -411,26 +411,34 @@ class CloudButlerMcpAndHttpIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(listed['burning_count'], 1)
         self.assertEqual(listed['runtimes'][0]['endpoint'], 'm-s-web-a100')
 
-        # 2. Adopt with 30m reservation countdown
-        adopted, err = await self._call('aetherhub_colab_runtimes', {
-            'action': 'adopt',
-            'account': 'account3',
-            'reserve_minutes': 30,
-            'owner_project': 'liyu-shootout',
-        })
-        self.assertFalse(err, adopted)
-        self.assertEqual(adopted['lease']['owner_project'], 'liyu-shootout')
+        # 2. Adopt with 30m reservation countdown (explicitly enable host paid-Colab MCP guardrail for A100)
+        prev_allow_paid = os.environ.get('AETHERHUB_MCP_ALLOW_PAID')
+        os.environ['AETHERHUB_MCP_ALLOW_PAID'] = '1'
+        try:
+            adopted, err = await self._call('aetherhub_colab_runtimes', {
+                'action': 'adopt',
+                'account': 'account3',
+                'reserve_minutes': 30,
+                'owner_project': 'liyu-shootout',
+            })
+            self.assertFalse(err, adopted)
+            self.assertEqual(adopted['lease']['owner_project'], 'liyu-shootout')
 
-        # 3. Submit detached cloud task with aria2c download
-        submitted, err = await self._call('aetherhub_cloud_task', {
-            'action': 'submit',
-            'target': 'colab',
-            'command': 'python render_wan22.py',
-            'downloads': [{'url': 'https://huggingface.co/example/wan22.safetensors'}],
-            'label': 'Gate 7 Wan 2.2 I2V',
-        })
-        self.assertFalse(err, submitted)
-        tid = submitted['task']['task_id']
+            # 3. Submit detached cloud task with aria2c download
+            submitted, err = await self._call('aetherhub_cloud_task', {
+                'action': 'submit',
+                'target': 'colab',
+                'command': 'python render_wan22.py',
+                'downloads': [{'url': 'https://huggingface.co/example/wan22.safetensors'}],
+                'label': 'Gate 7 Wan 2.2 I2V',
+            })
+            self.assertFalse(err, submitted)
+            tid = submitted['task']['task_id']
+        finally:
+            if prev_allow_paid is None:
+                os.environ.pop('AETHERHUB_MCP_ALLOW_PAID', None)
+            else:
+                os.environ['AETHERHUB_MCP_ALLOW_PAID'] = prev_allow_paid
 
         # 4. Poll status + list + cancel
         st, err = await self._call('aetherhub_cloud_task', {'action': 'status', 'task_id': tid})

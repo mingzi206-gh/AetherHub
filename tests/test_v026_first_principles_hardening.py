@@ -290,7 +290,7 @@ class TestFracture3And4ProvisioningQueueAndStrata(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cfg = configuration(Path(tmp))
-            with mock.patch.object(radeon_rcc, 'load_rcc_credential', return_value={'access_token': 'tok', 'base_url': 'https://example.test'}):
+            with mock.patch.object(radeon_rcc, 'load_rcc_credential', return_value={'access_token': 'tok', 'base_url': 'https://developer.amd.com.cn/radeon'}):
                 with mock.patch.object(radeon_rcc, '_find_or_create_ssh_public_key', return_value='ssh-ed25519 AAAA test@local'):
                     res = radeon_rcc.rcc_create_instance(cfg, root=Path(tmp), session_factory=FakeSess)
         self.assertEqual(res['status'], 'queued')

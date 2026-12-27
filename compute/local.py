@@ -8,6 +8,7 @@ import platform
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -23,6 +24,56 @@ import model_artifacts
 ROOT = Path(__file__).resolve().parent.parent
 FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 DEFAULT_OLLAMA_URL = 'http://127.0.0.1:11434'
+_LLAMA_SERVER_WIN_RE = re.compile(r'^llama-server(?:-[a-z0-9]+)?\.exe$', re.IGNORECASE)
+_LLAMA_SERVER_POSIX_RE = re.compile(r'^llama-server(?:-[a-z0-9]+)?$', re.IGNORECASE)
+
+
+def _is_windows_platform() -> bool:
+    return os.name == 'nt'
+
+
+def _matches_llama_server_name(name: str) -> bool:
+    if not name or '/' in name or '\\' in name:
+        return False
+    pattern = _LLAMA_SERVER_WIN_RE if _is_windows_platform() else _LLAMA_SERVER_POSIX_RE
+    return bool(pattern.match(name))
+
+
+def validate_llama_server_path(raw) -> str:
+    """Validate llama_server_path against strict path, filename, regular-file, and executable checks."""
+    text = str(raw or '').strip()
+    if not text:
+        return ''
+    if any(ord(c) < 32 for c in text):
+        raise Attention('llama_server_path 包含非法控制字符。')
+    if text.startswith(('\\\\', '//')):
+        raise Attention('llama_server_path 不允许指向远程共享或 UNC 路径。')
+    segments = [seg for seg in re.split(r'[\\/]+', text) if seg]
+    if '..' in segments:
+        raise Attention('llama_server_path 不允许包含路径穿越片段（..）。')
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        raise Attention('llama_server_path 必须为本机绝对路径（留空则自动搜索 PATH 中的 llama-server）。')
+    is_win = _is_windows_platform()
+    if not _matches_llama_server_name(candidate.name):
+        expected = 'llama-server.exe' if is_win else 'llama-server'
+        raise Attention(f'llama_server_path 文件名不在允许白名单内（仅允许受控 {expected} 可执行文件）。')
+    try:
+        resolved = candidate.resolve(strict=True)
+        st = resolved.stat()
+    except OSError as exc:
+        raise Attention('指定的 llama-server 可执行文件不存在或无法访问。') from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise Attention('llama_server_path 必须指向常规可执行文件。')
+    if not _matches_llama_server_name(resolved.name):
+        expected = 'llama-server.exe' if is_win else 'llama-server'
+        raise Attention(f'llama_server_path 解析后的真实文件名不在白名单内（仅允许受控 {expected}）。')
+    if not is_win:
+        if not os.access(resolved, os.X_OK) or (st.st_mode & 0o111) == 0:
+            raise Attention('指定的 llama-server 文件缺少可执行权限（chmod +x）。')
+    elif not os.access(resolved, os.R_OK):
+        raise Attention('指定的 llama-server.exe 文件不可读。')
+    return str(resolved)
 
 
 def _clean_local_url(raw, default=''):
@@ -35,13 +86,25 @@ def _clean_local_url(raw, default=''):
     return text
 
 
-def runtime_settings(config):
+def runtime_settings(config, *, strict_binary: bool = True):
     raw = (config or {}).get('local_runtime') or {}
     ollama_url = _clean_local_url(raw.get('ollama_url'), DEFAULT_OLLAMA_URL)
     llama_url = _clean_local_url(raw.get('llama_url'), '')
-    llama_binary = str(raw.get('llama_server_path') or '').strip()
-    if not llama_binary:
-        llama_binary = shutil.which('llama-server') or ''
+    raw_binary = str(raw.get('llama_server_path') or '').strip()
+    if raw_binary:
+        if strict_binary:
+            llama_binary = validate_llama_server_path(raw_binary)
+        else:
+            try:
+                llama_binary = validate_llama_server_path(raw_binary)
+            except Attention:
+                llama_binary = ''
+    else:
+        found = shutil.which('llama-server') or ''
+        try:
+            llama_binary = validate_llama_server_path(found) if found else ''
+        except Attention:
+            llama_binary = ''
     preferred = raw.get('engine') if raw.get('engine') in {'auto', 'ollama', 'llama.cpp'} else 'auto'
     return {
         'ollama_url': ollama_url,
@@ -404,10 +467,14 @@ def probe_ollama(base_url):
 
 
 def probe_llama(settings):
-    binary = settings['llama_server_path']
+    raw_binary = settings['llama_server_path']
+    try:
+        binary = validate_llama_server_path(raw_binary) if raw_binary else ''
+    except Attention:
+        binary = ''
     url = settings['llama_url']
     info = {
-        'binary': binary if binary and Path(binary).is_file() else '',
+        'binary': binary,
         'url': url,
         'running': False,
         'models': [],
@@ -426,7 +493,7 @@ def probe_llama(settings):
 
 def inspect_local(config):
     """Return full local GPU & runtime snapshot (safe, read-only, fast)."""
-    settings = runtime_settings(config)
+    settings = runtime_settings(config, strict_binary=False)
     gpus = detect_gpus()
     ollama = probe_ollama(settings['ollama_url'])
     llama = probe_llama(settings)
@@ -539,6 +606,10 @@ def _spawn_llama_server(
     config, identity, binary, gguf_path, alias, context, emit, cancel,
     *, mmproj_path=None, task='chat',
 ):
+    safe_binary = validate_llama_server_path(binary)
+    if not safe_binary:
+        raise Attention('未提供合法的本机 llama-server 可执行文件路径。')
+    binary = safe_binary
     runtime_dir = _local_runtime_dir(config)
     runtime_dir.mkdir(parents=True, exist_ok=True)
     record_path = runtime_dir / (identity + '.json')

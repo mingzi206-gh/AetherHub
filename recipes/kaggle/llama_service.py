@@ -1,5 +1,6 @@
 """Modern CUDA llama.cpp + cloudflared Dual-T4 worker for Kaggle (supports /tmp, MoE offload, and 128K KV)."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import hmac
 import json
 import os
@@ -24,6 +25,8 @@ PORT = 11434
 ROOT = Path('/tmp/aetherhub-kaggle')
 MODELS_DIR = Path('/tmp/aetherhub-models')
 RUNTIME_DIR = ROOT / 'runtime'
+CLOUDFLARED_VERSION = '2026.12.2'
+CLOUDFLARED_LINUX_AMD64_SHA256 = '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2'
 
 _workbench_stop = threading.Event()
 
@@ -65,21 +68,65 @@ def _copy_llama_files(src_dir, dst_dir):
                 target.chmod(0o755)
 
 
-def _download_file(client, url, dest):
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with Path(path).open('rb') as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _resolve_cloudflared_spec():
+    version = (os.environ.get('AETHERHUB_CLOUDFLARED_VERSION') or CLOUDFLARED_VERSION).strip()
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{1,39}', version):
+        raise RuntimeError(f'Invalid AETHERHUB_CLOUDFLARED_VERSION: {version!r}')
+    env_sha = (os.environ.get('AETHERHUB_CLOUDFLARED_SHA256') or '').strip()
+    if env_sha:
+        if not re.fullmatch(r'[0-9a-fA-F]{64}', env_sha):
+            raise RuntimeError('Invalid AETHERHUB_CLOUDFLARED_SHA256: expected 64 hex chars')
+        expected_sha = env_sha.lower()
+    elif version == CLOUDFLARED_VERSION:
+        expected_sha = CLOUDFLARED_LINUX_AMD64_SHA256
+    else:
+        raise RuntimeError(
+            f'Custom AETHERHUB_CLOUDFLARED_VERSION={version} requires AETHERHUB_CLOUDFLARED_SHA256'
+        )
+    url = f'https://github.com/cloudflare/cloudflared/releases/download/{version}/cloudflared-linux-amd64'
+    return version, url, expected_sha
+
+
+def _download_file(client, url, dest, *, expected_sha256=None):
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + '.part')
     for attempt in range(5):
         try:
+            hasher = hashlib.sha256() if expected_sha256 else None
             with client.get(url, headers={'Accept': 'application/octet-stream'}, stream=True, timeout=(30, 300), allow_redirects=True) as r:
                 r.raise_for_status()
                 with part.open('wb') as out:
                     for chunk in r.iter_content(1024 * 1024):
                         if chunk:
                             out.write(chunk)
+                            if hasher is not None:
+                                hasher.update(chunk)
+            if expected_sha256:
+                actual = hasher.hexdigest().lower()
+                if actual != str(expected_sha256).lower():
+                    part.unlink(missing_ok=True)
+                    raise ValueError(
+                        f'SHA256 mismatch for {dest.name}: expected {expected_sha256}, got {actual}'
+                    )
             part.replace(dest)
             return dest
+        except ValueError:
+            part.unlink(missing_ok=True)
+            raise
         except Exception:
+            part.unlink(missing_ok=True)
             if attempt == 4:
                 raise
             time.sleep(3)
@@ -164,13 +211,18 @@ def ensure_llama_server(client):
     return binary
 
 
-def ensure_cloudflared(client):
+def ensure_cloudflared(client, *, target_path=None):
     existing = shutil.which('cloudflared')
     if existing:
         return Path(existing)
-    target = Path('/tmp/cloudflared')
-    if not target.is_file():
-        _download_file(client, 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64', target)
+    _version, url, expected_sha = _resolve_cloudflared_spec()
+    target = Path(target_path) if target_path is not None else Path('/tmp/cloudflared')
+    if target.is_file():
+        if _file_sha256(target).lower() == expected_sha:
+            target.chmod(0o755)
+            return target
+        target.unlink(missing_ok=True)
+    _download_file(client, url, target, expected_sha256=expected_sha)
     target.chmod(0o755)
     return target
 

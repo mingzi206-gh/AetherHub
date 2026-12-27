@@ -22,10 +22,10 @@ SUPPORTED_AGENTS = ('antigravity', 'claude', 'codex', 'cursor', 'skills')
 
 
 def load_skill_markdown() -> str:
-    """Load the bundled cross-agent SKILL.md (works in both source checkouts and PyPI wheels)."""
+    """Load the cross-agent SKILL.md, preferring the source-of-truth copy over bundled wheel artifacts."""
     candidates = [
-        aetherhub_paths.asset_path('skill/SKILL.md', code_root=ROOT),
         ROOT / 'aetherhub_assets' / 'skill' / 'SKILL.md',
+        aetherhub_paths.asset_path('skill/SKILL.md', code_root=ROOT),
     ]
     for path in candidates:
         if path.is_file():
@@ -232,25 +232,92 @@ def _merge_json_mcp_server(
     return {'path': str(path), 'changed': True}
 
 
-_TOML_SECTION_RE = re.compile(r'^\s*\[([^\]]+)\]\s*(?:#.*)?$')
+_TOML_SECTION_RE = re.compile(
+    r'^\s*(\[{1,2})\s*((?:[^\[\]#"\']|"(?:\\.|[^"\\])*"|\'[^\']*\')+?)\s*(\]{1,2})\s*(?:#.*)?$'
+)
+
+
+def _parse_toml_header_path(line: str) -> tuple[str, ...] | None:
+    """Parse a TOML table ([a.b]) or array-of-tables ([[a.b]]) header into its unquoted key path."""
+    m = _TOML_SECTION_RE.match(line)
+    if not m or len(m.group(1)) != len(m.group(3)):
+        return None
+    stripped = line.strip()
+    try:
+        parsed = tomllib.loads(stripped + '\n')
+    except tomllib.TOMLDecodeError:
+        return None
+    path: list[str] = []
+    node: object = parsed
+    while isinstance(node, dict) and len(node) == 1:
+        key, val = next(iter(node.items()))
+        path.append(key)
+        if isinstance(val, list) and len(val) == 1 and isinstance(val[0], dict):
+            node = val[0]
+        else:
+            node = val
+    return tuple(path) if path else None
 
 
 def _strip_toml_section(text: str, section_name: str) -> str:
-    """Remove a specific TOML table section (and its subtables) while preserving all other comments/tables."""
+    """Remove a specific TOML table section (and its subtables) while preserving comments, [[...]] tables, and quoted keys."""
+    target_path = _parse_toml_header_path(f'[{section_name}]') or tuple(
+        seg.strip() for seg in section_name.split('.') if seg.strip()
+    )
     lines = text.splitlines(keepends=True)
     out: list[str] = []
     skipping = False
-    prefix = section_name + '.'
+    in_multiline_quote: str | None = None
+
     for line in lines:
-        m = _TOML_SECTION_RE.match(line)
-        if m:
-            header = m.group(1).strip()
-            if header == section_name or header.startswith(prefix):
-                skipping = True
-                continue
-            skipping = False
+        if in_multiline_quote is None:
+            header_path = _parse_toml_header_path(line)
+            if header_path is not None:
+                if len(header_path) >= len(target_path) and header_path[:len(target_path)] == target_path:
+                    skipping = True
+                    continue
+                skipping = False
         if not skipping:
             out.append(line)
+        # Track triple-quoted multiline string boundaries so literal '[' lines inside strings aren't treated as headers.
+        scan = line
+        pos = 0
+        while pos < len(scan):
+            if in_multiline_quote is not None:
+                idx = scan.find(in_multiline_quote, pos)
+                if idx == -1:
+                    break
+                if in_multiline_quote == '"""' and idx > 0 and scan[idx - 1] == '\\':
+                    pos = idx + 1
+                    continue
+                in_multiline_quote = None
+                pos = idx + 3
+            else:
+                ch = scan[pos]
+                if ch == '#':
+                    break
+                if scan.startswith('"""', pos):
+                    in_multiline_quote = '"""'
+                    pos += 3
+                elif scan.startswith("'''", pos):
+                    in_multiline_quote = "'''"
+                    pos += 3
+                elif ch == '"':
+                    pos += 1
+                    while pos < len(scan):
+                        if scan[pos] == '\\':
+                            pos += 2
+                            continue
+                        if scan[pos] == '"':
+                            pos += 1
+                            break
+                        pos += 1
+                elif ch == "'":
+                    end = scan.find("'", pos + 1)
+                    pos = (end + 1) if end != -1 else len(scan)
+                else:
+                    pos += 1
+
     cleaned = ''.join(out).rstrip()
     return (cleaned + '\n') if cleaned else ''
 
@@ -592,6 +659,7 @@ def build_agent_launch_spec(
 
     pass_args = list(extra_args or [])
     env_overrides: dict[str, str] = {}
+    env_unset: list[str] = []
     if tool == 'claude':
         resolved_fast = str(fast_model or gw_settings.get('fallback_fast') or chosen_model).strip()
         env_overrides = {
@@ -600,6 +668,7 @@ def build_agent_launch_spec(
             'ANTHROPIC_MODEL': chosen_model,
             'ANTHROPIC_SMALL_FAST_MODEL': resolved_fast,
         }
+        env_unset = ['ANTHROPIC_API_KEY']
         argv = [binary, *pass_args]
     else:
         env_overrides = {
@@ -624,6 +693,7 @@ def build_agent_launch_spec(
         'gateway_url': clean_url,
         'argv': argv,
         'env_overrides': env_overrides,
+        'env_unset': env_unset,
         'tool_probe': tool_probe,
     }
 
@@ -669,11 +739,16 @@ def run_coding_agent(
             'gateway_url': spec['gateway_url'],
             'argv': spec['argv'],
             'env': redacted_env,
+            'env_unset': list(spec.get('env_unset') or []),
             'tool_probe': probe,
         }, ensure_ascii=False, indent=2))
         return 0
 
     child_env = os.environ.copy()
+    for unset_key in spec.get('env_unset') or ():
+        child_env.pop(unset_key, None)
+    if spec['agent'] == 'claude':
+        child_env.pop('ANTHROPIC_API_KEY', None)
     child_env.update(spec['env_overrides'])
     print(f"[AetherHub] Launching {spec['agent']} -> {spec['model']} ({spec['gateway_url']})", file=sys.stderr)
     res = subprocess.run(spec['argv'], env=child_env, check=False)

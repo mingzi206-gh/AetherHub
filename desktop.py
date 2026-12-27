@@ -20,7 +20,7 @@ import requests
 
 import aetherhub_paths
 import app as backend_app
-from bootstrap import configuration
+from bootstrap import configuration, pick_runtime_port
 
 ROOT = Path(__file__).resolve().parent
 APP_USER_MODEL_ID = 'AetherHub.Desktop.v2'
@@ -430,23 +430,67 @@ class BackendServer:
             self.thread.join(timeout=8)
 
 
-def _is_existing_aetherhub(config):
+def _probe_existing_aetherhub(config, data_dir=None):
+    """Return /api/state JSON if our AetherHub installation is already listening on host:port, else None."""
     host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else config.get('host', '127.0.0.1')
     url = f"http://{host}:{config['port']}/api/state"
-    data_dir = Path(config.get('workbench_root') or ROOT)
-    expected = hashlib.sha256(str(data_dir.resolve()).casefold().encode()).hexdigest()[:20]
+    resolved_root = Path(data_dir or config.get('workbench_root') or ROOT)
+    expected = hashlib.sha256(str(resolved_root.resolve()).casefold().encode()).hexdigest()[:20]
+    headers = {}
+    tok = _read_admin_token(config, resolved_root)
+    if tok:
+        headers['X-AetherHub-Admin-Token'] = tok
     try:
-        s = requests.Session()
-        s.trust_env = False
-        r = s.get(url, timeout=3.0)
-        if r.ok:
-            data = r.json()
-            return data.get('app') in {'aetherhub', 'personal-ai-workbench'} and (
-                data.get('installation') == expected or not config.get('portable')
-            )
+        with requests.Session() as s:
+            s.trust_env = False
+            r = s.get(url, headers=headers, timeout=3.0)
+            if r.ok:
+                data = r.json()
+                if isinstance(data, dict) and data.get('app') in {'aetherhub', 'personal-ai-workbench'} and (
+                    data.get('installation') == expected or not config.get('portable')
+                ):
+                    return data
     except (requests.RequestException, ValueError):
         pass
-    return False
+    return None
+
+
+def _is_existing_aetherhub(config):
+    return _probe_existing_aetherhub(config) is not None
+
+
+def _existing_server_has_active_work(state: dict | None) -> tuple[bool, list[str]]:
+    """Inspect /api/state to see whether an existing AetherHub instance has active models, jobs, or tasks."""
+    if not isinstance(state, dict):
+        return False, []
+    reasons: list[str] = []
+    gw = state.get('gateway') or {}
+    models = [m for m in (gw.get('models') or []) if isinstance(m, dict)]
+    if models:
+        reasons.append(f'{len(models)} active model(s)')
+    batches = (state.get('release') or {}).get('batches') or []
+    active_rows = 0
+    for batch in batches:
+        if not isinstance(batch, dict):
+            continue
+        for row in batch.get('rows') or []:
+            if isinstance(row, dict) and row.get('state') in {'queued', 'running', 'withdrawing'}:
+                active_rows += 1
+    if active_rows:
+        reasons.append(f'{active_rows} active deployment(s)')
+    active_jobs = [
+        j for j in (state.get('jobs') or [])
+        if isinstance(j, dict) and j.get('state') in {'queued', 'running'}
+    ]
+    if active_jobs:
+        reasons.append(f'{len(active_jobs)} running job(s)')
+    active_tasks = [
+        t for t in (state.get('cloud_tasks') or [])
+        if isinstance(t, dict) and t.get('stage') in {'queued', 'preparing', 'downloading', 'running', 'cancelling'}
+    ]
+    if active_tasks:
+        reasons.append(f'{len(active_tasks)} active cloud task(s)')
+    return bool(reasons), reasons
 
 
 def _port_in_use(host, port):
@@ -544,6 +588,8 @@ def _win32_kernel32():
     k32.OpenEventW.restype = ctypes.c_void_p
     k32.SetEvent.argtypes = [ctypes.c_void_p]
     k32.SetEvent.restype = ctypes.c_bool
+    k32.ResetEvent.argtypes = [ctypes.c_void_p]
+    k32.ResetEvent.restype = ctypes.c_bool
     k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     k32.WaitForSingleObject.restype = ctypes.c_uint32
     k32.CloseHandle.argtypes = [ctypes.c_void_p]
@@ -664,6 +710,43 @@ def _instance_ipc_names(root):
     return f'Local\\AetherHubDesktop_{digest}', f'Local\\AetherHubShow_{digest}'
 
 
+def _stop_event_name(root):
+    digest = hashlib.sha256(str(Path(root).resolve()).casefold().encode()).hexdigest()[:16]
+    return f'Local\\AetherHubStop_{digest}'
+
+
+def _create_stop_event(root):
+    """Create a manual-reset Windows named event for graceful cross-process `aetherhub stop`."""
+    if os.name != 'nt':
+        return None
+    try:
+        k32 = _win32_kernel32()
+        handle = k32.CreateEventW(None, True, False, _stop_event_name(root))
+        if handle:
+            k32.ResetEvent(handle)
+        return handle
+    except Exception:
+        return None
+
+
+def _signal_existing_stop(root=ROOT):
+    """Signal a running AetherHub instance on Windows to shut down cleanly via its named Stop Event."""
+    if os.name != 'nt':
+        return False
+    try:
+        k32 = _win32_kernel32()
+        EVENT_MODIFY_STATE = 0x0002
+        handle = k32.OpenEventW(EVENT_MODIFY_STATE, False, _stop_event_name(root))
+        if handle:
+            try:
+                return bool(k32.SetEvent(handle))
+            finally:
+                k32.CloseHandle(handle)
+    except Exception:
+        pass
+    return False
+
+
 def _signal_existing_show(root=ROOT):
     """Signal the running primary AetherHub instance via Windows named event to unhide & focus."""
     if os.name != 'nt':
@@ -728,16 +811,70 @@ def _create_show_event(root):
 def _configure_desktop_log(root=ROOT):
     log_dir = Path(root) / 'logs'
     log_dir.mkdir(parents=True, exist_ok=True)
+    target_path = (log_dir / 'desktop.log').resolve()
     logger = logging.getLogger('aetherhub.desktop')
-    if not logger.handlers:
-        handler = logging.FileHandler(log_dir / 'desktop.log', encoding='utf8')
-        handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
-        logger.addHandler(handler)
-        logger.setLevel(logging.INFO)
+    for h in list(logger.handlers):
+        if isinstance(h, logging.FileHandler):
+            try:
+                if Path(h.baseFilename).resolve() == target_path:
+                    return logger
+            except OSError:
+                pass
+            logger.removeHandler(h)
+            try:
+                h.close()
+            except Exception:
+                pass
+    handler = logging.FileHandler(target_path, encoding='utf8')
+    handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
     return logger
 
 
-def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
+def _close_desktop_log(logger, root=ROOT):
+    target_path = (Path(root) / 'logs' / 'desktop.log').resolve()
+    for h in list(logger.handlers):
+        if isinstance(h, logging.FileHandler):
+            try:
+                if Path(h.baseFilename).resolve() == target_path:
+                    logger.removeHandler(h)
+                    h.close()
+            except Exception:
+                pass
+
+
+def _wait_until_stopped(stop_requested: threading.Event, stop_event=None) -> None:
+    """Wait until SIGTERM, KeyboardInterrupt, or Windows Stop Event requests graceful shutdown."""
+    prev_sigterm = None
+    if hasattr(signal, 'SIGTERM') and threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(_signum, _frame):
+            stop_requested.set()
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        except (ValueError, OSError):
+            prev_sigterm = None
+    k32 = _win32_kernel32() if (stop_event and os.name == 'nt') else None
+    WAIT_OBJECT_0 = 0
+    try:
+        while not stop_requested.is_set():
+            if k32 is not None and stop_event:
+                if k32.WaitForSingleObject(stop_event, 250) == WAIT_OBJECT_0:
+                    stop_requested.set()
+                    break
+            else:
+                stop_requested.wait(0.5)
+    except KeyboardInterrupt:
+        stop_requested.set()
+    finally:
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
+
+
+def run_desktop(config, *, headless=False, browser_mode=False, data_root=None, explicit_port=False):
     data_dir = Path(data_root or config.get('workbench_root') or ROOT)
     logger = _configure_desktop_log(data_dir)
     if os.name == 'nt':
@@ -748,6 +885,7 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
 
     mutex_handle = None
     show_event = None
+    stop_event = None
     if not headless and not browser_mode:
         mutex_handle, is_primary = _acquire_single_instance_mutex(data_dir)
         if not is_primary:
@@ -766,74 +904,118 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
         show_event = _create_show_event(data_dir)
         _write_instance_meta(data_dir)
 
+    owns_server = False
+    server = None
+    cleanup_done = threading.Event()
+
+    def _shutdown_owned_runtime():
+        """Unified main-thread teardown: stops server & managed local GPU children ONLY when owns_server=True."""
+        if cleanup_done.is_set():
+            return
+        cleanup_done.set()
+        if not owns_server:
+            return
+        if server is not None:
+            try:
+                server.stop()
+            except Exception as exc:
+                logger.warning('server.stop failed during teardown: %s', exc)
+        _cleanup_managed_local_children(config, logger)
+        _clear_server_pid(data_dir)
+        _clear_server_meta(data_dir)
+
     def _close_ipc_handles():
-        nonlocal show_event, mutex_handle
+        nonlocal show_event, stop_event, mutex_handle
         _clear_instance_meta(data_dir)
         if os.name != 'nt':
             return
         k32 = _win32_kernel32()
-        if show_event:
-            try:
-                k32.CloseHandle(show_event)
-            except Exception:
-                pass
-            show_event = None
-        if mutex_handle:
-            try:
-                k32.CloseHandle(mutex_handle)
-            except Exception:
-                pass
-            mutex_handle = None
-
-    owns_server = False
-    server = None
+        for handle_name in ('stop_event', 'show_event', 'mutex_handle'):
+            h = stop_event if handle_name == 'stop_event' else (show_event if handle_name == 'show_event' else mutex_handle)
+            if h:
+                try:
+                    k32.CloseHandle(h)
+                except Exception:
+                    pass
+        stop_event = None
+        show_event = None
+        mutex_handle = None
 
     try:
-        if _is_existing_aetherhub(config):
-            pass
-        else:
+        existing_state = _probe_existing_aetherhub(config, data_dir=data_dir)
+        attached_reason = ''
+        if existing_state is not None and not headless and not browser_mode:
+            server_meta = _read_server_meta(data_dir)
+            daemon_pid = server_meta.get('pid') or _read_server_pid(data_dir)
+            is_headless_daemon = _is_headless_daemon_target(server_meta, daemon_pid, data_dir)
+            has_active, active_reasons = _existing_server_has_active_work(existing_state)
+            if is_headless_daemon and not has_active:
+                existing_ver = str(existing_state.get('app_version') or 'unknown')
+                logger.info(
+                    'Detected idle headless AetherHub daemon (PID=%s, v%s); gracefully taking over for native desktop shell.',
+                    daemon_pid, existing_ver,
+                )
+                stop_res = _request_graceful_stop(
+                    config,
+                    data_dir,
+                    pid=daemon_pid,
+                    timeout=8.0,
+                    allow_force_fallback=False,
+                )
+                port_freed = bool(stop_res.get('stopped'))
+                if port_freed:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and _port_in_use(config['host'], config['port']):
+                        time.sleep(0.15)
+                    port_freed = not _port_in_use(config['host'], config['port'])
+                if port_freed:
+                    existing_state = None
+                else:
+                    attached_reason = 'idle headless daemon did not release port in time'
+                    logger.warning(
+                        'Idle headless daemon (PID=%s) did not release port %s; attaching safely without ownership.',
+                        daemon_pid, config['port'],
+                    )
+            else:
+                attached_reason = (
+                    f"active background work ({', '.join(active_reasons)})"
+                    if has_active
+                    else 'existing external AetherHub server'
+                )
+                logger.info(
+                    'Attaching Desktop shell to existing AetherHub (%s); closing Desktop will keep background GPU services running.',
+                    attached_reason,
+                )
+
+        if existing_state is None:
             if _port_in_use(config['host'], config['port']):
-                raise RuntimeError(f"端口 {config['port']} 已被其他程序占用，请检查或修改 config.json。")
+                if explicit_port:
+                    raise RuntimeError(f"端口 {config['port']} 已被其他程序占用，请检查或修改 --port / config.json。")
+                fallback_port = pick_runtime_port(config['host'], int(config['port']))
+                logger.warning(
+                    'Port %s is occupied by another program; falling back to temporary runtime port %s (config.json unchanged).',
+                    config['port'], fallback_port,
+                )
+                config = dict(config, port=fallback_port)
             server = BackendServer(config)
             server.start()
             owns_server = True
+            run_mode = 'headless' if headless else ('browser' if browser_mode else 'desktop')
+            _write_server_pid(data_dir)
+            _write_server_meta(data_dir, config, run_mode)
+            stop_event = _create_stop_event(data_dir)
 
         base_url = f"http://{config['host']}:{config['port']}"
 
         if headless:
             print(f'AetherHub v{aetherhub_paths.APP_VERSION} running headless at {base_url} (data: {data_dir})', flush=True)
-            stop_requested = threading.Event()
-            prev_sigterm = None
-            if hasattr(signal, 'SIGTERM') and threading.current_thread() is threading.main_thread():
-                def _handle_sigterm(_signum, _frame):
-                    stop_requested.set()
-                try:
-                    prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
-                except (ValueError, OSError):
-                    prev_sigterm = None
-            try:
-                while not stop_requested.is_set():
-                    stop_requested.wait(1.0)
-            except KeyboardInterrupt:
-                pass
-            finally:
-                if prev_sigterm is not None:
-                    try:
-                        signal.signal(signal.SIGTERM, prev_sigterm)
-                    except (ValueError, OSError):
-                        pass
-                if owns_server and server:
-                    server.stop()
+            _wait_until_stopped(threading.Event(), stop_event)
             return 0
 
         if browser_mode:
             webbrowser.open(base_url)
             if owns_server and server:
-                try:
-                    while True:
-                        time.sleep(1)
-                except KeyboardInterrupt:
-                    server.stop()
+                _wait_until_stopped(threading.Event(), stop_event)
             return 0
 
         try:
@@ -847,12 +1029,7 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
             )
             webbrowser.open(base_url)
             if owns_server and server:
-                try:
-                    while True:
-                        time.sleep(1)
-                except KeyboardInterrupt:
-                    server.stop()
-                    _cleanup_managed_local_children(config, logger)
+                _wait_until_stopped(threading.Event(), stop_event)
             return 0
 
         ico_path = ensure_app_icon(data_dir)
@@ -861,6 +1038,7 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
         window_holder = {'win': None}
         hwnd_holder = {'hwnd': None}
         show_listener_thread = None
+        stop_listener_thread = None
 
         class _BuiltinWebviewHost:
             """Manages on-demand pywebview child windows sharing the desktop WebView2 session."""
@@ -868,6 +1046,9 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
             def __init__(self):
                 self._lock = threading.RLock()
                 self._windows = {}
+
+            def is_alive(self):
+                return not quitting.is_set()
 
             def has_window(self, key):
                 with self._lock:
@@ -998,6 +1179,7 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
         subwindow_host = _BuiltinWebviewHost()
 
         def do_quit(*_):
+            """Signal UI shutdown and destroy windows; all server/GPU teardown runs on the main thread."""
             if quitting.is_set():
                 return
             quitting.set()
@@ -1007,11 +1189,14 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
             except Exception:
                 pass
             subwindow_host.close_all()
-            if show_event and os.name == 'nt':
-                try:
-                    _win32_kernel32().SetEvent(show_event)
-                except Exception:
-                    pass
+            if os.name == 'nt':
+                k32 = _win32_kernel32()
+                for ev_handle in (show_event, stop_event):
+                    if ev_handle:
+                        try:
+                            k32.SetEvent(ev_handle)
+                        except Exception:
+                            pass
             icon = tray_holder.get('icon')
             if icon is not None:
                 try:
@@ -1024,9 +1209,6 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
                     win.destroy()
                 except Exception:
                     pass
-            if owns_server and server:
-                server.stop()
-            _cleanup_managed_local_children(config, logger)
 
         def show_window(*_):
             win = window_holder.get('win')
@@ -1102,13 +1284,19 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
         window.events.shown += on_shown
 
         def run_tray():
+            quit_label = '退出 AetherHub' if owns_server else '关闭桌面窗口（保留后台服务）'
+            tooltip = (
+                'AetherHub · AI 算力中枢'
+                if owns_server
+                else 'AetherHub · 已附着后台服务（关闭窗口不停止 GPU）'
+            )
             menu = pystray.Menu(
                 pystray.MenuItem('打开 AetherHub', show_window, default=True),
                 pystray.MenuItem(f'复制网关地址 ({base_url}/v1)', copy_gateway_url),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem('退出 AetherHub', do_quit),
+                pystray.MenuItem(quit_label, do_quit),
             )
-            icon = pystray.Icon('AetherHub', _make_tray_icon(64), 'AetherHub · AI 算力中枢', menu)
+            icon = pystray.Icon('AetherHub', _make_tray_icon(64), tooltip, menu)
             tray_holder['icon'] = icon
             icon.run()
 
@@ -1122,6 +1310,16 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
                     if not quitting.is_set():
                         show_window()
 
+        def run_stop_listener():
+            if not stop_event or os.name != 'nt':
+                return
+            k32 = _win32_kernel32()
+            WAIT_OBJECT_0 = 0
+            while not quitting.is_set():
+                if k32.WaitForSingleObject(stop_event, 500) == WAIT_OBJECT_0:
+                    do_quit()
+                    return
+
         tray_thread = threading.Thread(target=run_tray, name='aetherhub-tray', daemon=True)
         tray_thread.start()
         if show_event:
@@ -1129,6 +1327,11 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
                 target=run_show_listener, name='aetherhub-show-ipc', daemon=True
             )
             show_listener_thread.start()
+        if stop_event:
+            stop_listener_thread = threading.Thread(
+                target=run_stop_listener, name='aetherhub-stop-ipc', daemon=True
+            )
+            stop_listener_thread.start()
 
         try:
             storage_dir = data_dir / 'private/webview2-data'
@@ -1144,11 +1347,14 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None):
             )
         finally:
             do_quit()
-            if show_listener_thread is not None and show_listener_thread.is_alive():
-                show_listener_thread.join(timeout=2)
+            for listener in (show_listener_thread, stop_listener_thread):
+                if listener is not None and listener.is_alive():
+                    listener.join(timeout=2)
         return 0
     finally:
+        _shutdown_owned_runtime()
         _close_ipc_handles()
+        _close_desktop_log(logger, data_dir)
 
 
 def _cleanup_managed_local_children(config, logger=None):
@@ -1182,6 +1388,10 @@ def _server_pid_path(root=ROOT):
     return Path(root) / 'private/server.pid'
 
 
+def _server_meta_path(root=ROOT):
+    return Path(root) / 'private/server-meta.json'
+
+
 def _write_server_pid(root=ROOT):
     path = _server_pid_path(root)
     try:
@@ -1191,13 +1401,345 @@ def _write_server_pid(root=ROOT):
         pass
 
 
-def _clear_server_pid(root=ROOT):
+def _read_server_pid(root=ROOT) -> int | None:
+    path = _server_pid_path(root)
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_text(encoding='utf8').strip()
+        pid = int(raw)
+        return pid if pid > 1 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _clear_server_pid(root=ROOT, *, force: bool = False):
     path = _server_pid_path(root)
     try:
-        if path.is_file() and path.read_text(encoding='utf8').strip() == str(os.getpid()):
+        if path.is_file() and (force or path.read_text(encoding='utf8').strip() == str(os.getpid())):
             path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def _write_server_meta(root, config, mode: str):
+    path = _server_meta_path(root)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            'pid': os.getpid(),
+            'mode': str(mode or 'headless'),
+            'version': aetherhub_paths.APP_VERSION,
+            'host': str((config or {}).get('host') or '127.0.0.1'),
+            'port': int((config or {}).get('port') or 18090),
+            'started_at': round(time.time(), 2),
+        }
+        tmp = path.with_name(path.name + '.tmp')
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf8')
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _read_server_meta(root=ROOT) -> dict:
+    path = _server_meta_path(root)
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding='utf8'))
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _clear_server_meta(root=ROOT, *, force: bool = False):
+    path = _server_meta_path(root)
+    try:
+        if path.is_file():
+            if force:
+                path.unlink(missing_ok=True)
+                return
+            data = json.loads(path.read_text(encoding='utf8'))
+            if isinstance(data, dict) and data.get('pid') == os.getpid():
+                path.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
+def _cmdline_is_aetherhub_server(cmdline: list[str] | tuple[str, ...]) -> bool:
+    """Return True strictly when a process command line belongs to an AetherHub server/desktop process."""
+    tokens = [str(t or '').strip() for t in (cmdline or []) if str(t or '').strip()]
+    if not tokens:
+        return False
+    low_tokens = [t.replace('\\', '/').lower() for t in tokens]
+    # Never treat MCP stdio adapters as the HTTP server daemon.
+    if any(tok.rsplit('/', 1)[-1] in {'mcp_server.py', 'aetherhub-mcp', 'aetherhub-mcp.exe'} for tok in low_tokens):
+        return False
+    exe_name = low_tokens[0].rsplit('/', 1)[-1]
+    if exe_name in {'aetherhub', 'aetherhub.exe', 'aetherhub-script.py'}:
+        return True
+    is_runner = (
+        exe_name.startswith(('python', 'pypy'))
+        or exe_name in {'uv', 'uv.exe', 'uvx', 'uvx.exe'}
+    )
+    if not is_runner:
+        return False
+    for idx, tok in enumerate(low_tokens[1:], start=1):
+        base = tok.rsplit('/', 1)[-1]
+        if base in {'desktop.py', 'aetherhub', 'aetherhub.exe', 'aetherhub-script.py'}:
+            return True
+        if tok == '-m' and idx + 1 < len(low_tokens) and low_tokens[idx + 1] in {'desktop', 'aetherhub', 'aetherhub.desktop'}:
+            return True
+    return False
+
+
+def _verify_aetherhub_pid(pid: int | None, *, expected_data_dir: Path | None = None) -> tuple[bool, str]:
+    """Verify via psutil that PID is alive and its command line genuinely belongs to AetherHub."""
+    if not isinstance(pid, int) or pid <= 1:
+        return False, 'invalid_pid'
+    import psutil
+    try:
+        proc = psutil.Process(pid)
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return False, 'not_running'
+        cmdline = proc.cmdline()
+        name = proc.name()
+    except psutil.NoSuchProcess:
+        return False, 'not_running'
+    except psutil.ZombieProcess:
+        return False, 'not_running'
+    except psutil.AccessDenied:
+        return False, 'access_denied'
+    except psutil.Error as exc:
+        return False, f'psutil_error:{exc}'
+
+    if not _cmdline_is_aetherhub_server(cmdline):
+        return False, f'unrelated_process:{name or "unknown"}'
+
+    if expected_data_dir is not None:
+        exp_resolved = Path(expected_data_dir).resolve()
+        for idx, tok in enumerate(cmdline):
+            home_arg = None
+            if tok == '--home' and idx + 1 < len(cmdline):
+                home_arg = cmdline[idx + 1]
+            elif tok.startswith('--home='):
+                home_arg = tok.split('=', 1)[1]
+            if home_arg:
+                try:
+                    if Path(home_arg).expanduser().resolve() != exp_resolved:
+                        return False, 'different_data_root'
+                except OSError:
+                    pass
+    return True, 'ok'
+
+
+def _is_headless_daemon_target(server_meta: dict | None, pid: int | None, data_dir: Path) -> bool:
+    """Return True when the existing AetherHub instance is a headless daemon (safe takeover candidate when idle)."""
+    meta = server_meta if isinstance(server_meta, dict) else {}
+    mode = str(meta.get('mode') or '').strip().lower()
+    if mode == 'headless':
+        return True
+    if mode in {'desktop', 'browser'}:
+        return False
+    # Fallback for older daemons written before server-meta.json existed: inspect verified PID cmdline.
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    desktop_meta = _read_instance_meta(data_dir)
+    if desktop_meta.get('pid') == pid:
+        return False
+    ok, _ = _verify_aetherhub_pid(pid, expected_data_dir=data_dir)
+    if not ok:
+        return False
+    import psutil
+    try:
+        cmdline = [str(t or '').strip().lower() for t in psutil.Process(pid).cmdline()]
+    except psutil.Error:
+        return False
+    return any(tok in {'serve', '--headless', '--no-open'} for tok in cmdline)
+
+
+def _installation_fingerprint(data_dir) -> str:
+    return hashlib.sha256(str(Path(data_dir).resolve()).casefold().encode()).hexdigest()[:20]
+
+
+def _effective_shutdown_configs(config, meta: dict | None, data_dir: Path) -> list[dict]:
+    """Build ordered candidate configs for loopback shutdown, preferring runtime host/port in server-meta.json."""
+    base_cfg = dict(config) if isinstance(config, dict) else {}
+    base_cfg.setdefault('host', '127.0.0.1')
+    base_cfg.setdefault('workbench_root', str(data_dir))
+    candidates: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+
+    def _add(host_val, port_val):
+        try:
+            p = int(port_val)
+        except (TypeError, ValueError):
+            return
+        if not (1 <= p <= 65535):
+            return
+        h = '127.0.0.1' if host_val in {'0.0.0.0', '::', '', None} else str(host_val).strip()
+        key = (h.lower(), p)
+        if key in seen:
+            return
+        seen.add(key)
+        c = dict(base_cfg)
+        c['host'] = h
+        c['port'] = p
+        candidates.append(c)
+
+    if isinstance(meta, dict) and meta.get('port'):
+        _add(meta.get('host') or base_cfg.get('host'), meta.get('port'))
+    if base_cfg.get('port'):
+        _add(base_cfg.get('host'), base_cfg.get('port'))
+    if not candidates:
+        _add(base_cfg.get('host'), 18090)
+    return candidates
+
+
+def _try_http_graceful_shutdown(config, data_dir) -> bool:
+    """Attempt loopback graceful shutdown endpoint ONLY when installation fingerprint matches data_dir."""
+    if not isinstance(config, dict):
+        return False
+    resolved_root = Path(data_dir or config.get('workbench_root') or ROOT)
+    expected_installation = _installation_fingerprint(resolved_root)
+    host = '127.0.0.1' if config.get('host') in {'0.0.0.0', '::', ''} else str(config.get('host') or '127.0.0.1')
+    port = int(config.get('port') or 18090)
+    base = f'http://{host}:{port}'
+    headers = {'Origin': base}
+    tok = _read_admin_token(config, resolved_root)
+    if tok:
+        headers['X-AetherHub-Admin-Token'] = tok
+    try:
+        with requests.Session() as s:
+            s.trust_env = False
+            st = s.get(f'{base}/api/state', headers=headers, timeout=2.0)
+            if not st.ok:
+                return False
+            state_data = st.json()
+            if not isinstance(state_data, dict):
+                return False
+            if state_data.get('app') not in {'aetherhub', 'personal-ai-workbench'}:
+                return False
+            if state_data.get('installation') != expected_installation:
+                return False
+            csrf = str(state_data.get('csrf') or '').strip()
+            if csrf:
+                headers['X-Workbench-Token'] = csrf
+            resp = s.post(f'{base}/api/internal/shutdown', json={}, headers=headers, timeout=2.5)
+            return bool(resp.ok)
+    except (requests.RequestException, ValueError):
+        return False
+
+
+def _wait_pid_exit(pid: int, timeout: float = 8.0) -> bool:
+    import psutil
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    while time.monotonic() < deadline:
+        try:
+            proc = psutil.Process(pid)
+            if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+                return True
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            return True
+        except psutil.Error:
+            return False
+        time.sleep(0.15)
+    try:
+        proc = psutil.Process(pid)
+        return (not proc.is_running()) or proc.status() == psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return True
+    except psutil.Error:
+        return False
+
+
+def _request_graceful_stop(
+    config,
+    data_dir,
+    *,
+    pid: int | None = None,
+    timeout: float = 8.0,
+    allow_force_fallback: bool = True,
+) -> dict:
+    """Verify target PID belongs to AetherHub and stop it gracefully (HTTP -> Stop Event / SIGTERM -> optional fallback)."""
+    root = Path(data_dir)
+    meta = _read_server_meta(root)
+    target_pid = pid if isinstance(pid, int) else (meta.get('pid') if isinstance(meta.get('pid'), int) else _read_server_pid(root))
+    if target_pid is not None:
+        ok_pid, reason = _verify_aetherhub_pid(target_pid, expected_data_dir=root)
+        if reason == 'not_running':
+            _clear_server_pid(root, force=True)
+            _clear_server_meta(root, force=True)
+            return {'ok': True, 'stopped': True, 'method': 'already_stopped', 'pid': target_pid}
+        if not ok_pid:
+            _clear_server_pid(root, force=True)
+            _clear_server_meta(root, force=True)
+            return {'ok': False, 'stopped': False, 'refused': True, 'pid': target_pid, 'reason': reason}
+
+    # 1) Prefer loopback graceful shutdown endpoint (trying runtime host/port from server-meta.json first,
+    #    and strictly verifying installation fingerprint before issuing shutdown).
+    for candidate_cfg in _effective_shutdown_configs(config, meta, root):
+        if _try_http_graceful_shutdown(candidate_cfg, root):
+            if target_pid is None or _wait_pid_exit(target_pid, timeout=timeout):
+                _clear_server_pid(root, force=True)
+                _clear_server_meta(root, force=True)
+                return {'ok': True, 'stopped': True, 'method': 'http_shutdown', 'pid': target_pid}
+            break
+
+    # 2) On Windows, signal our named Stop Event so server.stop() and local GPU cleanup execute cleanly.
+    if os.name == 'nt' and _signal_existing_stop(root):
+        if target_pid is None or _wait_pid_exit(target_pid, timeout=timeout):
+            _clear_server_pid(root, force=True)
+            _clear_server_meta(root, force=True)
+            return {'ok': True, 'stopped': True, 'method': 'win32_stop_event', 'pid': target_pid}
+
+    if target_pid is None:
+        return {'ok': False, 'stopped': False, 'method': 'none', 'pid': None, 'reason': 'no_pid'}
+
+    # 3) On POSIX, send SIGTERM to the verified AetherHub PID (triggers graceful _handle_sigterm).
+    if os.name != 'nt':
+        try:
+            os.kill(target_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            _clear_server_pid(root, force=True)
+            _clear_server_meta(root, force=True)
+            return {'ok': True, 'stopped': True, 'method': 'already_stopped', 'pid': target_pid}
+        except OSError as exc:
+            return {'ok': False, 'stopped': False, 'method': 'sigterm', 'pid': target_pid, 'reason': str(exc)}
+        if _wait_pid_exit(target_pid, timeout=timeout):
+            _clear_server_pid(root, force=True)
+            _clear_server_meta(root, force=True)
+            return {'ok': True, 'stopped': True, 'method': 'sigterm', 'pid': target_pid}
+
+    # 4) Last resort fallback after graceful timeout: re-verify PID identity before terminating.
+    if not allow_force_fallback:
+        return {'ok': False, 'stopped': False, 'method': 'graceful_timeout', 'pid': target_pid, 'reason': 'graceful_timeout'}
+
+    ok_again, reason_again = _verify_aetherhub_pid(target_pid, expected_data_dir=root)
+    if reason_again == 'not_running':
+        _clear_server_pid(root, force=True)
+        _clear_server_meta(root, force=True)
+        return {'ok': True, 'stopped': True, 'method': 'already_stopped', 'pid': target_pid}
+    if not ok_again:
+        return {'ok': False, 'stopped': False, 'refused': True, 'pid': target_pid, 'reason': reason_again}
+
+    import psutil
+    try:
+        proc = psutil.Process(target_pid)
+        proc.terminate()
+        if not _wait_pid_exit(target_pid, timeout=3.0):
+            proc.kill()
+            _wait_pid_exit(target_pid, timeout=2.0)
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        pass
+    except psutil.Error as exc:
+        return {'ok': False, 'stopped': False, 'method': 'terminate_fallback', 'pid': target_pid, 'reason': str(exc)}
+
+    exited = _wait_pid_exit(target_pid, timeout=1.0)
+    if exited:
+        _clear_server_pid(root, force=True)
+        _clear_server_meta(root, force=True)
+    return {'ok': exited, 'stopped': exited, 'method': 'terminate_fallback', 'pid': target_pid}
 
 
 def _read_admin_token(config, data_dir):
@@ -1240,27 +1782,57 @@ def _cli_status(config, data_dir=ROOT):
         return 1
 
 
-def _cli_stop(root=ROOT):
-    import signal
-    path = _server_pid_path(root)
-    if not path.is_file():
-        print('No managed AetherHub background PID file found.')
-        return 0
-    try:
-        pid = int(path.read_text(encoding='utf8').strip())
-    except (OSError, ValueError):
-        path.unlink(missing_ok=True)
-        return 0
-    try:
-        os.kill(pid, signal.SIGTERM)
-        print(f'Sent stop signal to AetherHub PID {pid}.')
-    except ProcessLookupError:
-        print(f'AetherHub PID {pid} is already stopped.')
-    except OSError as exc:
-        print(f'Failed to stop PID {pid}: {exc}', file=sys.stderr)
+def _cli_stop(root=ROOT, config=None):
+    root_path = Path(root)
+    pid_path = _server_pid_path(root_path)
+    meta = _read_server_meta(root_path)
+    if config is None:
+        cfg_file = root_path / 'config.json'
+        if cfg_file.is_file():
+            try:
+                cfg = json.loads(cfg_file.read_text(encoding='utf8'))
+            except (OSError, ValueError):
+                cfg = {}
+        else:
+            cfg = {}
+    else:
+        cfg = dict(config)
+    cfg.setdefault('host', '127.0.0.1')
+    cfg.setdefault('workbench_root', str(root_path))
+    if isinstance(meta.get('port'), int) and 1 <= meta['port'] <= 65535:
+        cfg['port'] = meta['port']
+        if meta.get('host'):
+            cfg['host'] = str(meta['host']).strip()
+    else:
+        cfg.setdefault('port', 18090)
+
+    if not pid_path.is_file() and not meta:
+        if _probe_existing_aetherhub(cfg, data_dir=root_path) is None:
+            print('No managed AetherHub background PID file found.')
+            return 0
+    pid_val = _read_server_pid(root_path)
+    if pid_val is None and pid_path.is_file():
+        pid_path.unlink(missing_ok=True)
+        if not meta:
+            print('Removed corrupt AetherHub PID file.')
+            return 0
+
+    res = _request_graceful_stop(cfg, root_path, pid=pid_val, timeout=8.0, allow_force_fallback=True)
+    if res.get('refused'):
+        print(
+            f"Refused to stop PID {res.get('pid')}: process does not match AetherHub ({res.get('reason')}); stale PID file removed.",
+            file=sys.stderr,
+        )
         return 1
-    path.unlink(missing_ok=True)
-    return 0
+    if res.get('stopped'):
+        method = res.get('method')
+        if method == 'already_stopped':
+            print(f"AetherHub PID {res.get('pid')} is already stopped.")
+        else:
+            print(f"Stopped AetherHub PID {res.get('pid')} cleanly ({method}).")
+        return 0
+    print(f"Failed to stop AetherHub PID {res.get('pid')}: {res.get('reason') or res.get('method')}", file=sys.stderr)
+    return 1
 
 
 def _cli_login(config, provider, *, cookie_stdin=False, cookie_file='', data_dir=ROOT):
@@ -1947,7 +2519,7 @@ def main(argv=None):
     if args.command == 'status':
         return _cli_status(config, data_dir=data_dir)
     if args.command == 'stop':
-        return _cli_stop(data_dir)
+        return _cli_stop(data_dir, config=config)
     if args.command == 'login':
         return _cli_login(config, (args.target or '').strip().lower(), cookie_stdin=args.cookie_stdin, cookie_file=args.cookie_file, data_dir=data_dir)
     if args.command == 'doctor':
@@ -2121,12 +2693,20 @@ def main(argv=None):
         return 0
 
     if headless:
-        _write_server_pid(data_dir)
-        try:
-            return run_desktop(config, headless=True, browser_mode=False, data_root=data_dir)
-        finally:
-            _clear_server_pid(data_dir)
-    return run_desktop(config, headless=headless, browser_mode=browser_mode, data_root=data_dir)
+        return run_desktop(
+            config,
+            headless=True,
+            browser_mode=False,
+            data_root=data_dir,
+            explicit_port=bool(args.port),
+        )
+    return run_desktop(
+        config,
+        headless=headless,
+        browser_mode=browser_mode,
+        data_root=data_dir,
+        explicit_port=bool(args.port),
+    )
 
 
 if __name__ == '__main__':

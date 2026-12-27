@@ -360,20 +360,30 @@ class TestHttpAuthSyncRoutes(AioHTTPTestCase):
         self.assertTrue(push_body['ok'])
         self.assertIn('radeon_rcc', push_body['imported'])
 
-        # 3. Export encrypted sync bundle via HTTP and re-import
-        r_exp = await self.client.post(
+        # 3. Export encrypted sync bundle via HTTP (requires explicit passcode; response never echoes passcode)
+        r_exp_missing = await self.client.post(
             '/api/compute/auth/sync-export',
             json={'providers': ['radeon'], 'ttl_sec': 600},
+            headers=auth_headers,
+        )
+        self.assertEqual(r_exp_missing.status, 409)
+
+        export_passcode = auth_sync.generate_pairing_code()
+        r_exp = await self.client.post(
+            '/api/compute/auth/sync-export',
+            json={'providers': ['radeon'], 'ttl_sec': 600, 'passcode': export_passcode},
             headers=auth_headers,
         )
         self.assertEqual(r_exp.status, 200)
         exp_data = await r_exp.json()
         self.assertIn('radeon_rcc', exp_data['included'])
+        self.assertNotIn('passcode', exp_data)
+        self.assertNotIn(export_passcode, json.dumps(exp_data))
         self.assertNotIn('http_pair_77', json.dumps(exp_data))
 
         r_imp = await self.client.post(
             '/api/compute/auth/sync-import',
-            json={'envelope': exp_data['envelope'], 'passcode': exp_data['passcode']},
+            json={'envelope': exp_data['envelope'], 'passcode': export_passcode},
             headers=auth_headers,
         )
         self.assertEqual(r_imp.status, 200)

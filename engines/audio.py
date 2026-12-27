@@ -1,7 +1,15 @@
 """Universal OpenAI-compatible Audio inference engine (ASR /v1/audio/transcriptions + TTS /v1/audio/speech)."""
+import os
 
 _AUDIO_ASR_PIPELINES = {'automatic-speech-recognition'}
 _AUDIO_TTS_PIPELINES = {'text-to-speech', 'text-to-audio'}
+
+
+def resolve_trust_remote_code(explicit: bool | None = None) -> bool:
+    """Default False; enable trust_remote_code only via explicit confirmation or AETHERHUB_TRUST_REMOTE_CODE=1."""
+    if isinstance(explicit, bool):
+        return explicit
+    return str(os.environ.get('AETHERHUB_TRUST_REMOTE_CODE') or '').strip().lower() in {'1', 'true', 'yes', 'on'}
 
 
 def detect_audio_task(repository: str = '', pipeline: str | None = None, tags=None) -> str | None:
@@ -93,8 +101,18 @@ def main():
 
     engine_state = {'backend': None, 'model': None}
 
+    def _resolve_trust_remote_code():
+        art = cfg.get('artifact') if isinstance(cfg.get('artifact'), dict) else {}
+        explicit = cfg.get('trust_remote_code')
+        if explicit is None:
+            explicit = art.get('trust_remote_code')
+        if isinstance(explicit, bool):
+            return explicit
+        return str(os.environ.get('AETHERHUB_TRUST_REMOTE_CODE') or '').strip().lower() in {'1', 'true', 'yes', 'on'}
+
     def _load_model():
         save('loading_model')
+        trust_remote_code = _resolve_trust_remote_code()
         if task_mode == 'asr':
             try:
                 from faster_whisper import WhisperModel
@@ -109,13 +127,13 @@ def main():
             from transformers import pipeline
             import torch
             dev = 0 if torch.cuda.is_available() else -1
-            engine_state['model'] = pipeline('automatic-speech-recognition', model=repo, device=dev, trust_remote_code=True)
+            engine_state['model'] = pipeline('automatic-speech-recognition', model=repo, device=dev, trust_remote_code=trust_remote_code)
             engine_state['backend'] = 'transformers-asr'
         else:
             from transformers import pipeline
             import torch
             dev = 0 if torch.cuda.is_available() else -1
-            engine_state['model'] = pipeline('text-to-speech', model=repo, device=dev, trust_remote_code=True)
+            engine_state['model'] = pipeline('text-to-speech', model=repo, device=dev, trust_remote_code=trust_remote_code)
             engine_state['backend'] = 'transformers-tts'
 
     def _auth_ok(request):

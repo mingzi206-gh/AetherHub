@@ -8,14 +8,17 @@ import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import io
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
 import shlex
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -48,13 +51,25 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat()
 
 
-def atomic_json(path, data):
+def atomic_json(path, data, *, private_mode=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
+    payload = json.dumps(data, ensure_ascii=False, indent=2).encode('utf8')
     try:
-        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf8')
+        if private_mode and not _use_dpapi():
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+            fd = os.open(str(temporary), flags, 0o600)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            _enforce_private_mode(temporary)
+        else:
+            temporary.write_bytes(payload)
         temporary.replace(path)
+        if private_mode:
+            _enforce_private_mode(path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -119,9 +134,161 @@ def _use_dpapi():
     return os.name == 'nt'
 
 
+_POSIX_ENC_PREFIX = 'enc-v1:'
+_POSIX_LEGACY_B64_PREFIX = 'b64:'
+_POSIX_KEY_DERIVE_ITERATIONS = 100_000
+_POSIX_ENC_DOMAIN = b'aetherhub-local-secret-enc-v1'
+
+
+def _enforce_private_mode(path: Path) -> None:
+    if not _use_dpapi():
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def _resolve_secret_key_path(key_path=None) -> Path:
+    if key_path is not None:
+        return Path(key_path).expanduser()
+    explicit = os.environ.get('AETHERHUB_SECRET_KEY_PATH', '').strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    ah_home = os.environ.get('AETHERHUB_HOME', '').strip()
+    if ah_home:
+        return Path(ah_home).expanduser() / 'private' / '.secret.key'
+    return Path.home() / '.aetherhub' / 'private' / '.secret.key'
+
+
+def _machine_binding_material() -> bytes:
+    parts = [
+        'aetherhub-local-secret-v1',
+        sys.platform,
+        platform.machine() or '',
+        socket.gethostname() or '',
+        str(getattr(os, 'getuid', lambda: -1)()),
+        os.environ.get('USER') or os.environ.get('USERNAME') or '',
+    ]
+    for mid_path in ('/etc/machine-id', '/var/lib/dbus/machine-id'):
+        try:
+            p = Path(mid_path)
+            if p.is_file():
+                mid = p.read_text(encoding='utf8', errors='ignore').strip()
+                if mid:
+                    parts.append(mid)
+                    break
+        except OSError:
+            pass
+    return hashlib.sha256('\x00'.join(parts).encode('utf8')).digest()
+
+
+def _load_or_create_master_key(key_path=None, *, create: bool = True) -> bytes:
+    path = _resolve_secret_key_path(key_path)
+    if path.is_file():
+        try:
+            raw = path.read_text(encoding='ascii').strip()
+            key = base64.b64decode(raw, validate=True)
+        except Exception as exc:
+            raise LoginRequired('本机主密钥文件损坏，请重新登录。') from exc
+        if len(key) < 32:
+            raise LoginRequired('本机主密钥长度无效，请重新登录。')
+        _enforce_private_mode(path)
+        return key[:32]
+
+    if not create:
+        raise LoginRequired('缺少本机解密主密钥文件，请重新登录。')
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not _use_dpapi():
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    key = secrets.token_bytes(32)
+    encoded = (base64.b64encode(key).decode('ascii') + '\n').encode('ascii')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+    try:
+        fd = os.open(str(path), flags, 0o600)
+        try:
+            os.write(fd, encoded)
+        finally:
+            os.close(fd)
+        _enforce_private_mode(path)
+        return key
+    except FileExistsError:
+        return _load_or_create_master_key(path, create=False)
+
+
+def _ctr_xor(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
+    out = bytearray(len(data))
+    block_idx = 0
+    pos = 0
+    total = len(data)
+    while pos < total:
+        keystream = hashlib.sha256(enc_key + nonce + struct.pack('>I', block_idx)).digest()
+        chunk = min(32, total - pos)
+        for i in range(chunk):
+            out[pos + i] = data[pos + i] ^ keystream[i]
+        pos += chunk
+        block_idx += 1
+    return bytes(out)
+
+
+def _posix_derive_keys(master_key: bytes, salt: bytes) -> tuple[bytes, bytes]:
+    ikm = master_key + _machine_binding_material()
+    material = hashlib.pbkdf2_hmac('sha256', ikm, salt, _POSIX_KEY_DERIVE_ITERATIONS, dklen=64)
+    return material[:32], material[32:]
+
+
+def encrypt_local_secret(payload: bytes, *, key_path=None) -> str:
+    """Authenticate-encrypt bytes with local 0600 master key + machine binding (enc-v1:)."""
+    master_key = _load_or_create_master_key(key_path, create=True)
+    salt = secrets.token_bytes(16)
+    nonce = secrets.token_bytes(16)
+    enc_key, mac_key = _posix_derive_keys(master_key, salt)
+    ciphertext = _ctr_xor(enc_key, nonce, payload)
+    tag = hmac.new(mac_key, _POSIX_ENC_DOMAIN + salt + nonce + ciphertext, hashlib.sha256).digest()
+    blob = salt + nonce + tag + ciphertext
+    return _POSIX_ENC_PREFIX + base64.b64encode(blob).decode('ascii')
+
+
+def decrypt_local_secret(token: str, *, key_path=None, allow_legacy: bool = True) -> bytes:
+    """Decrypt enc-v1: authenticated secret or (when allowed) legacy b64:/bare base64 data."""
+    if not isinstance(token, str) or not token.strip():
+        raise LoginRequired('保存的登录文件无效，请点击“更新登录”。')
+    raw = token.strip()
+    if raw.startswith(_POSIX_ENC_PREFIX):
+        try:
+            blob = base64.b64decode(raw[len(_POSIX_ENC_PREFIX):], validate=True)
+        except Exception as exc:
+            raise LoginRequired('保存的登录密文格式损坏，请点击“更新登录”。') from exc
+        if len(blob) < 64:
+            raise LoginRequired('保存的登录密文长度异常，请点击“更新登录”。')
+        salt = blob[:16]
+        nonce = blob[16:32]
+        tag = blob[32:64]
+        ciphertext = blob[64:]
+        master_key = _load_or_create_master_key(key_path, create=False)
+        enc_key, mac_key = _posix_derive_keys(master_key, salt)
+        expected = hmac.new(mac_key, _POSIX_ENC_DOMAIN + salt + nonce + ciphertext, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected):
+            raise LoginRequired('保存的登录凭据验签失败或已被篡改，请点击“更新登录”。')
+        return _ctr_xor(enc_key, nonce, ciphertext)
+
+    if not allow_legacy:
+        raise LoginRequired('保存的登录文件缺少加密版本前缀，请点击“更新登录”。')
+
+    b64_part = raw[len(_POSIX_LEGACY_B64_PREFIX):] if raw.startswith(_POSIX_LEGACY_B64_PREFIX) else raw
+    try:
+        return base64.b64decode(b64_part, validate=True)
+    except Exception as exc:
+        raise LoginRequired('保存的旧版登录文件无法解析，请点击“更新登录”。') from exc
+
+
 class LoginStore:
-    def __init__(self, root=ROOT):
+    def __init__(self, root=ROOT, *, key_path=None):
         self.path = Path(root) / 'private/modelscope-login.dpapi.json'
+        self.key_path = key_path
 
     def save(self, cookies):
         payload = json.dumps(cookies).encode('utf8')
@@ -130,24 +297,43 @@ class LoginStore:
                                     'saved_at': timestamp(),
                                     'encrypted': base64.b64encode(_dpapi(payload, True)).decode()})
         else:
-            atomic_json(self.path, {'format': 'posix-file-0600-v1',
-                                    'saved_at': timestamp(),
-                                    'encoded': base64.b64encode(payload).decode()})
-            try:
-                self.path.chmod(0o600)
-            except OSError:
-                pass
+            encrypted = encrypt_local_secret(payload, key_path=self.key_path)
+            atomic_json(
+                self.path,
+                {
+                    'format': 'posix-enc-v1',
+                    'saved_at': timestamp(),
+                    'encrypted': encrypted,
+                },
+                private_mode=True,
+            )
 
     def load(self):
         if not self.path.exists():
             raise LoginRequired('尚未保存魔搭登录，请先点击“更新登录”。')
         try:
             envelope = json.loads(self.path.read_text(encoding='utf8'))
+            if not isinstance(envelope, dict):
+                raise ValueError('invalid login envelope')
             fmt = envelope.get('format') or 'Windows-DPAPI-current-user-v1'
+            if fmt == 'posix-enc-v1':
+                plain = decrypt_local_secret(envelope['encrypted'], key_path=self.key_path, allow_legacy=False)
+                return json.loads(plain.decode('utf8'))
             if fmt == 'posix-file-0600-v1':
-                return json.loads(base64.b64decode(envelope['encoded']).decode('utf8'))
+                raw_field = envelope.get('encoded') if 'encoded' in envelope else envelope.get('encrypted')
+                plain = decrypt_local_secret(raw_field, key_path=self.key_path, allow_legacy=True)
+                return json.loads(plain.decode('utf8'))
+            if not _use_dpapi():
+                raw_field = envelope.get('encrypted') if 'encrypted' in envelope else envelope.get('encoded')
+                if isinstance(raw_field, str) and (
+                    raw_field.startswith(_POSIX_ENC_PREFIX) or raw_field.startswith(_POSIX_LEGACY_B64_PREFIX)
+                ):
+                    plain = decrypt_local_secret(raw_field, key_path=self.key_path, allow_legacy=True)
+                    return json.loads(plain.decode('utf8'))
             return json.loads(_dpapi(base64.b64decode(envelope['encrypted']), False))
-        except (KeyError, ValueError, OSError) as error:
+        except LoginRequired:
+            raise
+        except (KeyError, ValueError, TypeError, OSError) as error:
             raise LoginRequired('保存的登录文件无效，请点击“更新登录”。') from error
 
 
@@ -436,7 +622,11 @@ class RecoveryManager:
         client = ModelScopeClient(self.root, cookies=import_chrome_cookies())
         notebooks = client.notebooks()
         client.save_login()
-        self.emit('登录验证成功，已使用当前 Windows 账户加密保存。')
+        self.emit(
+            '登录验证成功，已使用当前 Windows 账户加密保存。'
+            if _use_dpapi()
+            else '登录验证成功，已使用本机主密钥认证加密（0600）保存。'
+        )
         return client, notebooks
 
     def client_and_notebooks(self):

@@ -1,4 +1,5 @@
 """Modern CUDA llama.cpp + cloudflared language worker for Colab (H100 / A100 / L4 / T4)."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,8 @@ ARTIFACT = {}
 DRIVE_CACHE = True
 LLAMA_TAG = 'b13509'
 TASK = 'chat'
+CLOUDFLARED_VERSION = '2026.12.2'
+CLOUDFLARED_LINUX_AMD64_SHA256 = '758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2'
 
 
 def _load_hub_tokens():
@@ -273,27 +276,71 @@ def _copy_llama_files(src_dir, dst_dir):
                 target.chmod(0o755)
 
 
-def _download_file(client, url, dest, stage):
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with Path(path).open('rb') as fh:
+        while True:
+            block = fh.read(1024 * 1024)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
+def _resolve_cloudflared_spec():
+    version = (os.environ.get('AETHERHUB_CLOUDFLARED_VERSION') or CLOUDFLARED_VERSION).strip()
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{1,39}', version):
+        raise RuntimeError(f'Invalid AETHERHUB_CLOUDFLARED_VERSION: {version!r}')
+    env_sha = (os.environ.get('AETHERHUB_CLOUDFLARED_SHA256') or '').strip()
+    if env_sha:
+        if not re.fullmatch(r'[0-9a-fA-F]{64}', env_sha):
+            raise RuntimeError('Invalid AETHERHUB_CLOUDFLARED_SHA256: expected 64 hex chars')
+        expected_sha = env_sha.lower()
+    elif version == CLOUDFLARED_VERSION:
+        expected_sha = CLOUDFLARED_LINUX_AMD64_SHA256
+    else:
+        raise RuntimeError(
+            f'Custom AETHERHUB_CLOUDFLARED_VERSION={version} requires AETHERHUB_CLOUDFLARED_SHA256'
+        )
+    url = f'https://github.com/cloudflare/cloudflared/releases/download/{version}/cloudflared-linux-amd64'
+    return version, url, expected_sha
+
+
+def _download_file(client, url, dest, stage, *, expected_sha256=None):
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + '.part')
-    with client.get(url, stream=True, timeout=(20, 300), allow_redirects=True) as r:
-        r.raise_for_status()
-        length = r.headers.get('Content-Length', '')
-        total = int(length) if length.isdecimal() and not r.headers.get('Content-Encoding') else None
-        received = 0
-        last = 0
-        with part.open('wb') as out:
-            for block in r.iter_content(1024 * 1024):
-                if not block:
-                    continue
-                out.write(block)
-                received += len(block)
-                if time.monotonic() - last >= 5:
-                    _save(stage, written_bytes=received, total_bytes=total)
-                    last = time.monotonic()
-    part.replace(dest)
-    return dest
+    hasher = hashlib.sha256() if expected_sha256 else None
+    try:
+        with client.get(url, stream=True, timeout=(20, 300), allow_redirects=True) as r:
+            r.raise_for_status()
+            length = r.headers.get('Content-Length', '')
+            total = int(length) if length.isdecimal() and not r.headers.get('Content-Encoding') else None
+            received = 0
+            last = 0
+            with part.open('wb') as out:
+                for block in r.iter_content(1024 * 1024):
+                    if not block:
+                        continue
+                    out.write(block)
+                    if hasher is not None:
+                        hasher.update(block)
+                    received += len(block)
+                    if time.monotonic() - last >= 5:
+                        _save(stage, written_bytes=received, total_bytes=total)
+                        last = time.monotonic()
+        if expected_sha256:
+            actual = hasher.hexdigest().lower()
+            if actual != str(expected_sha256).lower():
+                part.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f'SHA256 mismatch for {dest.name}: expected {expected_sha256}, got {actual}'
+                )
+        part.replace(dest)
+        return dest
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
 
 
 def ensure_llama_server(client):
@@ -386,19 +433,23 @@ def ensure_llama_server(client):
     return binary
 
 
-def ensure_cloudflared(client):
+def ensure_cloudflared(client, *, cache_path=None):
     existing = shutil.which('cloudflared')
     if existing:
         return Path(existing)
-    target = Path('/content/ai-workbench-cache/cloudflared')
+    _version, url, expected_sha = _resolve_cloudflared_spec()
+    target = Path(cache_path) if cache_path is not None else Path('/content/ai-workbench-cache/cloudflared')
     if target.is_file():
-        target.chmod(0o755)
-        return target
+        if _file_sha256(target).lower() == expected_sha:
+            target.chmod(0o755)
+            return target
+        target.unlink(missing_ok=True)
     _download_file(
         client,
-        'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64',
+        url,
         target,
         'downloading_runtime',
+        expected_sha256=expected_sha,
     )
     target.chmod(0o755)
     return target

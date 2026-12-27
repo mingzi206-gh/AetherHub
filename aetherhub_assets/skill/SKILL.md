@@ -24,17 +24,19 @@ Use AetherHub to inspect your compute pool, deploy open-weight models on free cl
      - **ModelScope 192G/24G**: On desktop, opens the strictly-loopback `127.0.0.1` setup vault page (auto-submits pasted Access Token for permanent auto-refresh, OR 1-click Desktop QR login window) -> `poll` finishes automatically.
 1. **Always inspect before deploying**:
    - Call `aetherhub_status` to check already-running models, active deployments, and gateway health. Reuse a warm, compatible service when one is already online.
-   - Call `aetherhub_compute_status` (pass `refresh=true` if stale) to see local GPU/Apple Silicon Metal memory, Ollama models, SSH hosts, and cloud login/quota/pool status.
+   - Call `aetherhub_compute_status` (pass `refresh=true` if stale) to see local GPU/Apple Silicon Metal memory, Ollama models, SSH hosts, Radeon Cloud remaining credits (`radeon_credits`), and cloud login/quota/pool status.
 2. **Free & local compute first — never spend paid CU silently**:
-   - Prefer `local-gpu`, SSH hosts, or free cloud nodes (`modelscope-amd` 192G, `radeon` 48G, `kaggle` Dual T4 30G, `modelscope-nvidia` 24G, `colab-t4` 15G) before paid `colab-a100`.
-   - `aetherhub_deploy` blocks paid nodes (`colab-a100`) by default. **Only pass `allow_paid=true` after explicit user confirmation** in the current conversation.
+   - Prefer `local-gpu`, SSH hosts, or free cloud nodes (`modelscope-amd` 192G, `radeon` 48G, `kaggle` Dual T4 30G, `modelscope-nvidia` 24G, `colab-t4` 15G) before paid Colab tiers (`colab-a100`, `colab-g4`, `colab-h100`, `colab-l4`).
+   - All paid Colab MCP operations (deploy, paid `adopt`/`lease`/`allocate`, and paid Colab `cloud_task` submit) are blocked by default unless the host explicitly sets `AETHERHUB_MCP_ALLOW_PAID=1`. **Even when enabled, only pass `allow_paid=true` after explicit user confirmation** in the current conversation.
 3. **Plan exact VRAM & quantization first**:
    - Call `aetherhub_inspect_and_plan` with a catalog model ID (from `aetherhub_list_models`) or any Hugging Face / ModelScope repo URL.
    - For coding agents (Claude Code, Codex CLI, Cursor, OpenClaw), aim for `context >= 65536` when VRAM allows, and verify tool support with `aetherhub_test_tools` once deployed.
 4. **Radeon Cloud 48GB is hands-free**:
    - Do not ask the user to manually spam or babysit Radeon Cloud launches. Submitting `aetherhub_deploy(model=..., machine="radeon")` automatically joins AMD's official queue and keeps requeueing in the background until a 48GB GPU lands or the user cancels.
-5. **Never ask for raw passwords, cookies, or API tokens in chat**:
+5. **Never ask for raw passwords, cookies, or API tokens in chat (OAuth & storage transparency)**:
    - Always use `aetherhub_auth_flow` (`discover` / `start` / `poll`) across all 4 providers (`radeon`, `colab`, `kaggle`, `modelscope`) so credentials go straight from the user's browser to `127.0.0.1` or official OAuth endpoints and never touch chat transcripts.
+   - For **ModelScope** headless login, recommend the official personal-center **AccessToken** (`echo "<TOKEN>" | aetherhub auth modelscope --token-stdin` — no slider CAPTCHA, auto-refreshes expired sessions) and remind users to respect ModelScope platform Terms of Service and stop idle instances.
+   - **Colab & Kaggle OAuth transparency**: Colab requests official `profile`, `email`, `colaboratory`, and app-scoped `drive.file` (model cache only); Kaggle requests official SDK scope `resources.admin:*` (quota/notebook/cancel). All credentials are stored strictly locally (Windows DPAPI or local authenticated encryption / `0600` files) and are never uploaded to third-party servers.
    - In headless SSH / Meta Muse sandboxes where no local browser can open, use the safe remote OAuth link (`action="complete"`), encrypted `aetherhub pair`, or stdin CLI (`echo "<TOKEN>" | aetherhub auth modelscope --token-stdin` / `aetherhub auth kaggle --start`).
 6. **Track jobs & stop cloud GPUs when finished**:
    - Poll `aetherhub_job_status(job_id=...)` to monitor download/startup progress. If `manual_boot_hint` is returned (e.g., ModelScope console needs a one-time Start click), share the `boot_url` with the user and continue polling once they confirm.

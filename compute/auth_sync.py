@@ -31,6 +31,13 @@ _CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'  # No 0/O/1/I ambiguity
 _ENVELOPE_FORMAT = 'aetherhub-auth-sync-v1'
 _PBKDF2_ITERATIONS = 200_000
 _MAX_PAIR_ATTEMPTS = 5
+_MIN_EXPORT_PASSCODE_LEN = 8
+_WEAK_PASSCODES = frozenset({
+    '12345678', '123456789', '1234567890', '01234567', '0123456789',
+    '87654321', '987654321', 'ABCDEFGH', 'HGFEDCBA', 'PASSWORD',
+    'PASSWORD1', 'PASSWORD123', 'QWERTYUI', 'QWERTY123', 'ADMIN123',
+    'ADMIN1234', 'TEST1234', 'AETHERHUB', 'PASSCODE', 'A1B2C3D4',
+})
 
 
 def _data_root(config=None, root=ROOT) -> Path:
@@ -46,13 +53,45 @@ def _chmod_private(path: Path) -> None:
 
 
 def generate_pairing_code() -> str:
-    part1 = ''.join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
-    part2 = ''.join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
-    return f'{part1}-{part2}'
+    while True:
+        part1 = ''.join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
+        part2 = ''.join(secrets.choice(_CODE_ALPHABET) for _ in range(4))
+        raw = part1 + part2
+        if (
+            len(set(raw)) >= 5
+            and any(c.isalpha() for c in raw)
+            and any(c.isdigit() for c in raw)
+            and not _is_sequential_code(raw)
+        ):
+            return f'{part1}-{part2}'
 
 
 def _normalize_code(code: str) -> str:
     return re.sub(r'[^A-Z0-9]', '', str(code or '').upper())
+
+
+def _is_sequential_code(norm: str) -> bool:
+    if len(norm) < 2:
+        return True
+    diffs = [ord(norm[i + 1]) - ord(norm[i]) for i in range(len(norm) - 1)]
+    return all(abs(d) <= 1 for d in diffs)
+
+
+def validate_sync_passcode(passcode: str, *, min_len: int = _MIN_EXPORT_PASSCODE_LEN) -> str:
+    """Validate that an export passcode is at least 8 alphanumeric chars with sufficient entropy."""
+    raw = str(passcode or '').strip()
+    if not raw or any(ord(c) < 32 for c in raw):
+        raise Attention('加密导出必须提供有效的口令（至少 8 位高熵字母数字组合，不可含控制字符）。')
+    norm = _normalize_code(raw)
+    if len(norm) < max(8, int(min_len)):
+        raise Attention('加密导出口令长度不足：至少需要 8 位字母与数字组合（例如 XXXX-XXXX）。')
+    if len(set(norm)) < 4 or norm in _WEAK_PASSCODES or _is_sequential_code(norm):
+        raise Attention('加密导出口令熵值过低（禁止重复、连续或常见弱口令），请使用至少 8 位随机高熵口令。')
+    has_alpha = any(c.isalpha() for c in norm)
+    has_digit = any(c.isdigit() for c in norm)
+    if not (has_alpha and has_digit) and len(norm) < 12:
+        raise Attention('加密导出口令需同时包含字母与数字（或使用至少 12 位高熵口令）。')
+    return raw
 
 
 def _derive_keys(passcode: str, salt: bytes) -> tuple[bytes, bytes]:
@@ -144,7 +183,10 @@ def _collect_local_credentials(config, providers_filter: list[str] | None = None
         try:
             from compute import modelscope as compute_ms
             core = compute_ms.load_image_core(config)
-            cookies = core.SecretStore(Path(config['image_root']) / 'private/modelscope-login.dpapi.json').load()
+            if hasattr(core, 'LoginStore'):
+                cookies = core.LoginStore(Path(config['image_root'])).load()
+            else:
+                cookies = core.SecretStore(Path(config['image_root']) / 'private/modelscope-login.dpapi.json').load()
             if cookies:
                 exported['modelscope_cookies'] = cookies
         except Exception:
@@ -194,20 +236,27 @@ def export_encrypted_sync_bundle(
     passcode: str | None = None,
     ttl_sec: int = 900,
     root=ROOT,
+    require_passcode: bool = False,
+    include_passcode: bool = True,
 ) -> dict[str, Any]:
     """Create a one-time passcode-encrypted sync envelope (.ahauth) ready for offline or pairing transfer."""
+    raw_code = str(passcode or '').strip()
+    if require_passcode and not raw_code:
+        raise Attention('安全限制：HTTP 导出必须由调用方显式提供至少 8 位高熵口令（passcode），且响应体不回显口令。')
+    code = validate_sync_passcode(raw_code) if raw_code else generate_pairing_code()
     creds = _collect_local_credentials(config, providers_filter=providers, root=root)
     if not creds:
         raise Attention('当前设备未检测到可导出的已登录平台凭据（请先在桌面端登录魔搭或 Radeon Cloud）。')
-    code = passcode or generate_pairing_code()
     envelope = encrypt_sync_envelope(creds, code, ttl_sec=ttl_sec)
     included = sorted(creds.keys())
-    return {
-        'passcode': code,
+    result: dict[str, Any] = {
         'expires_at': envelope['expires_at'],
         'included': included,
         'envelope': envelope,
     }
+    if include_passcode:
+        result['passcode'] = code
+    return result
 
 
 def apply_decrypted_credentials(
@@ -227,9 +276,15 @@ def apply_decrypted_credentials(
         from compute import modelscope as compute_ms
         try:
             core = compute_ms.load_image_core(config)
-            store_path = Path(config['image_root']) / 'private/modelscope-login.dpapi.json'
-            store_path.parent.mkdir(parents=True, exist_ok=True)
-            core.SecretStore(store_path).save(ms_cookies)
+            if hasattr(core, 'LoginStore'):
+                store = core.LoginStore(Path(config['image_root']))
+                store.path.parent.mkdir(parents=True, exist_ok=True)
+                store.save(ms_cookies)
+                store_path = store.path
+            else:
+                store_path = Path(config['image_root']) / 'private/modelscope-login.dpapi.json'
+                store_path.parent.mkdir(parents=True, exist_ok=True)
+                core.SecretStore(store_path).save(ms_cookies)
             _chmod_private(store_path)
             imported.append('modelscope')
         except Exception as exc:

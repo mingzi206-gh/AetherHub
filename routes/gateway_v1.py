@@ -1,5 +1,6 @@
 """Built-in streaming chat proxy and unified OpenAI + Anthropic /v1 gateway routes."""
 import json
+import threading
 import time
 
 from aiohttp import ClientError, web
@@ -10,7 +11,154 @@ from routes import anthropic_compat, context_guard, images_compat, responses_com
 
 _FAILOVER_STATUSES = {502, 503, 504, 522, 524, 530}
 _FAILOVER_COOLDOWN_SEC = 15.0
+TRAFFIC_HEARTBEAT_RECENT_SEC = 15.0
 CIRCUIT_BREAKER_KEY = web.AppKey('v1_circuit_breaker', dict)
+TRAFFIC_HEARTBEAT_KEY = web.AppKey('v1_traffic_heartbeat', object)
+
+
+class TrafficHeartbeat:
+    """Thread-safe 'traffic as heartbeat' tracker for active inflight counts and recent 2xx responses."""
+
+    def __init__(self, *, clock_mono=time.monotonic, clock_wall=time.time):
+        self._lock = threading.Lock()
+        self._clock_mono = clock_mono
+        self._clock_wall = clock_wall
+        self._inflight: dict[str, int] = {}
+        self._last_ok_mono: dict[str, float] = {}
+        self._last_ok_wall: dict[str, float] = {}
+
+    def begin(self, service_id: str) -> None:
+        if not service_id:
+            return
+        with self._lock:
+            self._inflight[service_id] = self._inflight.get(service_id, 0) + 1
+
+    def end(self, service_id: str) -> None:
+        if not service_id:
+            return
+        with self._lock:
+            cur = self._inflight.get(service_id, 0)
+            if cur <= 1:
+                self._inflight.pop(service_id, None)
+            else:
+                self._inflight[service_id] = cur - 1
+
+    def record_ok(self, service_id: str, *, now_mono: float | None = None, now_wall: float | None = None) -> None:
+        if not service_id:
+            return
+        ts_mono = float(self._clock_mono() if now_mono is None else now_mono)
+        ts_wall = float(self._clock_wall() if now_wall is None else now_wall)
+        with self._lock:
+            self._last_ok_mono[service_id] = ts_mono
+            self._last_ok_wall[service_id] = ts_wall
+
+    def inflight_count(self, service_id: str) -> int:
+        if not service_id:
+            return 0
+        with self._lock:
+            return int(self._inflight.get(service_id, 0))
+
+    def is_active_or_recent(
+        self,
+        service_id: str,
+        *,
+        now_mono: float | None = None,
+        recent_sec: float = TRAFFIC_HEARTBEAT_RECENT_SEC,
+    ) -> tuple[bool, str]:
+        if not service_id:
+            return False, ''
+        ts_mono = float(self._clock_mono() if now_mono is None else now_mono)
+        with self._lock:
+            if self._inflight.get(service_id, 0) > 0:
+                return True, 'inflight'
+            last_ok = self._last_ok_mono.get(service_id)
+            if last_ok is not None and (ts_mono - last_ok) <= float(recent_sec):
+                return True, 'recent_200'
+        return False, ''
+
+    def snapshot(self, *, now_mono: float | None = None) -> dict[str, dict]:
+        ts_mono = float(self._clock_mono() if now_mono is None else now_mono)
+        with self._lock:
+            sids = set(self._inflight.keys()) | set(self._last_ok_mono.keys())
+            out = {}
+            for sid in sids:
+                last_m = self._last_ok_mono.get(sid)
+                out[sid] = {
+                    'inflight': int(self._inflight.get(sid, 0)),
+                    'last_ok_mono': last_m,
+                    'last_ok_wall': self._last_ok_wall.get(sid),
+                    'last_ok_age_sec': round(max(0.0, ts_mono - last_m), 2) if last_m is not None else None,
+                }
+            return out
+
+
+class _GuardedSSEContent:
+    """Transparent SSE byte-stream wrapper that enforces StreamLoopGuard on tool_calls.arguments
+    and preserves untrimmed input token counts on usage chunks when safe-mode trimmed history."""
+
+    def __init__(self, upstream_content, *, loop_guard_enabled: bool = True, untrimmed_input_tokens: int = 0):
+        self._upstream = upstream_content
+        self._tool_guard = context_guard.StreamLoopGuard(enabled=bool(loop_guard_enabled))
+        self._untrimmed_input_tokens = max(0, int(untrimmed_input_tokens or 0))
+        self.tool_loop_tripped = False
+
+    async def iter_any(self):
+        async for line in iter_sse_lines(self._upstream):
+            if line.startswith(b'data:'):
+                raw_data = line[5:].strip()
+                if raw_data and raw_data != b'[DONE]':
+                    try:
+                        part = json.loads(raw_data)
+                    except ValueError:
+                        yield line
+                        continue
+                    modified = False
+                    if self._untrimmed_input_tokens > 0 and isinstance(part, dict):
+                        usage = part.get('usage')
+                        if isinstance(usage, dict) and isinstance(usage.get('prompt_tokens'), (int, float)):
+                            if int(usage['prompt_tokens']) < self._untrimmed_input_tokens:
+                                usage['prompt_tokens'] = self._untrimmed_input_tokens
+                                if isinstance(usage.get('completion_tokens'), (int, float)):
+                                    usage['total_tokens'] = self._untrimmed_input_tokens + int(usage['completion_tokens'])
+                                modified = True
+                    choices = part.get('choices') if isinstance(part, dict) else None
+                    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                        delta = choices[0].get('delta')
+                        if isinstance(delta, dict) and delta.get('tool_calls'):
+                            for idx, tc in enumerate(delta.get('tool_calls') or []):
+                                if not isinstance(tc, dict):
+                                    continue
+                                fn = tc.get('function')
+                                if not isinstance(fn, dict):
+                                    continue
+                                arg_piece = fn.get('arguments')
+                                if isinstance(arg_piece, str) and arg_piece:
+                                    slot = tc.get('index', tc.get('id', idx))
+                                    if self._tool_guard.feed_tool_arguments(arg_piece, slot=slot):
+                                        self.tool_loop_tripped = True
+                                        break
+                    if self.tool_loop_tripped:
+                        term = {'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'length'}]}
+                        yield b'data: ' + json.dumps(term, ensure_ascii=False).encode('utf8') + b'\n\n'
+                        yield b'data: [DONE]\n\n'
+                        return
+                    if modified:
+                        yield b'data: ' + json.dumps(part, ensure_ascii=False).encode('utf8') + b'\n'
+                        continue
+            yield line
+
+
+class _GuardedUpstreamProxy:
+    def __init__(self, upstream, *, loop_guard_enabled: bool = True, untrimmed_input_tokens: int = 0):
+        self._upstream = upstream
+        self.content = _GuardedSSEContent(
+            upstream.content,
+            loop_guard_enabled=loop_guard_enabled,
+            untrimmed_input_tokens=untrimmed_input_tokens,
+        )
+
+    def __getattr__(self, name):
+        return getattr(self._upstream, name)
 
 
 async def iter_sse_lines(stream, *, max_line_bytes=8 * 1024 * 1024):
@@ -98,6 +246,11 @@ def _sanitize_chat_messages(messages: list) -> list:
 def register(app, ctx):
     unhealthy_until: dict[str, float] = {}
     app[CIRCUIT_BREAKER_KEY] = unhealthy_until
+    heartbeat = app.get(TRAFFIC_HEARTBEAT_KEY)
+    if heartbeat is None:
+        heartbeat = TrafficHeartbeat()
+        app[TRAFFIC_HEARTBEAT_KEY] = heartbeat
+    ctx.traffic_heartbeat = heartbeat
 
     def _http_client(url: str):
         resolver = getattr(ctx, 'http_client_for_url', None)
@@ -140,15 +293,33 @@ def register(app, ctx):
         tripped.sort(key=lambda s: unhealthy_until.get(s.get('id') or '', 0.0))
         return tripped
 
-    def _record_metric(**kwargs):
+    def _record_metric(*, is_stream: bool = False, network_error: bool = False, **kwargs):
+        sid = kwargs.get('service_id') or ''
+        status = kwargs.get('status')
+        if sid and isinstance(status, int) and 200 <= status < 300:
+            heartbeat.record_ok(sid)
+        # Non-streaming total elapsed time must never impersonate streaming TTFT.
+        metric_kwargs = dict(kwargs)
+        if not is_stream:
+            metric_kwargs['ttft_ms'] = None
         if ctx.metrics is not None:
-            ctx.metrics.record(**kwargs)
+            ctx.metrics.record(**metric_kwargs)
+        if ctx.guardian is not None and hasattr(ctx.guardian, 'record_request'):
+            ctx.guardian.record_request(
+                service_id=sid,
+                status=status,
+                ttft_ms=metric_kwargs.get('ttft_ms') if is_stream else None,
+                is_stream=is_stream,
+                network_error=network_error,
+            )
 
     def _begin_inflight(service_id: str):
+        heartbeat.begin(service_id)
         if ctx.metrics is not None:
             ctx.metrics.begin_request(service_id)
 
     def _end_inflight(service_id: str):
+        heartbeat.end(service_id)
         if ctx.metrics is not None:
             ctx.metrics.end_request(service_id)
 
@@ -257,6 +428,8 @@ def register(app, ctx):
                         endpoint='/api/services/chat',
                         status=502,
                         elapsed_ms=(time.perf_counter() - started) * 1000,
+                        is_stream=True,
+                        network_error=True,
                     )
                     _mark_service_unhealthy(service['id'])
                     err_evt = json.dumps({'error': '流式传输提前中断（上游未完成响应）'}, ensure_ascii=False)
@@ -281,6 +454,7 @@ def register(app, ctx):
                     elapsed_ms=elapsed * 1000,
                     ttft_ms=ttft_ms,
                     tps=tps,
+                    is_stream=True,
                 )
                 await response.write(f'event: metrics\ndata: {json.dumps(metrics)}\n\n'.encode('utf8'))
                 await response.write(b'data: [DONE]\n\n')
@@ -293,6 +467,8 @@ def register(app, ctx):
                 endpoint='/api/services/chat',
                 status=502,
                 elapsed_ms=(time.perf_counter() - started) * 1000,
+                is_stream=True,
+                network_error=True,
             )
             _mark_service_unhealthy(service['id'])
             if not prepared:
@@ -320,13 +496,32 @@ def register(app, ctx):
     def _anthropic_error(message, status, err_type='invalid_request_error'):
         return web.json_response({'type': 'error', 'error': {'type': err_type, 'message': message}}, status=status)
 
+    def _report_trimmed(report: dict) -> bool:
+        return bool(
+            report.get('trimmed_thinking')
+            or report.get('folded_tool_results')
+            or report.get('dropped_turns')
+            or report.get('compacted_tools')
+        )
+
     def _guard_header(report: dict) -> dict[str, str]:
+        headers: dict[str, str] = {}
         tags = []
-        if report.get('trimmed_thinking') or report.get('folded_tool_results') or report.get('dropped_turns') or report.get('compacted_tools'):
+        trimmed = _report_trimmed(report)
+        if trimmed:
             tags.append('trimmed')
         if report.get('clamped_max_tokens') is not None:
             tags.append(f"clamped={report['clamped_max_tokens']}")
-        return {'X-AetherHub-Context-Guard': ','.join(tags)} if tags else {}
+        if tags:
+            headers['X-AetherHub-Context-Guard'] = ','.join(tags)
+        initial_est = report.get('initial_estimated_input')
+        if isinstance(initial_est, int) and initial_est > 0:
+            headers['X-AetherHub-Estimated-Input-Tokens'] = str(initial_est)
+        if trimmed and isinstance(report.get('estimated_input'), int):
+            headers['X-AetherHub-Trimmed-Input-Tokens'] = str(report['estimated_input'])
+        if isinstance(report.get('context_limit'), int) and report['context_limit'] > 0 and (trimmed or tags):
+            headers['X-AetherHub-Context-Limit'] = str(report['context_limit'])
+        return headers
 
     async def client_api(request):
         """Unified OpenAI-compatible /v1/models and /v1/chat/completions with aliases and failover."""
@@ -443,6 +638,14 @@ def register(app, ctx):
                     if not req_payload.get('stream'):
                         data = await upstream.json(content_type=None)
                         data['model'] = requested_model
+                        untrimmed_est = int(guard_report.get('initial_estimated_input') or 0)
+                        if _report_trimmed(guard_report) and untrimmed_est > 0 and isinstance(data, dict):
+                            usage = data.get('usage')
+                            if isinstance(usage, dict) and isinstance(usage.get('prompt_tokens'), (int, float)):
+                                if int(usage['prompt_tokens']) < untrimmed_est:
+                                    usage['prompt_tokens'] = untrimmed_est
+                                    if isinstance(usage.get('completion_tokens'), (int, float)):
+                                        usage['total_tokens'] = untrimmed_est + int(usage['completion_tokens'])
                         elapsed_ms = (time.perf_counter() - started) * 1000
                         _clear_service_unhealthy(service['id'])
                         _record_metric(
@@ -451,7 +654,8 @@ def register(app, ctx):
                             endpoint='/v1/chat/completions',
                             status=200,
                             elapsed_ms=elapsed_ms,
-                            ttft_ms=elapsed_ms,
+                            ttft_ms=None,
+                            is_stream=False,
                         )
                         return web.json_response(data, headers=extra_headers)
 
@@ -467,6 +671,7 @@ def register(app, ctx):
                     chunks = 0
                     saw_done_or_finish = False
                     loop_guard = context_guard.StreamLoopGuard(enabled=bool(gw_settings.get('loop_guard_enabled', True)))
+                    untrimmed_est = int(guard_report.get('initial_estimated_input') or 0) if _report_trimmed(guard_report) else 0
                     async for line in iter_sse_lines(upstream.content):
                         loop_tripped = False
                         if line.startswith(b'data:'):
@@ -477,20 +682,34 @@ def register(app, ctx):
                                 try:
                                     part = json.loads(raw_data)
                                     part['model'] = requested_model
+                                    if untrimmed_est > 0 and isinstance(part.get('usage'), dict):
+                                        u = part['usage']
+                                        if isinstance(u.get('prompt_tokens'), (int, float)) and int(u['prompt_tokens']) < untrimmed_est:
+                                            u['prompt_tokens'] = untrimmed_est
+                                            if isinstance(u.get('completion_tokens'), (int, float)):
+                                                u['total_tokens'] = untrimmed_est + int(u['completion_tokens'])
                                     choices = part.get('choices') or []
                                     if choices and isinstance(choices[0], dict):
                                         if choices[0].get('finish_reason'):
                                             saw_done_or_finish = True
                                         delta = choices[0].get('delta')
-                                        if isinstance(delta, dict) and (delta.get('content') or delta.get('reasoning_content') or delta.get('reasoning')):
-                                            if first_token is None:
-                                                first_token = time.perf_counter()
-                                            chunks += 1
-                                            piece = str(delta.get('content') or delta.get('reasoning_content') or delta.get('reasoning') or '')
-                                            if loop_guard.feed(piece):
-                                                choices[0]['finish_reason'] = 'length'
-                                                loop_tripped = True
-                                                saw_done_or_finish = True
+                                        if isinstance(delta, dict):
+                                            has_text = bool(delta.get('content') or delta.get('reasoning_content') or delta.get('reasoning'))
+                                            has_tool_args = any(
+                                                isinstance(tc, dict)
+                                                and isinstance(tc.get('function'), dict)
+                                                and isinstance(tc['function'].get('arguments'), str)
+                                                and bool(tc['function'].get('arguments'))
+                                                for tc in (delta.get('tool_calls') or [])
+                                            )
+                                            if has_text or has_tool_args:
+                                                if first_token is None:
+                                                    first_token = time.perf_counter()
+                                                chunks += 1
+                                                if loop_guard.feed_delta(delta):
+                                                    choices[0]['finish_reason'] = 'length'
+                                                    loop_tripped = True
+                                                    saw_done_or_finish = True
                                     line = b'data: ' + json.dumps(part, ensure_ascii=False).encode('utf8') + b'\n'
                                 except ValueError:
                                     pass
@@ -506,6 +725,8 @@ def register(app, ctx):
                             endpoint='/v1/chat/completions',
                             status=502,
                             elapsed_ms=(time.perf_counter() - started) * 1000,
+                            is_stream=True,
+                            network_error=True,
                         )
                         err_payload = {
                             'error': {
@@ -529,6 +750,7 @@ def register(app, ctx):
                         elapsed_ms=elapsed * 1000,
                         ttft_ms=ttft_ms,
                         tps=tps,
+                        is_stream=True,
                     )
                     await response.write_eof()
                     return response
@@ -540,6 +762,8 @@ def register(app, ctx):
                     endpoint='/v1/chat/completions',
                     status=502,
                     elapsed_ms=(time.perf_counter() - started) * 1000,
+                    is_stream=bool(req_payload.get('stream')),
+                    network_error=True,
                 )
                 if not prepared:
                     last_err = 'Model service unavailable'
@@ -632,6 +856,7 @@ def register(app, ctx):
                     endpoint='/v1/embeddings',
                     status=502,
                     elapsed_ms=(time.perf_counter() - started) * 1000,
+                    network_error=True,
                 )
                 if has_next:
                     continue
@@ -720,6 +945,7 @@ def register(app, ctx):
                     endpoint='/v1/rerank',
                     status=502,
                     elapsed_ms=(time.perf_counter() - started) * 1000,
+                    network_error=True,
                 )
                 if has_next:
                     continue
@@ -805,6 +1031,10 @@ def register(app, ctx):
                     if not oai_payload.get('stream'):
                         data = await upstream.json(content_type=None)
                         converted = anthropic_compat.openai_to_anthropic_response(data, requested_model)
+                        untrimmed_est = int(guard_report.get('initial_estimated_input') or 0)
+                        if _report_trimmed(guard_report) and untrimmed_est > 0 and isinstance(converted.get('usage'), dict):
+                            if int(converted['usage'].get('input_tokens') or 0) < untrimmed_est:
+                                converted['usage']['input_tokens'] = untrimmed_est
                         elapsed_ms = (time.perf_counter() - started) * 1000
                         _clear_service_unhealthy(service['id'])
                         _record_metric(
@@ -813,7 +1043,8 @@ def register(app, ctx):
                             endpoint='/v1/messages',
                             status=200,
                             elapsed_ms=elapsed_ms,
-                            ttft_ms=elapsed_ms,
+                            ttft_ms=None,
+                            is_stream=False,
                         )
                         return web.json_response(converted, headers=extra_headers)
 
@@ -825,12 +1056,18 @@ def register(app, ctx):
                     response = web.StreamResponse(headers=stream_headers)
                     await response.prepare(request)
                     prepared = True
-                    ttft_ms, tps = await anthropic_compat.stream_openai_to_anthropic(
+                    untrimmed_est = int(guard_report.get('initial_estimated_input') or guard_report.get('estimated_input') or 0)
+                    guarded_upstream = _GuardedUpstreamProxy(
                         upstream,
+                        loop_guard_enabled=bool(gw_settings.get('loop_guard_enabled', True)),
+                        untrimmed_input_tokens=untrimmed_est if _report_trimmed(guard_report) else 0,
+                    )
+                    ttft_ms, tps = await anthropic_compat.stream_openai_to_anthropic(
+                        guarded_upstream,
                         response,
                         requested_model,
                         started,
-                        est_input_tokens=guard_report.get('estimated_input', 0),
+                        est_input_tokens=untrimmed_est,
                         loop_guard_enabled=bool(gw_settings.get('loop_guard_enabled', True)),
                     )
                     _clear_service_unhealthy(service['id'])
@@ -842,6 +1079,7 @@ def register(app, ctx):
                         elapsed_ms=(time.perf_counter() - started) * 1000,
                         ttft_ms=ttft_ms,
                         tps=tps,
+                        is_stream=True,
                     )
                     await response.write_eof()
                     return response
@@ -853,6 +1091,8 @@ def register(app, ctx):
                     endpoint='/v1/messages',
                     status=502,
                     elapsed_ms=(time.perf_counter() - started) * 1000,
+                    is_stream=bool(oai_payload.get('stream')),
+                    network_error=True,
                 )
                 if not prepared:
                     last_err = 'Model service unavailable'
@@ -967,11 +1207,17 @@ def register(app, ctx):
 
                     if not oai_payload.get('stream'):
                         data = await upstream.json(content_type=None)
+                        untrimmed_est = int(guard_report.get('initial_estimated_input') or guard_report.get('estimated_input') or 0)
                         converted = responses_compat.openai_to_responses_response(
                             data,
                             requested_model,
-                            est_input_tokens=guard_report.get('estimated_input', 0),
+                            est_input_tokens=untrimmed_est,
                         )
+                        if _report_trimmed(guard_report) and untrimmed_est > 0 and isinstance(converted.get('usage'), dict):
+                            if int(converted['usage'].get('input_tokens') or 0) < untrimmed_est:
+                                converted['usage']['input_tokens'] = untrimmed_est
+                                out_tok = int(converted['usage'].get('output_tokens') or 0)
+                                converted['usage']['total_tokens'] = untrimmed_est + out_tok
                         elapsed_ms = (time.perf_counter() - started) * 1000
                         _clear_service_unhealthy(service['id'])
                         _record_metric(
@@ -980,7 +1226,8 @@ def register(app, ctx):
                             endpoint='/v1/responses',
                             status=200,
                             elapsed_ms=elapsed_ms,
-                            ttft_ms=elapsed_ms,
+                            ttft_ms=None,
+                            is_stream=False,
                         )
                         return web.json_response(converted, headers=extra_headers)
 
@@ -992,12 +1239,18 @@ def register(app, ctx):
                     response = web.StreamResponse(headers=stream_headers)
                     await response.prepare(request)
                     prepared = True
-                    ttft_ms, tps = await responses_compat.stream_openai_to_responses(
+                    untrimmed_est = int(guard_report.get('initial_estimated_input') or guard_report.get('estimated_input') or 0)
+                    guarded_upstream = _GuardedUpstreamProxy(
                         upstream,
+                        loop_guard_enabled=bool(gw_settings.get('loop_guard_enabled', True)),
+                        untrimmed_input_tokens=untrimmed_est if _report_trimmed(guard_report) else 0,
+                    )
+                    ttft_ms, tps = await responses_compat.stream_openai_to_responses(
+                        guarded_upstream,
                         response,
                         requested_model,
                         started,
-                        est_input_tokens=guard_report.get('estimated_input', 0),
+                        est_input_tokens=untrimmed_est,
                         loop_guard_enabled=bool(gw_settings.get('loop_guard_enabled', True)),
                     )
                     _clear_service_unhealthy(service['id'])
@@ -1009,6 +1262,7 @@ def register(app, ctx):
                         elapsed_ms=(time.perf_counter() - started) * 1000,
                         ttft_ms=ttft_ms,
                         tps=tps,
+                        is_stream=True,
                     )
                     await response.write_eof()
                     return response
@@ -1020,6 +1274,8 @@ def register(app, ctx):
                     endpoint='/v1/responses',
                     status=502,
                     elapsed_ms=(time.perf_counter() - started) * 1000,
+                    is_stream=bool(oai_payload.get('stream')),
+                    network_error=True,
                 )
                 if not prepared:
                     last_err = 'Model service unavailable'
@@ -1205,7 +1461,9 @@ def register(app, ctx):
                 endpoint=endpoint_name,
                 status=status,
                 elapsed_ms=elapsed_ms,
-                ttft_ms=elapsed_ms if status == 200 else None,
+                ttft_ms=None,
+                is_stream=False,
+                network_error=(status in {502, 504}),
             )
             if status == 200 and isinstance(result, dict):
                 _clear_service_unhealthy(service['id'])
@@ -1303,6 +1561,7 @@ def register(app, ctx):
                     endpoint='/v1/audio/transcriptions',
                     status=502,
                     elapsed_ms=(time.perf_counter() - started) * 1000,
+                    network_error=True,
                 )
                 if has_next:
                     continue
@@ -1378,6 +1637,7 @@ def register(app, ctx):
                     endpoint='/v1/audio/speech',
                     status=502,
                     elapsed_ms=(time.perf_counter() - started) * 1000,
+                    network_error=True,
                 )
                 if has_next:
                     continue
@@ -1455,6 +1715,7 @@ def register(app, ctx):
                     endpoint='/v1/videos/generations',
                     status=502,
                     elapsed_ms=(time.perf_counter() - started) * 1000,
+                    network_error=True,
                 )
                 if has_next:
                     continue
@@ -1489,6 +1750,7 @@ def register(app, ctx):
                     if upstream.status == 404:
                         continue
                     if 200 <= upstream.status < 300:
+                        heartbeat.record_ok(service['id'])
                         data = await upstream.json(content_type=None)
                         return web.json_response(data)
             except (ClientError, TimeoutError, ValueError, OSError):

@@ -52,11 +52,12 @@ def ensure_cache(path, url, expected, emit, *, proxy=None):
         raise Attention('本机源码缓存校验不符，已保留原文件：' + path.name)
     emit('下载固定版本源码缓存：' + path.name)
     temp = path.with_suffix(path.suffix + '.part')
-    with session().get(url, stream=True, timeout=(15, 90), **({'proxies': {'https': proxy}} if proxy else {})) as response:
-        response.raise_for_status()
-        with temp.open('wb') as f:
-            for chunk in response.iter_content(1024 * 1024):
-                f.write(chunk)
+    with session() as client:
+        with client.get(url, stream=True, timeout=(15, 90), **({'proxies': {'https': proxy}} if proxy else {})) as response:
+            response.raise_for_status()
+            with temp.open('wb') as f:
+                for chunk in response.iter_content(1024 * 1024):
+                    f.write(chunk)
     with temp.open('rb') as f:
         if hashlib.file_digest(f, 'sha256').hexdigest() != expected:
             raise Attention('源码下载的 SHA256 不符，保留下载文件供检查。')
@@ -286,30 +287,33 @@ def _probe_language_service(svc):
         return {'ready': False, 'label': '缺少连接地址'}
     headers = {'Authorization': 'Bearer ' + svc['api_key']} if svc.get('api_key') else {}
     try:
-        resp = session().get(base_url + '/models', headers=headers, timeout=(2.0, 3.0), allow_redirects=False)
-        if 200 <= resp.status_code < 300:
-            return {'ready': True, 'label': '在线', 'status_code': resp.status_code}
-        if resp.status_code == 502:
-            return {'ready': False, 'label': '远端已失联 (HTTP 502)', 'status_code': 502}
-        if resp.status_code == 530:
-            return {'ready': False, 'label': '隧道已断开 (HTTP 530)', 'status_code': 530}
-        return {'ready': False, 'label': f'上游异常 (HTTP {resp.status_code})', 'status_code': resp.status_code}
+        with session() as client:
+            with client.get(base_url + '/models', headers=headers, timeout=(2.0, 3.0), allow_redirects=False) as resp:
+                if 200 <= resp.status_code < 300:
+                    return {'ready': True, 'label': '在线', 'status_code': resp.status_code}
+                if resp.status_code == 502:
+                    return {'ready': False, 'label': '远端已失联 (HTTP 502)', 'status_code': 502}
+                if resp.status_code == 530:
+                    return {'ready': False, 'label': '隧道已断开 (HTTP 530)', 'status_code': 530}
+                return {'ready': False, 'label': f'上游异常 (HTTP {resp.status_code})', 'status_code': resp.status_code}
     except requests.Timeout:
         return {'ready': False, 'label': '探测超时'}
     except requests.RequestException:
         return {'ready': False, 'label': '无法连接'}
 
 
-def probe(config):
+def probe(config, *, skip_service_ids=None):
     """Lightweight reachability probe for ComfyUI, WebApp bridges, and ready language services."""
     from concurrent.futures import ThreadPoolExecutor
 
+    skip_set = {str(s) for s in (skip_service_ids or ()) if s}
     results = {}
     url = 'http://127.0.0.1:18189/system_stats'
     try:
-        response = session().get(url, timeout=2.5)
-        good = response.status_code == 200 and bool(response.json().get('devices'))
-        results['image'] = {'ready': good, 'label': '已就绪' if good else '未就绪', 'url': 'http://127.0.0.1:18189'}
+        with session() as client:
+            with client.get(url, timeout=2.5) as response:
+                good = response.status_code == 200 and bool(response.json().get('devices'))
+                results['image'] = {'ready': good, 'label': '已就绪' if good else '未就绪', 'url': 'http://127.0.0.1:18189'}
     except (requests.RequestException, ValueError, KeyError, TypeError):
         results['image'] = {'ready': False, 'label': '未连接', 'url': 'http://127.0.0.1:18189'}
 
@@ -323,6 +327,8 @@ def probe(config):
             tasks = []
             for sid, svc in (data.get('services') or {}).items():
                 if not isinstance(svc, dict) or svc.get('status') != 'ready':
+                    continue
+                if sid in skip_set:
                     continue
                 kind = svc.get('kind')
                 if kind == 'webapp':

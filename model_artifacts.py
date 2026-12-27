@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from urllib.parse import quote, urlsplit
@@ -19,6 +20,11 @@ import uuid
 import requests
 from requests.exceptions import RequestException
 
+try:
+    from gateway import Stopped as _GatewayStopped
+except ImportError:
+    _GatewayStopped = None
+
 PARALLEL_MIN_BYTES = 32 * 1024 * 1024  # 32 MiB threshold for high-speed / parallel transfer
 RANGE_BLOCK_BYTES = 16 * 1024 * 1024   # 16 MiB per range block (cuts TLS/HTTP overhead 4x)
 RANGE_MAX_WORKERS = 8
@@ -26,6 +32,15 @@ PROBE_BYTES = 128 * 1024
 STALL_WINDOW_SEC = 15.0
 STALL_MIN_BPS = 150 * 1024             # 150 KiB/s minimum sustained speed before kicking connection
 STALE_BAD_PART_AGE_SEC = 24 * 3600
+MAX_QUARANTINE_BYTES = 2 * 1024 ** 3   # 2 GiB ceiling for retaining corrupted .part.bad-* files
+MIN_QUARANTINE_FREE_BYTES = 4 * 1024 ** 3  # 4 GiB minimum free disk required to keep .bad-* files
+
+
+def _is_stopped_error(exc):
+    """Detect cancellation Stopped exceptions without requiring gateway.py on isolated GPU workers."""
+    if _GatewayStopped is not None and isinstance(exc, _GatewayStopped):
+        return True
+    return any(cls.__name__ == 'Stopped' for cls in type(exc).__mro__)
 
 
 def _artifact_urls(artifact):
@@ -160,20 +175,86 @@ def _try_link_from_cache(cache_dir, destination, size, digest):
             return False
 
 
-def _publish_to_cache(cache_dir, source, size, digest):
+def _publish_to_cache(cache_dir, source, size, digest, *, allow_cross_device_copy=True, report=None):
     if not cache_dir:
-        return
+        return False
     cache_dir = Path(cache_dir)
+    source = Path(source)
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
         blob = cache_dir / f'{digest}.gguf'
+        if _file_verified(blob, size, digest):
+            return True
         if blob.exists():
-            return
-        # Only zero-copy hardlink when cache resides on the same filesystem.
-        if os.stat(source).st_dev == os.stat(cache_dir).st_dev:
+            try:
+                blob.unlink()
+            except OSError:
+                return False
+        src_stat = os.stat(source)
+        dst_stat = os.stat(cache_dir)
+        # Prefer zero-copy hardlink when cache resides on the same filesystem.
+        if src_stat.st_dev == dst_stat.st_dev:
             os.link(source, blob)
+            return True
+        if not allow_cross_device_copy:
+            return False
+        # Cross-device persistent cache (e.g., Colab overlayfs -> Google Drive FUSE):
+        # preflight free space and copy atomically via .tmp -> os.replace.
+        need_bytes = int(size or src_stat.st_size)
+        reserve = min(2 * 1024**3, max(64 * 1024**2, need_bytes // 10))
+        if shutil.disk_usage(cache_dir).free < need_bytes + reserve:
+            return False
+        if report is not None:
+            report('caching_model', path=str(blob), total=need_bytes)
+        tmp = cache_dir / f'.{digest}.{uuid.uuid4().hex[:8]}.tmp'
+        try:
+            with source.open('rb') as src_fh, tmp.open('wb') as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh, 4 * 1024 * 1024)
+                dst_fh.flush()
+                try:
+                    os.fsync(dst_fh.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, blob)
+            return True
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
     except OSError:
-        pass
+        return False
+
+
+def _discard_aria2_sparse_partial(partial):
+    """Remove an incomplete aria2c sparse partial and its .aria2 control file before sequential fallback."""
+    partial = Path(partial)
+    ctrl = partial.parent / (partial.name + '.aria2')
+    if not ctrl.exists():
+        return False
+    for path in (partial, ctrl):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return True
+
+
+def _should_discard_bad_partial(partial, size):
+    """Return True when keeping a corrupted .part.bad-* risks exhausting disk space (ENOSPC)."""
+    try:
+        partial_size = partial.stat().st_size if partial.exists() else 0
+    except OSError:
+        partial_size = 0
+    effective_size = max(int(size or 0), partial_size)
+    if effective_size > MAX_QUARANTINE_BYTES:
+        return True
+    try:
+        free_bytes = shutil.disk_usage(partial.parent).free
+    except OSError:
+        return False
+    return free_bytes < max(MIN_QUARANTINE_FREE_BYTES, effective_size * 2 + 1024 ** 3)
 
 
 def _probe_and_rank_sources(parent_client, urls, size, offset=0, artifact=None):
@@ -255,25 +336,43 @@ def _download_with_aria2c(urls, partial, size, report, artifact=None):
             '--timeout=60',
             '--summary-interval=0',
             '--console-log-level=warn',
-            '-d', str(partial.parent),
-            '-o', partial.name,
         ]
         tok = _auth_token_for_url(url, artifact)
-        if tok:
-            cmd.append('--header=Authorization: Bearer ' + tok)
-        cmd.append(url)
+        input_file_path = None
+        proc = None
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError:
-            return False
-        report('downloading_model', completed=initial, total=size, source=label)
-        last_report = 0.0
-        try:
+            if tok:
+                # Pass Authorization via a 0600 temporary --input-file so tokens never appear in process argv.
+                clean_tok = str(tok).replace('\r', '').replace('\n', '')
+                clean_dir = str(partial.parent).replace('\r', '').replace('\n', '')
+                clean_out = str(partial.name).replace('\r', '').replace('\n', '')
+                fd, tmp_name = tempfile.mkstemp(prefix='.aria2-in-', suffix='.txt', dir=str(partial.parent))
+                input_file_path = Path(tmp_name)
+                try:
+                    os.chmod(str(input_file_path), 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd, 'w', encoding='utf8') as ifh:
+                    ifh.write(
+                        f'{url}\n'
+                        f'  dir={clean_dir}\n'
+                        f'  out={clean_out}\n'
+                        f'  header=Authorization: Bearer {clean_tok}\n'
+                    )
+                cmd.extend(['--input-file', str(input_file_path)])
+            else:
+                cmd.extend(['-d', str(partial.parent), '-o', partial.name, url])
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                return False
+            report('downloading_model', completed=initial, total=size, source=label)
+            last_report = 0.0
             while proc.poll() is None:
                 time.sleep(2.0)
                 now = time.monotonic()
@@ -293,14 +392,29 @@ def _download_with_aria2c(urls, partial, size, report, artifact=None):
                            bytes_per_second=bps, source=label)
                     last_report = now
             rc = proc.wait(timeout=10)
-        except Exception:
-            proc.kill()
+        except BaseException as exc:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)) or _is_stopped_error(exc):
+                raise
             continue
-        if rc == 0 and partial.exists() and partial.stat().st_size == size:
+        finally:
+            if input_file_path is not None:
+                try:
+                    input_file_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if rc == 0 and not ctrl.exists() and partial.exists() and partial.stat().st_size == size:
             elapsed = max(0.001, time.monotonic() - started)
             bps = int(max(0, size - initial) / elapsed)
             report('downloading_model', completed=size, total=size, bytes_per_second=bps, source=label)
             return True
+    # Clean sparse aria2c partial + control file so sequential Range fallback never appends onto holes.
+    _discard_aria2_sparse_partial(partial)
     return False
 
 
@@ -318,8 +432,8 @@ def _download_with_hf_hub(artifact, partial, size, report):
     stage_dir = partial.parent / ('.hf-stage-' + uuid.uuid4().hex[:8])
     stage_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    report('downloading_model', completed=0, total=size, source='hf_hub')
     try:
+        report('downloading_model', completed=0, total=size, source='hf_hub')
         hf_endpoint = (os.environ.get('HF_ENDPOINT') or 'https://huggingface.co/').strip()
         if _is_official_hf_url(hf_endpoint):
             hf_tok = _auth_token_for_url(hf_endpoint, artifact) or None
@@ -340,7 +454,9 @@ def _download_with_hf_hub(artifact, partial, size, report):
             report('downloading_model', completed=size, total=size,
                    bytes_per_second=int(size / elapsed), source='hf_hub')
             return True
-    except Exception:
+    except Exception as exc:
+        if _is_stopped_error(exc):
+            raise
         return False
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -489,7 +605,7 @@ def ensure_artifact(client, artifact, destination, report=lambda *a, **k: None, 
         return _file_verified(path, size, digest)
 
     if verified(destination):
-        _publish_to_cache(cache_dir, destination, size, digest)
+        _publish_to_cache(cache_dir, destination, size, digest, report=report)
         return destination
     if destination.exists():
         raise RuntimeError('Existing model failed SHA256; preserved for inspection')
@@ -513,12 +629,24 @@ def ensure_artifact(client, artifact, destination, report=lambda *a, **k: None, 
             raise DownloadError('Model download transport failed') from error
 
     def quarantine(reason):
+        ctrl = partial.parent / (partial.name + '.aria2')
+        try:
+            ctrl.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if _should_discard_bad_partial(partial, size):
+            partial.unlink(missing_ok=True)
+            report('invalid_model_partial', reason=reason, path=str(partial), deleted=True)
+            return ('deleted', reason)
         rejected = partial.with_name(partial.name + '.bad-' + uuid.uuid4().hex)
         partial.rename(rejected)
         report('invalid_model_partial', reason=reason, path=str(rejected))
         return rejected
 
     def complete(precomputed_digest=None):
+        ctrl = partial.parent / (partial.name + '.aria2')
+        if ctrl.exists():
+            return False
         if not partial.exists() or partial.stat().st_size < size:
             return False
         report('verifying_model')
@@ -527,7 +655,7 @@ def ensure_artifact(client, artifact, destination, report=lambda *a, **k: None, 
             if destination.exists():
                 raise RuntimeError('Model destination appeared during download; preserved for inspection')
             partial.replace(destination)
-            _publish_to_cache(cache_dir, destination, size, digest)
+            _publish_to_cache(cache_dir, destination, size, digest, report=report)
             return True
         reason = 'size' if partial.stat().st_size > size else 'sha256'
         rejected = quarantine(reason)
@@ -551,6 +679,7 @@ def ensure_artifact(client, artifact, destination, report=lambda *a, **k: None, 
         if _download_with_aria2c(urls, partial, size, report, artifact=artifact):
             if complete() is True:
                 return destination
+        _discard_aria2_sparse_partial(partial)
         if _download_with_hf_hub(artifact, partial, size, report):
             if complete() is True:
                 return destination
@@ -562,9 +691,14 @@ def ensure_artifact(client, artifact, destination, report=lambda *a, **k: None, 
                 result = complete()
                 if result is True:
                     return destination
-            except RuntimeError:
+            except RuntimeError as exc:
+                if _is_stopped_error(exc):
+                    raise
                 # Fall through seamlessly to single-stream resilient resume below.
                 pass
+
+    # Never let sequential Range resume onto a sparse aria2c partial left behind by a prior run.
+    _discard_aria2_sparse_partial(partial)
 
     stall_check_enabled = isinstance(client, requests.Session) and size >= PARALLEL_MIN_BYTES
     for attempt in range(4):
@@ -635,6 +769,10 @@ def ensure_artifact(client, artifact, destination, report=lambda *a, **k: None, 
         if result is True:
             return destination
         if attempt == 3:
+            if isinstance(result, tuple) and len(result) >= 2 and result[0] == 'deleted':
+                raise RuntimeError(
+                    f'Pinned model {result[1]} mismatch; corrupted partial deleted to protect disk space'
+                )
             if result:
                 raise RuntimeError('Pinned model SHA256 mismatch; partial file preserved at ' + str(result))
             raise RuntimeError('Model download incomplete; partial file preserved at ' + str(partial))

@@ -1,4 +1,5 @@
 """Proactive cloud GPU quota/TTL guardian, warm-standby handover, and zero-downtime stream drain."""
+from collections import deque
 from datetime import datetime, timezone
 import re
 import threading
@@ -21,7 +22,153 @@ PLATFORM_SESSION_TTL_SEC: dict[str, int | None] = {
 DEFAULT_PREEMPT_LEAD_SEC = 20 * 60  # Trigger warm standby 20 min before hard cutoff
 DEFAULT_COOLDOWN_SEC = 300          # Min 5 min between auto-spawn attempts per alias
 DEFAULT_MAX_DRAIN_SEC = 180         # Max 3 min wait for in-flight streams before stop
-DEGRADED_TTFT_MS = 15000            # 15s TTFT indicates severe throttling / stall
+DEGRADED_TTFT_MS = 15000            # 15s streaming TTFT indicates severe throttling / stall
+DEGRADED_WINDOW_SEC = 300           # 5-minute sliding window for TTFT & server error rate
+DEGRADED_MIN_REQUESTS = 4           # Min non-4xx requests in window before error rate triggers
+DEGRADED_ERROR_RATE = 0.5           # 5xx / network error rate threshold within window
+DEGRADED_SLOW_TTFT_STREAK = 3       # Consecutive slow streaming TTFTs within window before degraded
+
+
+class SlidingWindowTelemetry:
+    """5-minute sliding window tracking upstream 5xx/network error rate and streaming-only TTFT."""
+
+    def __init__(self, *, window_sec: float = DEGRADED_WINDOW_SEC, max_samples_per_service: int = 500):
+        self.window_sec = max(1.0, float(window_sec))
+        self.max_samples = max(16, int(max_samples_per_service))
+        self._lock = threading.Lock()
+        self._samples: dict[str, deque[dict]] = {}
+
+    def record(
+        self,
+        service_id: str,
+        *,
+        status: int | None = None,
+        ttft_ms: float | None = None,
+        is_stream: bool = False,
+        network_error: bool = False,
+        ts: float | None = None,
+    ) -> None:
+        if not service_id:
+            return
+        ts_now = float(ts if ts is not None else time.time())
+        status_int = int(status) if isinstance(status, (int, float)) and not isinstance(status, bool) else None
+        # Exclude 4xx client errors from upstream server-health degradation metrics.
+        if not network_error and status_int is not None and 400 <= status_int < 500:
+            return
+        is_server_error = bool(network_error or (status_int is not None and status_int >= 500))
+        # Non-streaming total elapsed latency must NEVER impersonate streaming TTFT.
+        stream_ttft = (
+            float(ttft_ms)
+            if is_stream
+            and not is_server_error
+            and isinstance(ttft_ms, (int, float))
+            and not isinstance(ttft_ms, bool)
+            and ttft_ms >= 0
+            else None
+        )
+        cutoff = ts_now - self.window_sec
+        with self._lock:
+            dq = self._samples.get(service_id)
+            if dq is None:
+                dq = deque(maxlen=self.max_samples)
+                self._samples[service_id] = dq
+            dq.append({
+                'ts': ts_now,
+                'status': status_int,
+                'server_error': is_server_error,
+                'ttft_ms': stream_ttft,
+            })
+            while dq and dq[0]['ts'] < cutoff:
+                dq.popleft()
+
+    def summary(self, service_id: str, *, now: float | None = None) -> dict:
+        ts_now = float(now if now is not None else time.time())
+        cutoff = ts_now - self.window_sec
+        with self._lock:
+            dq = self._samples.get(service_id)
+            if not dq:
+                return {
+                    'window_sec': int(self.window_sec),
+                    'window_requests': 0,
+                    'window_server_errors': 0,
+                    'error_rate': 0.0,
+                    'slow_ttft_streak': 0,
+                    'window_last_ttft_ms': None,
+                }
+            while dq and dq[0]['ts'] < cutoff:
+                dq.popleft()
+            items = list(dq)
+
+        reqs = len(items)
+        errs = sum(1 for it in items if it.get('server_error'))
+        stream_ttfts = [it['ttft_ms'] for it in items if it.get('ttft_ms') is not None]
+        streak = 0
+        for val in reversed(stream_ttfts):
+            if val >= DEGRADED_TTFT_MS:
+                streak += 1
+            else:
+                break
+        return {
+            'window_sec': int(self.window_sec),
+            'window_requests': reqs,
+            'window_server_errors': errs,
+            'error_rate': round(errs / reqs, 4) if reqs > 0 else 0.0,
+            'slow_ttft_streak': streak,
+            'window_last_ttft_ms': round(stream_ttfts[-1], 1) if stream_ttfts else None,
+        }
+
+
+def _summarize_recent_window(
+    service_id: str,
+    metrics_recent: list[dict] | None,
+    *,
+    now: float,
+    window_sec: float = DEGRADED_WINDOW_SEC,
+) -> dict:
+    """Compute 5-minute sliding window stats from GatewayMetrics.snapshot()['recent'] as a fallback."""
+    cutoff = now - float(window_sec)
+    # metrics_recent is newest-first; sort chronologically for streak computation.
+    matched = []
+    for item in (metrics_recent or ()):
+        if not isinstance(item, dict) or item.get('service_id') != service_id:
+            continue
+        ts = item.get('ts')
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool) or float(ts) < cutoff:
+            continue
+        status = item.get('status')
+        status_int = int(status) if isinstance(status, (int, float)) and not isinstance(status, bool) else None
+        is_net_err = bool(item.get('network_error'))
+        if not is_net_err and status_int is not None and 400 <= status_int < 500:
+            continue
+        is_server_err = bool(is_net_err or (status_int is not None and status_int >= 500))
+        raw_ttft = item.get('ttft_ms')
+        ttft = (
+            float(raw_ttft)
+            if not is_server_err
+            and isinstance(raw_ttft, (int, float))
+            and not isinstance(raw_ttft, bool)
+            and raw_ttft >= 0
+            else None
+        )
+        matched.append((float(ts), is_server_err, ttft))
+    matched.sort(key=lambda x: x[0])
+    reqs = len(matched)
+    errs = sum(1 for _, err, _ in matched if err)
+    stream_ttfts = [t for _, _, t in matched if t is not None]
+    streak = 0
+    for val in reversed(stream_ttfts):
+        if val >= DEGRADED_TTFT_MS:
+            streak += 1
+        else:
+            break
+    return {
+        'window_sec': int(window_sec),
+        'window_requests': reqs,
+        'window_server_errors': errs,
+        'error_rate': round(errs / reqs, 4) if reqs > 0 else 0.0,
+        'slow_ttft_streak': streak,
+        'window_last_ttft_ms': round(stream_ttfts[-1], 1) if stream_ttfts else None,
+    }
 
 
 def _parse_started_epoch(service: dict, fallback_now: float) -> float:
@@ -46,6 +193,8 @@ def service_lifecycle_info(
     now: float | None = None,
     health_services: dict | None = None,
     metrics_services: dict | None = None,
+    metrics_recent: list[dict] | None = None,
+    window_stats: dict | None = None,
     preempt_lead_sec: int = DEFAULT_PREEMPT_LEAD_SEC,
 ) -> dict:
     """Compute real-time TTL, remaining quota window, inflight stream count, and lifecycle state."""
@@ -89,14 +238,29 @@ def service_lifecycle_info(
 
     m_info = (metrics_services or {}).get(sid) if isinstance(metrics_services, dict) else None
     inflight = int(m_info.get('inflight') or 0) if isinstance(m_info, dict) else 0
-    last_ttft = m_info.get('last_ttft_ms') if isinstance(m_info, dict) else None
-    reqs = int(m_info.get('requests') or 0) if isinstance(m_info, dict) else 0
-    errs = int(m_info.get('errors') or 0) if isinstance(m_info, dict) else 0
+
+    if isinstance(window_stats, dict):
+        win = window_stats
+    elif isinstance(metrics_recent, list):
+        win = _summarize_recent_window(sid, metrics_recent, now=ts_now)
+    else:
+        win = {
+            'window_sec': DEGRADED_WINDOW_SEC,
+            'window_requests': 0,
+            'window_server_errors': 0,
+            'error_rate': 0.0,
+            'slow_ttft_streak': 0,
+            'window_last_ttft_ms': None,
+        }
+
+    w_reqs = int(win.get('window_requests') or 0)
+    w_errs = int(win.get('window_server_errors') or 0)
+    slow_streak = int(win.get('slow_ttft_streak') or 0)
 
     degraded = bool(
         probe_failures >= 1
-        or (isinstance(last_ttft, (int, float)) and last_ttft >= DEGRADED_TTFT_MS)
-        or (reqs >= 4 and errs / max(reqs, 1) >= 0.5)
+        or slow_streak >= DEGRADED_SLOW_TTFT_STREAK
+        or (w_reqs >= DEGRADED_MIN_REQUESTS and (w_errs / max(w_reqs, 1)) >= DEGRADED_ERROR_RATE)
     )
 
     draining = bool(service.get('draining'))
@@ -122,6 +286,9 @@ def service_lifecycle_info(
         'inflight': inflight,
         'draining': draining,
         'degraded': degraded,
+        'window_requests': w_reqs,
+        'window_server_errors': w_errs,
+        'slow_ttft_streak': slow_streak,
     }
     if remote_status:
         out['remote_status'] = remote_status
@@ -131,15 +298,36 @@ def service_lifecycle_info(
 class LifecycleGuardian:
     """Monitors active services for approaching TTL/degradation, spawns warm standbys, and drains old nodes."""
 
-    def __init__(self, delivery, manager, metrics, broadcast=None):
+    def __init__(self, delivery, manager, metrics, broadcast=None, *, window_sec: float = DEGRADED_WINDOW_SEC):
         self.delivery = delivery
         self.manager = manager
         self.metrics = metrics
         self.broadcast = broadcast or (lambda *a, **kw: None)
         self.lock = threading.Lock()
+        self.window_telemetry = SlidingWindowTelemetry(window_sec=window_sec)
         # Runtime tracking per alias: {batch_id, standby_machine, triggered_at, reason}
         self.active_handovers: dict[str, dict] = {}
         self.events: list[dict] = []
+
+    def record_request(
+        self,
+        *,
+        service_id: str,
+        status: int | None = None,
+        ttft_ms: float | None = None,
+        is_stream: bool = False,
+        network_error: bool = False,
+        ts: float | None = None,
+    ) -> None:
+        """Record a gateway request outcome into the 5-minute sliding window."""
+        self.window_telemetry.record(
+            service_id,
+            status=status,
+            ttft_ms=ttft_ms,
+            is_stream=is_stream,
+            network_error=network_error,
+            ts=ts,
+        )
 
     def _record_event(self, alias: str, action: str, detail: str, *, ts: float | None = None):
         entry = {
@@ -297,11 +485,20 @@ class LifecycleGuardian:
         self._record_event(alias or sid, 'stop_drained', f'在途请求已排空，自动停止旧算力节点 {sid} ({machine})', ts=now)
         return True
 
+    def _window_stats_for(self, service_id: str, *, now: float, metrics_recent: list[dict] | None) -> dict:
+        w = self.window_telemetry.summary(service_id, now=now)
+        if w['window_requests'] > 0:
+            return w
+        if isinstance(metrics_recent, list) and metrics_recent:
+            return _summarize_recent_window(service_id, metrics_recent, now=now, window_sec=self.window_telemetry.window_sec)
+        return w
+
     def tick(self, *, health_services: dict | None = None, now: float | None = None) -> dict:
         """Evaluate service lifecycles, trigger warm standbys for expiring/down aliases, and drain retired nodes."""
         ts_now = float(now if now is not None else time.time())
         metrics_snap = self.metrics.snapshot() if self.metrics is not None else {}
         metrics_svcs = metrics_snap.get('services') or {}
+        metrics_recent = metrics_snap.get('recent') if isinstance(metrics_snap.get('recent'), list) else None
 
         with self.lock:
             policies = self.delivery.get_handover_policies()
@@ -315,6 +512,8 @@ class LifecycleGuardian:
                     now=ts_now,
                     health_services=health_services,
                     metrics_services=metrics_svcs,
+                    metrics_recent=metrics_recent,
+                    window_stats=self._window_stats_for(s['id'], now=ts_now, metrics_recent=metrics_recent),
                 )
                 for s in all_ready
             }
@@ -347,6 +546,8 @@ class LifecycleGuardian:
                         now=ts_now,
                         health_services=health_services,
                         metrics_services=metrics_svcs,
+                        metrics_recent=metrics_recent,
+                        window_stats=self._window_stats_for(s['id'], now=ts_now, metrics_recent=metrics_recent),
                         preempt_lead_sec=lead_sec,
                     )
                     svc_status[s['id']] = info
@@ -463,6 +664,7 @@ class LifecycleGuardian:
         if precomputed_services is None:
             metrics_snap = self.metrics.snapshot() if self.metrics is not None else {}
             metrics_svcs = metrics_snap.get('services') or {}
+            metrics_recent = metrics_snap.get('recent') if isinstance(metrics_snap.get('recent'), list) else None
             grant = self.delivery._master_grant_snapshot()
             all_ready = list(grant.get('services', [])) + list(grant.get('visual_services', []))
             services_map = {
@@ -471,6 +673,8 @@ class LifecycleGuardian:
                     now=ts_now,
                     health_services=health_services,
                     metrics_services=metrics_svcs,
+                    metrics_recent=metrics_recent,
+                    window_stats=self._window_stats_for(s['id'], now=ts_now, metrics_recent=metrics_recent),
                 )
                 for s in all_ready
             }

@@ -1,5 +1,7 @@
 """Compute node status, local runtime settings, cloud logins, and SSH machine routes."""
 import asyncio
+import ipaddress
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
@@ -10,6 +12,50 @@ from compute import modelscope as compute_modelscope
 from compute import radeon as compute_radeon
 from gateway import Attention
 import runtime_versions
+
+_PROXY_FORWARD_HEADERS = (
+    'X-Forwarded-For',
+    'X-Real-IP',
+    'Forwarded',
+    'CF-Connecting-IP',
+    'True-Client-IP',
+    'X-Forwarded-Host',
+)
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = str(host or '').strip().lower().strip('[]')
+    if h in {'127.0.0.1', 'localhost', 'localhost.localdomain', '::1'}:
+        return True
+    if h.endswith('.localhost'):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_strict_loopback_request(request, config) -> bool:
+    """Return True only when the server is loopback-bound AND the HTTP request is a direct local loopback call."""
+    bind_host = str((config or {}).get('host') or '127.0.0.1').strip() or '127.0.0.1'
+    if not _is_loopback_host(bind_host):
+        return False
+    for hdr in _PROXY_FORWARD_HEADERS:
+        if request.headers.get(hdr):
+            return False
+    peer = str(request.remote or '').strip().strip('[]')
+    if not peer:
+        return False
+    try:
+        if not ipaddress.ip_address(peer).is_loopback:
+            return False
+    except ValueError:
+        return False
+    req_host = str(request.host or '').strip()
+    if not req_host:
+        return False
+    parsed_host = (urlsplit(f'http://{req_host}').hostname or '').strip().lower()
+    return _is_loopback_host(parsed_host)
 
 
 def register(app, ctx):
@@ -37,7 +83,19 @@ def register(app, ctx):
         body = await request.json()
         if not isinstance(body, dict):
             raise Attention('本机配置格式无效。')
-        cleaned = compute_local.runtime_settings({'local_runtime': body})
+        existing_local = (ctx.config.get('local_runtime') or {}) if isinstance(ctx.config.get('local_runtime'), dict) else {}
+        existing_binary = str(existing_local.get('llama_server_path') or '').strip()
+        incoming_binary = str(body.get('llama_server_path') or '').strip() if 'llama_server_path' in body else existing_binary
+        modifying_binary = ('llama_server_path' in body) and (incoming_binary != existing_binary)
+        if modifying_binary and not _is_strict_loopback_request(request, ctx.config):
+            return web.json_response(
+                {'error': '安全限制：非本机回环或远端模式禁止通过 HTTP 修改 llama_server_path，请直接在本机编辑 config.json。'},
+                status=403,
+            )
+        effective_body = dict(body)
+        if not modifying_binary and 'llama_server_path' not in body:
+            effective_body['llama_server_path'] = existing_binary
+        cleaned = compute_local.runtime_settings({'local_runtime': effective_body}, strict_binary=True)
         with ctx.manager.lock:
             ctx.config['local_runtime'] = cleaned
             ctx.save_config(ctx.manager, ctx.config)
@@ -234,8 +292,12 @@ def register(app, ctx):
             body = await request.json()
         except Exception:
             body = {}
-        site = str((body or {}).get('site') or 'china').strip().lower()
-        base_url = str((body or {}).get('base_url') or '').strip() or None
+        if not isinstance(body, dict):
+            raise Attention('Radeon Cloud 授权请求格式无效。')
+        site = str(body.get('site') or 'china').strip().lower()
+        base_url = str(body.get('base_url') or '').strip() or None
+        if base_url:
+            compute_radeon_rcc.validate_rcc_base_url(base_url)
         res = await asyncio.to_thread(
             compute_radeon_rcc.start_rcc_auth,
             ctx.config,
@@ -299,9 +361,13 @@ def register(app, ctx):
             body = await request.json()
         except Exception:
             body = {}
-        provs = (body or {}).get('providers') if isinstance((body or {}).get('providers'), list) else None
-        passcode = str((body or {}).get('passcode') or '').strip() or None
-        ttl = int((body or {}).get('ttl_sec') or 900)
+        if not isinstance(body, dict):
+            raise Attention('加密同步导出请求格式无效。')
+        provs = body.get('providers') if isinstance(body.get('providers'), list) else None
+        passcode = str(body.get('passcode') or '').strip()
+        if not passcode:
+            raise Attention('安全限制：HTTP 导出必须由调用方显式传入至少 8 位高熵口令（passcode），且响应体绝不回显口令；如需自动生成口令，请在本机终端运行 `aetherhub sync-export`。')
+        ttl = int(body.get('ttl_sec') or 900)
         res = await asyncio.to_thread(
             compute_auth_sync.export_encrypted_sync_bundle,
             ctx.config,
@@ -309,7 +375,10 @@ def register(app, ctx):
             passcode=passcode,
             ttl_sec=ttl,
             root=ctx.root,
+            require_passcode=True,
+            include_passcode=False,
         )
+        res.pop('passcode', None)
         return web.json_response(res)
 
     async def auth_sync_import(request):
