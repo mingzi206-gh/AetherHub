@@ -355,6 +355,83 @@ class AuthorizedSession:
             )
             self.assertEqual(set(delivery.dismissed), {'svc-idle', 'svc-ccu'})
 
+    def test_unreachable_pinggy_tunnel_rotation_triggers_recover_url_without_status_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            conn_file = tmp_path / 'conn-pinggy.json'
+            conn_file.write_text(
+                json.dumps({'base_url': 'https://expired.run.pinggy-free.link/v1'}),
+                encoding='utf8',
+            )
+            cfg = {
+                'workbench_root': str(tmp_path),
+                'colab_replica_root': str(tmp_path / 'missing-colab-replica'),
+                'colab_settings': {
+                    'keepalive_enabled': True,
+                    'idle_release_sec': 3600,
+                    'min_ccu_floor': 2.0,
+                },
+            }
+
+            class _FakeDelivery:
+                def __init__(self):
+                    self.updated = []
+
+                def update_service_endpoint(self, sid, new_base):
+                    self.updated.append((sid, new_base))
+                    return True
+
+            delivery = _FakeDelivery()
+            services = {
+                'svc-pinggy': {
+                    'status': 'ready',
+                    'machine': 'colab-a100',
+                    'colab_account': 'token.account2.json',
+                    'colab_endpoint': 'm-s-pinggy',
+                    'remote_root': '/content/ai-workbench-pinggy',
+                    'connection_file': str(conn_file),
+                    'started_at': time.time() - 120,
+                },
+            }
+            # When Pinggy drops TCP/DNS on 60m rotation, health probe has unreachable=True and no status_code
+            health = {
+                'svc-pinggy': {'ready': False, 'label': '无法连接', 'consecutive_failures': 3, 'unreachable': True},
+            }
+            compute_colab._LAST_KEEPALIVE_TS.clear()
+            compute_colab._LAST_KERNEL_PING_TS.clear()
+            compute_colab._LAST_TUNNEL_HEAL_TS.clear()
+
+            def fake_run(cmd, **kwargs):
+                self.assertEqual(cmd[11], 'recover_url')
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({
+                        'ok': True,
+                        'endpoint': 'm-s-pinggy',
+                        'cf_url': 'https://rotated-fresh.run.pinggy-free.link',
+                    }),
+                )
+
+            with (
+                mock.patch('importlib.util.find_spec', return_value=object()),
+                mock.patch.object(compute_colab.subprocess, 'run', side_effect=fake_run),
+            ):
+                results = compute_colab.ping_paid_colab_keepalive(
+                    cfg,
+                    services,
+                    health_services=health,
+                    delivery=delivery,
+                    root=tmp_path,
+                )
+
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]['mode'], 'recover_url')
+            self.assertEqual(delivery.updated, [('svc-pinggy', 'https://rotated-fresh.run.pinggy-free.link/v1')])
+            self.assertEqual(
+                json.loads(conn_file.read_text(encoding='utf8'))['base_url'],
+                'https://rotated-fresh.run.pinggy-free.link/v1',
+            )
+
     def test_keepalive_snippet_end_to_end_skips_keepalive_when_disabled_but_enforces_ccu_and_530(self):
         # 1. ccu_check above floor with send_ka='0': checks CCU, NEVER calls keep-alive or kernels
         with tempfile.TemporaryDirectory() as tmp:

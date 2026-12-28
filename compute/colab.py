@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 _KEEPALIVE_LOCK = threading.Lock()
 _LAST_KEEPALIVE_TS: dict[str, float] = {}
 _LAST_KERNEL_PING_TS: dict[str, float] = {}
+_LAST_TUNNEL_HEAL_TS: dict[str, float] = {}
 _OAUTH_LOCK = threading.Lock()
 _OAUTH_FLOWS: dict[str, dict] = {}
 _FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
@@ -492,6 +493,7 @@ def ping_paid_colab_keepalive(
     *,
     interval_sec=240,
     kernel_interval_sec=1080,
+    heal_interval_sec=25,
     metrics_snapshot=None,
     health_services=None,
     delivery=None,
@@ -526,7 +528,11 @@ def ping_paid_colab_keepalive(
         needs_tunnel_heal = bool(
             isinstance(h_info, dict)
             and h_info.get('ready') is False
-            and h_info.get('status_code') in {502, 530}
+            and (
+                h_info.get('status_code') in {502, 503, 504, 522, 524, 530}
+                or h_info.get('unreachable') is True
+                or int(h_info.get('consecutive_failures') or 0) >= 2
+            )
         )
         should_idle_release = bool(
             is_paid
@@ -542,12 +548,18 @@ def ping_paid_colab_keepalive(
         with _KEEPALIVE_LOCK:
             last = _LAST_KEEPALIVE_TS.get(sid)
             last_k = _LAST_KERNEL_PING_TS.get(sid)
-            if not should_idle_release and not needs_tunnel_heal and last is not None and (now_mono - last < interval_sec):
-                continue
+            last_h = _LAST_TUNNEL_HEAL_TS.get(sid)
+            if not should_idle_release:
+                if needs_tunnel_heal:
+                    if last_h is not None and (now_mono - last_h < heal_interval_sec):
+                        continue
+                elif last is not None and (now_mono - last < interval_sec):
+                    continue
             _LAST_KEEPALIVE_TS[sid] = now_mono
             if should_idle_release:
                 mode = 'unassign'
             elif needs_tunnel_heal:
+                _LAST_TUNNEL_HEAL_TS[sid] = now_mono
                 mode = 'recover_url'
             elif not keepalive_enabled:
                 mode = 'ccu_check'
@@ -591,6 +603,8 @@ def ping_paid_colab_keepalive(
             if isinstance(new_cf, str) and new_cf.startswith('https://') and delivery is not None:
                 new_base = new_cf.rstrip('/') + '/v1'
                 if delivery.update_service_endpoint(sid, new_base):
+                    with _KEEPALIVE_LOCK:
+                        _LAST_TUNNEL_HEAL_TS.pop(sid, None)
                     conn_path = svc.get('connection_file')
                     if conn_path and Path(conn_path).is_file():
                         try:
