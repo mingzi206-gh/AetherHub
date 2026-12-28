@@ -32,18 +32,18 @@ interface ColabQueueModalProps {
   onNotify: (msg: string, tone?: 'info' | 'error') => void;
 }
 
-const GPU_CATALOG: Array<{ id: string; vram: string; paid: boolean; rate: string }> = [
+const GPU_CATALOG: Array<{ id: string; vram: string; paid: boolean; rate: string; tpu?: boolean }> = [
   { id: 'G4', vram: '96G', paid: true, rate: '~14 CU/h' },
   { id: 'H100', vram: '80G', paid: true, rate: '~13 CU/h' },
   { id: 'A100', vram: '40/80G', paid: true, rate: '~13 CU/h' },
   { id: 'L4', vram: '24G', paid: true, rate: '~5 CU/h' },
   { id: 'T4', vram: '15G', paid: false, rate: 'Free / ~2 CU/h' },
-  { id: 'V5E1', vram: 'TPU', paid: true, rate: '~2 CU/h' },
-  { id: 'V6E1', vram: 'TPU', paid: true, rate: '~2 CU/h' },
+  { id: 'V5E1', vram: 'TPU', paid: true, rate: '~2 CU/h', tpu: true },
+  { id: 'V6E1', vram: 'TPU', paid: true, rate: '~2 CU/h', tpu: true },
 ];
 
 const INTERVAL_PRESETS = [30, 45, 60, 120];
-const DURATION_PRESETS = [30, 60, 120, 240];
+const DURATION_PRESETS = [15, 30, 60, 120];
 
 function formatCountdown(sec: number | null | undefined): string {
   if (sec == null || !Number.isFinite(sec) || sec <= 0) return '0s';
@@ -81,11 +81,14 @@ export function ColabQueueModal({
   const [selectedAccount, setSelectedAccount] = useState<string>('');
   const [shape, setShape] = useState<'HIGH_RAM' | 'STANDARD'>('HIGH_RAM');
   const [intervalSec, setIntervalSec] = useState<number>(45);
-  const [maxMinutes, setMaxMinutes] = useState<number>(60);
+  const [maxMinutes, setMaxMinutes] = useState<number>(30);
+  const [minVramGb, setMinVramGb] = useState<number>(0);
   const [slidingIdleMin, setSlidingIdleMin] = useState<number>(30);
   const [hardTtlMin, setHardTtlMin] = useState<number>(120);
-  const [preferWarm, setPreferWarm] = useState<boolean>(true);
+  const [warmPolicy, setWarmPolicy] = useState<'managed_only' | 'adopt_external' | 'disabled'>('managed_only');
+  const [autoUnassign, setAutoUnassign] = useState<boolean>(true);
   const [allowPaid, setAllowPaid] = useState<boolean>(false);
+  const [showTpuOptions, setShowTpuOptions] = useState<boolean>(false);
 
   const prevStateRef = useRef<string>('');
   const initializedForOpenRef = useRef<boolean>(false);
@@ -161,8 +164,13 @@ export function ColabQueueModal({
           setSelectedAccount(snap.account || '');
           setShape(snap.shape === 'STANDARD' ? 'STANDARD' : 'HIGH_RAM');
           setIntervalSec(snap.interval_sec || 45);
-          setMaxMinutes(snap.max_minutes || 60);
+          setMaxMinutes(snap.max_minutes || 30);
+          setMinVramGb(snap.min_vram_gb || 0);
           setAllowPaid(Boolean(snap.allow_paid));
+          setAutoUnassign(snap.auto_unassign !== false);
+          if (snap.warm_policy === 'adopt_external' || snap.warm_policy === 'disabled' || snap.warm_policy === 'managed_only') {
+            setWarmPolicy(snap.warm_policy);
+          }
         } else {
           setGpuOrder(fallbackOrder);
         }
@@ -183,7 +191,34 @@ export function ColabQueueModal({
     return () => window.clearInterval(timer);
   }, [open, queue?.running, fetchQueue]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  const externalMatchingRuntimes = useMemo(() => {
+    const fromLive = runtimes.filter(
+      (rt) =>
+        !rt.adopted &&
+        !rt.managed_by_aetherhub &&
+        !rt.service_id &&
+        gpuOrder.includes(rt.accelerator) &&
+        (!selectedAccount || rt.account === selectedAccount),
+    );
+    if (fromLive.length > 0) return fromLive;
+    return (queue?.detected_external_runtimes || []).filter((rt) => gpuOrder.includes(rt.accelerator));
+  }, [runtimes, queue?.detected_external_runtimes, gpuOrder, selectedAccount]);
+
   if (!open) return null;
+
+  const orphanWarnings = queue?.orphan_warnings || [];
 
   const isRunning = Boolean(queue?.running);
   const disabledSet = new Set(colabSettings?.disabled_accounts || []);
@@ -233,7 +268,10 @@ export function ColabQueueModal({
           interval_sec: Math.max(30, intervalSec),
           max_minutes: maxMinutes,
           allow_paid: allowPaid,
-          prefer_warm: preferWarm,
+          prefer_warm: warmPolicy !== 'disabled',
+          warm_policy: warmPolicy,
+          auto_unassign: autoUnassign,
+          min_vram_gb: minVramGb,
           sliding_idle_minutes: slidingIdleMin,
           hard_ttl_minutes: hardTtlMin,
         },
@@ -268,8 +306,11 @@ export function ColabQueueModal({
     }
   };
 
-  const handleAdoptRuntime = async (rt: ColabRuntimeLiveItem) => {
-    const key = `adopt:${rt.endpoint}`;
+  const handleAdoptRuntime = async (
+    rt: { account: string; endpoint: string; accelerator: string },
+    enableAutoUnassign = true,
+  ) => {
+    const key = `adopt:${rt.endpoint}:${enableAutoUnassign ? 'auto' : 'ka'}`;
     setBusyAction(key);
     try {
       await apiRequest('/api/colab/runtimes/adopt', {
@@ -278,14 +319,19 @@ export function ColabQueueModal({
           endpoint: rt.endpoint,
           sliding_idle_minutes: slidingIdleMin,
           hard_ttl_minutes: hardTtlMin,
-          auto_unassign: true,
+          auto_unassign: enableAutoUnassign,
         },
       });
       onNotify(
-        tx(
-          `Adopted ${rt.accelerator} with auto-release lease`,
-          `已纳管 ${rt.accelerator}，并开启空闲自动释卡保护`,
-        ),
+        enableAutoUnassign
+          ? tx(
+              `Adopted ${rt.accelerator} with keepalive & idle auto-release`,
+              `已接管 ${rt.accelerator}，开启保活与空闲自动释卡保护`,
+            )
+          : tx(
+              `Adopted ${rt.accelerator} in keepalive-only monitor mode (no auto-release)`,
+              `已接管 ${rt.accelerator}（仅保活监控，不自动销毁）`,
+            ),
       );
       await fetchRuntimes(true);
       await onRefreshAll();
@@ -296,7 +342,7 @@ export function ColabQueueModal({
     }
   };
 
-  const handleUnassignRuntime = async (rt: ColabRuntimeLiveItem) => {
+  const handleUnassignRuntime = async (rt: { account: string; endpoint: string; accelerator: string }) => {
     if (
       !window.confirm(
         tx(
@@ -402,6 +448,80 @@ export function ColabQueueModal({
 
         {/* Scrollable body */}
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          {/* Orphan paid runtime warning after delayed timeout */}
+          {orphanWarnings.length > 0 && (
+            <div className="space-y-1.5 rounded-lg border border-err-line bg-err-soft px-3.5 py-2.5 text-[12.5px] text-err">
+              <div className="font-semibold">
+                {tx('Delayed timeout runtime detected (possible orphan billing)', '检测到超时后延迟生效的未托管付费卡')}
+              </div>
+              {orphanWarnings.map((w, idx) => (
+                <div key={`${w.endpoint}-${idx}`} className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                  <span>{w.detail}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleUnassignRuntime({
+                        account: w.account,
+                        endpoint: w.endpoint,
+                        accelerator: w.accelerator,
+                      })
+                    }
+                    className="rounded border border-err-line bg-surface px-2 py-0.5 text-[11.5px] font-medium text-err hover:opacity-90"
+                  >
+                    {tx('Release Now', '立即释放')}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* External browser runtime prompt (safe alternative to silent hijacking) */}
+          {externalMatchingRuntimes.length > 0 && (
+            <div className="space-y-2 rounded-lg border border-warn/40 bg-warn-soft/50 px-3.5 py-2.5 text-[12.5px]">
+              <div className="font-medium text-warn">
+                {tx(
+                  `Detected ${externalMatchingRuntimes.length} unmanaged browser runtime(s) matching your target GPUs`,
+                  `检测到网页端已有 ${externalMatchingRuntimes.length} 张未托管的同型在线卡（默认绝不自动强抢个人 Notebook）`,
+                )}
+              </div>
+              <div className="space-y-1.5">
+                {externalMatchingRuntimes.map((rt) => (
+                  <div
+                    key={`ext:${rt.account}:${rt.endpoint}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line/70 bg-surface px-2.5 py-1.5 text-[12px]"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono">
+                      <span className="rounded bg-warn-soft px-1.5 py-0.5 font-semibold text-warn">{rt.accelerator}</span>
+                      <span className="text-ink">{rt.account_label || rt.account}</span>
+                      {rt.estimated_ccu_per_hour != null && (
+                        <span className="text-[11px] text-warn">~{rt.estimated_ccu_per_hour} CU/h</span>
+                      )}
+                      <span className="text-[11px] text-ink-4">{rt.endpoint}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => void handleAdoptRuntime(rt, true)}
+                        className="rounded solid px-2 py-0.5 text-[11.5px] font-medium disabled:opacity-40"
+                      >
+                        {tx('Adopt & Keepalive (0s)', '直接接管并保活')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => void handleAdoptRuntime(rt, false)}
+                        className="rounded border border-line-2 bg-surface-2 px-2 py-0.5 text-[11.5px] text-ink-2 hover:text-ink disabled:opacity-40"
+                      >
+                        {tx('Keepalive Only', '仅保活不销毁')}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Live status / acquired banner */}
           {queue && (queue.last_message || queue.acquired_runtime) && (
             <div
@@ -455,6 +575,14 @@ export function ColabQueueModal({
                     {tx('Copy ID', '复制 ID')}
                   </button>
                 </div>
+              )}
+              {queue.acquired_runtime && (
+                <p className="mt-1.5 text-[11.5px] text-ink-3">
+                  {tx(
+                    'Ready in Colab pool: go to Deploy Model -> Colab or Cloud Tasks for 0s warm reuse.',
+                    '已挂载进 Colab 算力池：前往「部署模型」选择 Colab 或运行云任务即可 0 秒复用这张热机。',
+                  )}
+                </p>
               )}
             </div>
           )}
@@ -516,20 +644,47 @@ export function ColabQueueModal({
               })}
             </div>
 
-            {/* Unselected GPUs to add */}
-            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-              <span className="text-ink-4">{tx('Available:', '可加入：')}</span>
-              {GPU_CATALOG.filter((c) => !gpuOrder.includes(c.id)).map((c) => (
+            {/* Unselected GPUs to add (GPU-first; TPUs under explicit advanced toggle) */}
+            <div className="space-y-1.5 text-[11.5px]">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-ink-4">{tx('Available GPUs:', '可加入 GPU：')}</span>
+                {GPU_CATALOG.filter((c) => !c.tpu && !gpuOrder.includes(c.id)).map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    disabled={isRunning}
+                    onClick={() => toggleGpu(c.id)}
+                    className="rounded border border-dashed border-line-2 bg-surface px-2 py-0.5 font-mono text-ink-2 hover:border-ink hover:text-ink disabled:opacity-40"
+                  >
+                    + {c.id} <span className="text-ink-4">({c.vram})</span>
+                  </button>
+                ))}
                 <button
-                  key={c.id}
                   type="button"
-                  disabled={isRunning}
-                  onClick={() => toggleGpu(c.id)}
-                  className="rounded border border-dashed border-line-2 bg-surface px-2 py-0.5 font-mono text-ink-2 hover:border-ink hover:text-ink disabled:opacity-40"
+                  onClick={() => setShowTpuOptions((v) => !v)}
+                  className="ml-auto text-[11px] text-ink-4 underline-offset-2 hover:text-ink hover:underline"
                 >
-                  + {c.id} <span className="text-ink-4">({c.vram})</span>
+                  {showTpuOptions ? tx('Hide TPU', '收起 TPU') : tx('Advanced: TPU', '高级：TPU')}
                 </button>
-              ))}
+              </div>
+              {showTpuOptions && (
+                <div className="flex flex-wrap items-center gap-1.5 rounded border border-line/60 bg-surface/60 px-2.5 py-1.5">
+                  <span className="text-ink-4">
+                    {tx('TPU (custom scripts only, not for GGUF/vLLM):', 'TPU（仅适合自定义脚本，不用于 GGUF/vLLM 模型）：')}
+                  </span>
+                  {GPU_CATALOG.filter((c) => c.tpu && !gpuOrder.includes(c.id)).map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => toggleGpu(c.id)}
+                      className="rounded border border-dashed border-line-2 bg-surface px-2 py-0.5 font-mono text-ink-2 hover:border-ink hover:text-ink disabled:opacity-40"
+                    >
+                      + {c.id}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Parameters grid */}
@@ -630,6 +785,21 @@ export function ColabQueueModal({
 
               <div className="space-y-1">
                 <span className="block text-[12px] text-ink-3">
+                  {tx('Min Verified VRAM GB (0 = any, e.g. 80 for A100-80G)', '实测显存下限 GB（0 不限，如填 80 过滤 A100 40G）')}
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={256}
+                  disabled={isRunning}
+                  value={minVramGb}
+                  onChange={(e) => setMinVramGb(Math.max(0, Math.min(256, Number(e.target.value) || 0)))}
+                  className="w-full rounded-md border border-line-2 bg-surface px-2.5 py-1 font-mono text-[12.5px] text-ink outline-none focus:border-ink disabled:opacity-50"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <span className="block text-[12px] text-ink-3">
                   {tx('Hard TTL Dead-Man Switch (min)', '绝对硬上限自动释卡（分钟）')}
                 </span>
                 <input
@@ -644,20 +814,62 @@ export function ColabQueueModal({
               </div>
             </div>
 
-            {/* Guardrails checkboxes */}
-            <div className="space-y-2 border-t border-line/60 pt-2.5 text-[12.5px]">
+            {/* 3-tier warm reuse ownership policy & guardrails */}
+            <div className="space-y-2.5 border-t border-line/60 pt-2.5 text-[12.5px]">
+              <div className="space-y-1">
+                <span className="block text-[12px] text-ink-3">
+                  {tx('Warm Runtime Reuse Policy', '已有热机复用策略（防误碰网页个人 Notebook）')}
+                </span>
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                  {(
+                    [
+                      {
+                        id: 'managed_only',
+                        label: tx('Managed Only (Safe)', '仅复用托管热机（推荐）'),
+                        hint: tx('Never hijacks personal browser notebooks', '绝不自动强抢网页个人卡'),
+                      },
+                      {
+                        id: 'adopt_external',
+                        label: tx('Adopt Web Grab', '自动接管网页卡'),
+                        hint: tx('Auto-adopt browser-grabbed matching GPUs', '适合配合网页手动抢卡'),
+                      },
+                      {
+                        id: 'disabled',
+                        label: tx('Always New', '强制申新卡'),
+                        hint: tx('Skip warm reuse and assign fresh', '跳过热机直接申请新实例'),
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => setWarmPolicy(opt.id)}
+                      className={`rounded-md border px-2.5 py-1.5 text-left transition-colors disabled:opacity-50 ${
+                        warmPolicy === opt.id
+                          ? 'border-ink bg-surface text-ink'
+                          : 'border-line bg-surface/50 text-ink-3 hover:border-line-2 hover:text-ink'
+                      }`}
+                    >
+                      <div className="text-[12px] font-medium">{opt.label}</div>
+                      <div className="mt-0.5 text-[10.5px] text-ink-4">{opt.hint}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <label className="flex cursor-pointer items-center gap-2 text-ink-2">
                 <input
                   type="checkbox"
                   disabled={isRunning}
-                  checked={preferWarm}
-                  onChange={(e) => setPreferWarm(e.target.checked)}
+                  checked={autoUnassign}
+                  onChange={(e) => setAutoUnassign(e.target.checked)}
                   className="accent-ink"
                 />
                 <span>
                   {tx(
-                    'Prefer reusing an already-running matching GPU before assigning a new one',
-                    '优先直接复用已在线的同型号热机（避免重复开关卡触发风控）',
+                    'Auto-release GPU when idle or Hard TTL expires (uncheck for keepalive-only monitoring)',
+                    '空闲超时或达硬上限时自动释卡停扣费（取消勾选则仅保活监控、不自动销毁）',
                   )}
                 </span>
               </label>
@@ -678,8 +890,8 @@ export function ColabQueueModal({
                     </span>
                     <span className="mt-0.5 block text-[11.5px] text-ink-3">
                       {tx(
-                        'Queue respects your CU cutoff floor and 30-min anti-churn cooldown automatically.',
-                        '队列会自动遵守余额熔断底线与 30 分钟防抖冷却，抢到后立即挂载空闲自动释卡。',
+                        'Includes 429 exponential backoff, jitter, per-account cap, CU floor, and anti-churn cooldown. Note: automated polling still carries Google rate-limit risk.',
+                        '内置 429 跨轮指数退避、随机抖动、单号请求上限、CU 底线与防抖冷却；注意自动化排队仍存在触发 Google 限流/降级风险。',
                       )}
                     </span>
                   </span>
@@ -779,20 +991,36 @@ export function ColabQueueModal({
                             {tx('Warm Lease', '已托管')}
                           </span>
                         )}
+                        {rt.burning_warning && (
+                          <span className="rounded bg-err-soft px-1.5 py-0.5 text-[10.5px] font-medium text-err">
+                            {tx('Unmanaged · Billing', '未托管 · 正在烧钱')}
+                          </span>
+                        )}
                       </div>
                       <p className="truncate font-mono text-[11px] text-ink-4">{rt.endpoint}</p>
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
                       {!rt.adopted && (
-                        <button
-                          type="button"
-                          disabled={busyAction === `adopt:${rt.endpoint}`}
-                          onClick={() => void handleAdoptRuntime(rt)}
-                          className="rounded border border-line-2 bg-surface-2 px-2 py-1 text-[11.5px] font-medium text-ink hover:border-ink disabled:opacity-40"
-                        >
-                          {tx('Adopt Lease', '纳管防空烧')}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            disabled={Boolean(busyAction)}
+                            onClick={() => void handleAdoptRuntime(rt, true)}
+                            className="rounded border border-line-2 bg-surface-2 px-2 py-1 text-[11.5px] font-medium text-ink hover:border-ink disabled:opacity-40"
+                          >
+                            {tx('Adopt Lease', '纳管防空烧')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={Boolean(busyAction)}
+                            onClick={() => void handleAdoptRuntime(rt, false)}
+                            className="rounded border border-line bg-surface px-2 py-1 text-[11.5px] text-ink-2 hover:border-ink hover:text-ink disabled:opacity-40"
+                            title={tx('Keepalive & monitor only without auto-unassign', '仅保活监控，不自动销毁')}
+                          >
+                            {tx('Keepalive', '仅保活')}
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"

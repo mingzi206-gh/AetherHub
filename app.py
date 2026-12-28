@@ -697,9 +697,35 @@ def create_app(config=None, jobs=None):
         # Colab warm-lease dead-man's switch: isolated and ALWAYS runs even when probes are paused.
         try:
             active_endpoints = await asyncio.to_thread(cloud_tasks.active_colab_endpoints)
+            metrics_snap = metrics.snapshot()
+            metrics_svcs = metrics_snap.get('services') if isinstance(metrics_snap, dict) else {}
+            active_svc_endpoints: set[str] = set()
+            svc_last_used_by_ep: dict[str, float] = {}
+            for sid, svc in (services_snap or {}).items():
+                if not isinstance(svc, dict) or svc.get('status') != 'ready':
+                    continue
+                if svc.get('machine') not in {'colab-a100', 'colab-t4'}:
+                    continue
+                _, ep, _, _ = compute_colab._resolve_colab_service_meta(config, svc)
+                if not ep:
+                    continue
+                m_info = metrics_svcs.get(sid) if isinstance(metrics_svcs, dict) else None
+                if isinstance(m_info, dict):
+                    if int(m_info.get('inflight') or 0) > 0:
+                        active_svc_endpoints.add(ep)
+                    lu = m_info.get('last_used_at')
+                    if isinstance(lu, (int, float)) and lu > 0:
+                        prev_lu = svc_last_used_by_ep.get(ep, 0.0)
+                        if float(lu) > prev_lu:
+                            svc_last_used_by_ep[ep] = float(lu)
+            tick_kwargs = {'active_task_endpoints': active_endpoints}
+            if active_svc_endpoints:
+                tick_kwargs['active_service_endpoints'] = active_svc_endpoints
+            if svc_last_used_by_ep:
+                tick_kwargs['service_last_used_by_endpoint'] = svc_last_used_by_ep
             await asyncio.to_thread(
                 colab_registry.tick_leases,
-                active_task_endpoints=active_endpoints,
+                **tick_kwargs,
             )
         except Exception as exc:
             log.warning('refresh_loop colab_registry.tick_leases failed: %s', exc)

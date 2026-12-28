@@ -171,13 +171,15 @@ print(json.dumps({
 
 
 _ACTION_SNIPPET = r"""
+from datetime import datetime, timezone
 import json, sys
 replica_root, wb_root, action, account, endpoint = sys.argv[1:6]
+exec_kernel_flag = str(sys.argv[6] if len(sys.argv) > 6 else '0').strip() in ('1', 'true', 'yes')
 sys.path.insert(0, wb_root)
 from compute.colab_runtime import resolve_colab_helpers
 from colab_cli.client import Client, Prod
 
-_, credentials, _, _ = resolve_colab_helpers(replica_root)
+_, credentials, execute_script, _ = resolve_colab_helpers(replica_root)
 _, sess = credentials(account)
 with sess:
     cli = Client(Prod(), sess)
@@ -210,14 +212,69 @@ with sess:
             }))
     elif action == 'keepalive':
         url = f'https://colab.research.google.com/tun/m/{endpoint}/keep-alive/?authuser=0'
+        out = {'ok': False, 'account': account, 'endpoint': endpoint}
         try:
             r = sess.get(url, headers={'X-Colab-Tunnel': 'Google', 'X-Colab-Client-Agent': 'colab-cli'}, timeout=12)
-            out = {'ok': bool(r.ok), 'status': r.status_code, 'account': account, 'endpoint': endpoint}
+            out['status'] = r.status_code
+            out['ok'] = bool(r.ok)
             if r.status_code in (401, 404):
                 out['gone'] = True
-            print(json.dumps(out))
         except Exception as exc:
-            print(json.dumps({'ok': False, 'account': account, 'endpoint': endpoint, 'reason': type(exc).__name__}))
+            out['reason'] = type(exc).__name__
+
+        # Layer 2/3: Probe real Jupyter /api/kernels activity (detect browser cells) + optional 18m exec keepalive
+        if not out.get('gone'):
+            try:
+                target_proxy = None
+                for item in cli.list_assignments():
+                    if str(getattr(item, 'endpoint', '') or '').strip() == endpoint:
+                        target_proxy = getattr(item, 'runtime_proxy_info', None)
+                        break
+                p_url = str(getattr(target_proxy, 'url', '') or '').rstrip('/') if target_proxy is not None else ''
+                p_tok = str(getattr(target_proxy, 'token', '') or '') if target_proxy is not None else ''
+                if p_url and p_tok:
+                    hdrs = {'X-Colab-Runtime-Proxy-Token': p_tok}
+                    params = {'colab-runtime-proxy-token': p_tok}
+                    kr = sess.get(p_url + '/api/kernels', params=params, headers=hdrs, timeout=10)
+                    out['kernels_status'] = kr.status_code
+                    if kr.ok:
+                        out['ok'] = True
+                        try:
+                            klist = kr.json()
+                            if isinstance(klist, list):
+                                busy = False
+                                max_act = None
+                                for k in klist:
+                                    if not isinstance(k, dict):
+                                        continue
+                                    if str(k.get('execution_state') or '').strip().lower() == 'busy':
+                                        busy = True
+                                    raw_ts = str(k.get('last_activity') or '').strip()
+                                    if raw_ts:
+                                        try:
+                                            dt = datetime.fromisoformat(raw_ts.replace('Z', '+00:00'))
+                                            if dt.tzinfo is None:
+                                                dt = dt.replace(tzinfo=timezone.utc)
+                                            ts_val = dt.timestamp()
+                                            if max_act is None or ts_val > max_act:
+                                                max_act = ts_val
+                                        except Exception:
+                                            pass
+                                out['kernel_busy'] = busy
+                                if max_act is not None:
+                                    out['kernel_last_activity'] = round(max_act, 2)
+                        except Exception:
+                            pass
+                    if exec_kernel_flag and not out.get('kernel_busy') and callable(execute_script):
+                        try:
+                            execute_script(sess, p_url, p_tok, "import time; print('ka', int(time.time()))", timeout=15, filename='<aetherhub-lease-ka>')
+                            out['kernel_exec_ok'] = True
+                            out['ok'] = True
+                        except Exception as kexc:
+                            out['kernel_exec_warn'] = type(kexc).__name__
+            except Exception:
+                pass
+        print(json.dumps(out))
     else:
         print(json.dumps({'ok': False, 'reason': 'unknown_action'}))
 """
@@ -252,8 +309,20 @@ class ColabRuntimeRegistry:
         self._scan_ts: float = 0.0
         self._last_tick_ts: float = 0.0
         self._last_keepalive_ts: dict[str, float] = {}
+        self._last_kernel_ka_ts: dict[str, float] = {}
+        self._account_locks: dict[str, threading.Lock] = {}
         self._load_store()
         self._load_churn_ledger()
+
+    def account_assign_lock(self, account: str) -> threading.Lock:
+        """Return a shared per-account lock to serialize Colab assign() calls across queue, acquire, and deploy."""
+        key = _normalize_optional_account(account) or str(account or '').strip() or '__default__'
+        with self._lock:
+            lock = self._account_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._account_locks[key] = lock
+            return lock
 
     def _load_churn_ledger(self) -> None:
         if not self._churn_path.is_file():
@@ -385,12 +454,14 @@ class ColabRuntimeRegistry:
             ]
             timeout = 45
         elif mode in {'unassign', 'keepalive'}:
+            exec_flag = '1' if (mode == 'keepalive' and payload.get('exec_kernel')) else '0'
             cmd = [
                 str(venv_py), '-B', '-X', 'utf8', '-c', _ACTION_SNIPPET,
                 str(replica_root), str(ROOT.resolve()),
                 mode, str(payload.get('account') or ''), str(payload.get('endpoint') or ''),
+                exec_flag,
             ]
-            timeout = 25
+            timeout = 30 if exec_flag == '1' else 25
         else:
             raise ValueError(f'Unknown Colab helper mode: {mode}')
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=_FLAGS)
@@ -630,6 +701,7 @@ class ColabRuntimeRegistry:
             ka = self._run_helper('keepalive', {'account': acc, 'endpoint': ep})
             with self._lock:
                 self._last_keepalive_ts[ep] = now
+                self._last_kernel_ka_ts[ep] = now
         except Exception:
             ka = {'ok': False}
 
@@ -676,6 +748,7 @@ class ColabRuntimeRegistry:
         with self._lock:
             removed = self._leases.pop(ep, None) is not None
             self._last_keepalive_ts.pop(ep, None)
+            self._last_kernel_ka_ts.pop(ep, None)
             self._scan_cache = None
             if removed:
                 self._save_store_locked()
@@ -740,6 +813,7 @@ class ColabRuntimeRegistry:
             with self._lock:
                 self._leases.pop(target_ep, None)
                 self._last_keepalive_ts.pop(target_ep, None)
+                self._last_kernel_ka_ts.pop(target_ep, None)
                 self._scan_cache = None
                 self._save_store_locked()
                 ccu_hr = ESTIMATED_CCU_PER_HOUR.get(accel.upper(), 2.0)
@@ -794,14 +868,47 @@ class ColabRuntimeRegistry:
                 'reason': type(exc).__name__,
             }
 
+    def _advance_last_activity(self, ep: str, candidate_ts: float, now: float) -> float:
+        """Advance stored last_activity_at monotonically (clamped to now) if candidate_ts is newer."""
+        clamped = min(float(now), float(candidate_ts))
+        with self._lock:
+            lease = self._leases.get(ep)
+            if not lease:
+                return clamped
+            cur = float(lease.get('last_activity_at') or lease.get('created_at') or 0.0)
+            if clamped > cur:
+                lease['last_activity_at'] = round(clamped, 2)
+                if (clamped - cur) >= 5.0:
+                    self._save_store_locked()
+                return clamped
+            return cur
+
+    def _sync_kernel_activity(self, ep: str, ka: dict | None, idle_sec: int, now: float) -> tuple[bool, float]:
+        """Inspect keepalive's /api/kernels fields; return (is_recently_active, updated_last_act)."""
+        if not isinstance(ka, dict):
+            return False, 0.0
+        if ka.get('kernel_busy') is True:
+            self.touch_activity(ep)
+            return True, now
+        raw_k_ts = ka.get('kernel_last_activity')
+        if isinstance(raw_k_ts, (int, float)) and raw_k_ts > 0:
+            updated = self._advance_last_activity(ep, float(raw_k_ts), now)
+            if idle_sec > 0 and (now - updated) < idle_sec:
+                return True, updated
+            return False, updated
+        return False, 0.0
+
     def tick_leases(
         self,
         *,
         active_task_endpoints: set[str] | frozenset[str] = frozenset(),
+        active_service_endpoints: set[str] | frozenset[str] = frozenset(),
+        service_last_used_by_endpoint: dict[str, float] | None = None,
         min_tick_interval_sec: float = 20.0,
         keepalive_interval_sec: float = 240.0,
+        kernel_keepalive_interval_sec: float = 1080.0,
     ) -> list[dict]:
-        """Enforce countdown reservation expiry, idle auto-unassign, and keep-alive on adopted runtimes."""
+        """Enforce countdown reservation expiry, idle auto-unassign (kernel & /v1 aware), and dual-layer keep-alive."""
         now = float(self._clock())
         with self._lock:
             if not self._leases:
@@ -811,8 +918,12 @@ class ColabRuntimeRegistry:
             self._last_tick_ts = now
             snapshot = [(ep, dict(lease)) for ep, lease in self._leases.items()]
 
+        opts = compute_colab.colab_settings(self.config)
+        keepalive_enabled = bool(opts.get('keepalive_enabled', True))
         actions: list[dict] = []
-        active_set = set(active_task_endpoints or ())
+        active_set = set(active_task_endpoints or ()) | set(active_service_endpoints or ())
+        svc_last_map = service_last_used_by_endpoint if isinstance(service_last_used_by_endpoint, dict) else {}
+
         for ep, lease in snapshot:
             acc = lease.get('account', '')
             if not acc:
@@ -833,12 +944,21 @@ class ColabRuntimeRegistry:
                 )
                 continue
 
+            # Sync recent /v1 model inference timestamps onto this runtime's lease
+            svc_lu = svc_last_map.get(ep)
+            if isinstance(svc_lu, (int, float)) and svc_lu > 0:
+                self._advance_last_activity(ep, float(svc_lu), now)
+
             if ep in active_set:
                 last_ka = self._last_keepalive_ts.get(ep, 0.0)
                 if (now - last_ka) >= keepalive_interval_sec:
+                    last_k = self._last_kernel_ka_ts.get(ep, 0.0)
+                    want_kernel = bool(keepalive_enabled and kernel_keepalive_interval_sec > 0 and (now - last_k) >= kernel_keepalive_interval_sec)
                     try:
-                        ka = self._run_helper('keepalive', {'account': acc, 'endpoint': ep})
+                        ka = self._run_helper('keepalive', {'account': acc, 'endpoint': ep, 'exec_kernel': want_kernel})
                         self._last_keepalive_ts[ep] = now
+                        if want_kernel:
+                            self._last_kernel_ka_ts[ep] = now
                         if ka.get('gone'):
                             self._prune_dead_lease(ep, acc, accel)
                             actions.append({'endpoint': ep, 'action': 'pruned_gone', **ka})
@@ -849,12 +969,14 @@ class ColabRuntimeRegistry:
                         self.touch_activity(ep)
                         actions.append({'endpoint': ep, 'action': 'keepalive_error', 'reason': type(exc).__name__})
                 else:
-                    # Sliding warm lease: reset idle clock while a detached cloud task is actively running
+                    # Sliding warm lease: reset idle clock while a detached cloud task or /v1 inference is active
                     self.touch_activity(ep)
                 continue
 
             expires_at = float(lease.get('expires_at') or 0.0)
-            last_act = float(lease.get('last_activity_at') or lease.get('created_at') or now)
+            with self._lock:
+                live_lease = self._leases.get(ep) or lease
+                last_act = float(live_lease.get('last_activity_at') or live_lease.get('created_at') or now)
             idle_sec = int(lease.get('idle_release_sec') or 0)
 
             if auto_unassign and expires_at > 0 and now >= expires_at:
@@ -869,6 +991,22 @@ class ColabRuntimeRegistry:
                 continue
 
             if auto_unassign and idle_sec > 0 and (now - last_act) >= idle_sec:
+                # Before tearing down for idle timeout, probe real Jupyter /api/kernels activity
+                # so actively running browser cells are never falsely killed.
+                kernel_active = False
+                try:
+                    probe_ka = self._run_helper('keepalive', {'account': acc, 'endpoint': ep, 'exec_kernel': False})
+                    if isinstance(probe_ka, dict) and probe_ka.get('gone'):
+                        self._prune_dead_lease(ep, acc, accel)
+                        actions.append({'endpoint': ep, 'action': 'pruned_gone', **probe_ka})
+                        continue
+                    kernel_active, _ = self._sync_kernel_activity(ep, probe_ka, idle_sec, now)
+                    if kernel_active:
+                        self._last_keepalive_ts[ep] = now
+                        actions.append({'endpoint': ep, 'action': 'idle_deferred_kernel_active', **probe_ka})
+                        continue
+                except Exception:
+                    pass
                 actions.append(
                     self._safe_auto_unassign(
                         account=acc,
@@ -879,16 +1017,21 @@ class ColabRuntimeRegistry:
                 )
                 continue
 
-            # Keep reserved/adopted runtime warm so Colab doesn't drop it before handoff
+            # Keep reserved/adopted runtime warm (Layer 1 TFE + Layer 2/3 18m Kernel exec heartbeat)
             last_ka = self._last_keepalive_ts.get(ep, 0.0)
             if (now - last_ka) >= keepalive_interval_sec:
+                last_k = self._last_kernel_ka_ts.get(ep, 0.0)
+                want_kernel = bool(keepalive_enabled and kernel_keepalive_interval_sec > 0 and (now - last_k) >= kernel_keepalive_interval_sec)
                 try:
-                    ka = self._run_helper('keepalive', {'account': acc, 'endpoint': ep})
+                    ka = self._run_helper('keepalive', {'account': acc, 'endpoint': ep, 'exec_kernel': want_kernel})
                     self._last_keepalive_ts[ep] = now
+                    if want_kernel:
+                        self._last_kernel_ka_ts[ep] = now
                     if ka.get('gone'):
                         self._prune_dead_lease(ep, acc, accel)
                         actions.append({'endpoint': ep, 'action': 'pruned_gone', **ka})
                     else:
+                        self._sync_kernel_activity(ep, ka, idle_sec, now)
                         actions.append({'endpoint': ep, 'action': 'keepalive_reserved', **ka})
                 except Exception as exc:
                     actions.append({'endpoint': ep, 'action': 'keepalive_error', 'reason': type(exc).__name__})

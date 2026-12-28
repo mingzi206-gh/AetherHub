@@ -83,7 +83,15 @@ class ColabAcquireQueueTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _make_queue(self, *, assign_fn=None, probe_fn=_default_fake_probe) -> ColabAcquireQueue:
+    def _make_queue(
+        self,
+        *,
+        assign_fn=None,
+        probe_fn=_default_fake_probe,
+        pacing_sec: float = 0.0,
+        jitter_ratio: float = 0.0,
+        max_attempts_per_account: int = 30,
+    ) -> ColabAcquireQueue:
         return ColabAcquireQueue(
             self.config,
             root=self.root,
@@ -92,6 +100,9 @@ class ColabAcquireQueueTests(unittest.TestCase):
             probe_fn=probe_fn,
             clock_fn=self.clock,
             adopt_retry_delay_sec=0.0,
+            pacing_sec=pacing_sec,
+            jitter_ratio=jitter_ratio,
+            max_attempts_per_account=max_attempts_per_account,
         )
 
     def test_normalize_gpu_order_deduplicates_and_filters(self) -> None:
@@ -159,7 +170,8 @@ class ColabAcquireQueueTests(unittest.TestCase):
 
         q = self._make_queue(assign_fn=fake_assign)
         try:
-            q.start(gpu_order=['G4', 'A100'], allow_paid=True, prefer_warm=True)
+            # Explicit adopt_external opts into adopting unoccupied external runtimes while still skipping occupied ones
+            q.start(gpu_order=['G4', 'A100'], allow_paid=True, warm_policy='adopt_external')
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline and q.status()['running']:
                 time.sleep(0.02)
@@ -197,7 +209,7 @@ class ColabAcquireQueueTests(unittest.TestCase):
         q = self._make_queue()
         try:
             with mock.patch.object(self.registry, 'adopt_runtime', side_effect=slow_adopt):
-                q.start(gpu_order=['A100'], allow_paid=True, prefer_warm=True)
+                q.start(gpu_order=['A100'], allow_paid=True, warm_policy='adopt_external')
                 self.assertTrue(adopt_entered.wait(timeout=3.0))
                 q.stop()
                 allow_adopt_return.set()
@@ -331,12 +343,13 @@ class ColabAcquireQueueTests(unittest.TestCase):
             q.start(gpu_order=['T4'], account='account1', allow_paid=False)
 
     def test_stop_and_restart_isolates_stale_worker_and_releases_late_gpu(self) -> None:
+        self._accounts = ['token.account1.json', 'token.account2.json']
         first_entered = threading.Event()
         release_first = threading.Event()
         second_done = threading.Event()
 
         def fake_assign(account: str, accel: str, shape: str, **kwargs) -> dict:
-            if accel == 'G4':
+            if accel == 'G4' and account == 'token.account1.json':
                 first_entered.set()
                 release_first.wait(timeout=3.0)
                 return {'ok': True, 'account': account, 'endpoint': 'm-s-stale-g4', 'accelerator': 'G4'}
@@ -352,9 +365,11 @@ class ColabAcquireQueueTests(unittest.TestCase):
 
         q = self._make_queue(assign_fn=fake_assign)
         try:
-            q.start(gpu_order=['G4'], allow_paid=True, prefer_warm=False)
+            q.start(gpu_order=['G4'], account='account1', allow_paid=True, prefer_warm=False)
             self.assertTrue(first_entered.wait(timeout=3.0))
             q.stop()
+            # Restart across both accounts: account1 is still locked by stale worker so queue safely skips it
+            # without concurrent double-assign, succeeds on account2, and rolls back stale account1 GPU when it finishes!
             q.start(gpu_order=['T4'], allow_paid=False, prefer_warm=False)
             self.assertTrue(second_done.wait(timeout=3.0))
             deadline = time.monotonic() + 3.0
@@ -364,6 +379,7 @@ class ColabAcquireQueueTests(unittest.TestCase):
             time.sleep(0.15)
             st = q.status()
             self.assertEqual(st['state'], 'acquired')
+            self.assertEqual(st['acquired_runtime']['account'], 'token.account2.json')
             self.assertEqual(st['acquired_runtime']['endpoint'], 'm-s-fresh-t4')
             self.assertIn(('token.account1.json', 'm-s-stale-g4'), self._unassign_calls)
         finally:
@@ -447,6 +463,232 @@ class ColabAcquireQueueTests(unittest.TestCase):
         finally:
             q.shutdown(wait=True)
 
+    def test_managed_only_default_does_not_hijack_personal_browser_notebook(self) -> None:
+        # Unmanaged external personal L4 running in user's browser
+        self._live_runtimes = [{
+            'account': 'token.account1.json',
+            'endpoint': 'm-s-personal-l4',
+            'runtime_id': 'rid-personal',
+            'accelerator': 'L4',
+            'ccu_balance': 400.0,
+        }]
+        assign_calls: list[tuple[str, str]] = []
+
+        def fake_assign(account: str, accel: str, shape: str, **kwargs) -> dict:
+            assign_calls.append((account, accel))
+            return {'ok': False, 'code': 'unavailable'}
+
+        q = self._make_queue(assign_fn=fake_assign)
+        try:
+            # Default warm_policy='managed_only' must NOT silently adopt personal browser L4
+            q.start(gpu_order=['L4'], allow_paid=True, interval_sec=30)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and q.status()['attempt'] < 1:
+                time.sleep(0.02)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and q.status()['state'] == 'checking':
+                time.sleep(0.02)
+            st = q.stop()
+            self.assertEqual(assign_calls, [('token.account1.json', 'L4')])
+            self.assertEqual(self.registry.leases_snapshot(), [])
+            self.assertEqual(len(st['detected_external_runtimes']), 1)
+            self.assertEqual(st['detected_external_runtimes'][0]['endpoint'], 'm-s-personal-l4')
+        finally:
+            q.shutdown(wait=True)
+
+    def test_min_vram_gb_rejects_a100_40gb_and_rolls_back(self) -> None:
+        def fake_assign(account: str, accel: str, shape: str, **kwargs) -> dict:
+            return {'ok': True, 'account': account, 'endpoint': 'm-s-a100-40g', 'accelerator': 'A100'}
+
+        def fake_probe_40g(account: str, endpoint: str, accel: str, **kwargs) -> dict:
+            return {
+                'ok': True,
+                'accelerator': 'A100',
+                'gpu_name': 'NVIDIA A100-SXM4-40GB',
+                'vram_gb': 40,
+                'vram_verified': True,
+            }
+
+        q = self._make_queue(assign_fn=fake_assign, probe_fn=fake_probe_40g)
+        try:
+            q.start(gpu_order=['A100'], allow_paid=True, warm_policy='disabled', min_vram_gb=80, interval_sec=30)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and q.status()['attempt'] < 1:
+                time.sleep(0.02)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and q.status()['state'] == 'checking':
+                time.sleep(0.02)
+            st = q.stop()
+            self.assertNotEqual(st['state'], 'acquired')
+            self.assertIn(('token.account1.json', 'm-s-a100-40g'), self._unassign_calls)
+            self.assertTrue(any('40GB<80GB' in h['detail'] for h in st['history']))
+        finally:
+            q.shutdown(wait=True)
+
+    def test_rate_limit_cross_round_exponential_backoff_and_attempt_cap(self) -> None:
+        calls: list[int] = []
+
+        def fake_assign(account: str, accel: str, shape: str, **kwargs) -> dict:
+            calls.append(1)
+            return {'ok': False, 'code': 'rate_limited', 'error': 'HTTP 429'}
+
+        q = self._make_queue(assign_fn=fake_assign, max_attempts_per_account=2)
+        run_cfg = {
+            'gpu_order': ['T4'],
+            'account': '',
+            'shape': 'HIGH_RAM',
+            'interval_sec': 30,
+            'max_minutes': 30,
+            'allow_paid': False,
+            'prefer_warm': False,
+            'warm_policy': 'disabled',
+            'auto_unassign': True,
+            'min_vram_gb': 0,
+            'sliding_idle_minutes': 30.0,
+            'hard_ttl_minutes': 120.0,
+            'label': '',
+            'expires_at': self.clock.now + 1800.0,
+            'rate_limit_strikes': {},
+            'backoff_until': {},
+            'disqualified_accounts': set(),
+            'attempts_by_account': {},
+            'timed_out_pre_eps': {},
+        }
+        ev = threading.Event()
+        with q._lock:
+            q._generation = 1
+            q._active_cancel = ev
+            q._state['running'] = True
+        # Round 1: hits 429 -> enters 5-minute (300s) backoff
+        done1 = q._run_one_cycle(1, ev, run_cfg)
+        self.assertFalse(done1)
+        self.assertEqual(len(calls), 1)
+        # Round 2 at +60s: still in 300s backoff -> MUST NOT call assign again
+        self.clock.now += 60.0
+        done2 = q._run_one_cycle(1, ev, run_cfg)
+        self.assertFalse(done2)
+        self.assertEqual(len(calls), 1)
+        # Round 3 at +305s: backoff expired -> calls assign #2 (hits cap=2), next round disqualifies & stops
+        self.clock.now += 250.0
+        q._run_one_cycle(1, ev, run_cfg)
+        self.assertEqual(len(calls), 2)
+        self.clock.now += 950.0
+        done4 = q._run_one_cycle(1, ev, run_cfg)
+        self.assertTrue(done4)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(q.status()['state'], 'stopped')
+
+    def test_delayed_timeout_orphan_detected_on_next_round_stops_double_assign(self) -> None:
+        calls: list[int] = []
+
+        def fake_assign(account: str, accel: str, shape: str, **kwargs) -> dict:
+            calls.append(1)
+            return {'ok': False, 'code': 'timeout', 'error': 'timed out'}
+
+        q = self._make_queue(assign_fn=fake_assign)
+        run_cfg = {
+            'gpu_order': ['G4'],
+            'account': '',
+            'shape': 'HIGH_RAM',
+            'interval_sec': 30,
+            'max_minutes': 30,
+            'allow_paid': True,
+            'prefer_warm': False,
+            'warm_policy': 'disabled',
+            'auto_unassign': True,
+            'min_vram_gb': 0,
+            'sliding_idle_minutes': 30.0,
+            'hard_ttl_minutes': 120.0,
+            'label': '',
+            'expires_at': self.clock.now + 1800.0,
+            'rate_limit_strikes': {},
+            'backoff_until': {},
+            'disqualified_accounts': set(),
+            'attempts_by_account': {},
+            'timed_out_pre_eps': {},
+        }
+        ev = threading.Event()
+        with q._lock:
+            q._generation = 1
+            q._active_cancel = ev
+            q._state['running'] = True
+        # Round 1: times out, immediate rescan finds nothing yet
+        self.assertFalse(q._run_one_cycle(1, ev, run_cfg))
+        self.assertEqual(len(calls), 1)
+        # Delayed paid G4 shows up before round 2
+        self._live_runtimes = [{
+            'account': 'token.account1.json',
+            'endpoint': 'm-s-late-orphan-g4',
+            'runtime_id': 'rid-orphan',
+            'accelerator': 'G4',
+            'ccu_balance': 800.0,
+        }]
+        self.clock.now += 45.0
+        # Round 2: detects delayed orphan, disqualifies account, does NOT call assign again!
+        done2 = q._run_one_cycle(1, ev, run_cfg)
+        self.assertTrue(done2)
+        self.assertEqual(len(calls), 1)
+        st = q.status()
+        self.assertEqual(len(st['orphan_warnings']), 1)
+        self.assertEqual(st['orphan_warnings'][0]['endpoint'], 'm-s-late-orphan-g4')
+
+    def test_tick_leases_respects_kernel_busy_and_v1_traffic_and_18m_kernel_keepalive(self) -> None:
+        self._live_runtimes = [{
+            'account': 'token.account1.json',
+            'endpoint': 'm-s-browser-l4',
+            'runtime_id': 'rid-l4',
+            'accelerator': 'L4',
+            'ccu_balance': 400.0,
+        }]
+        ka_payloads: list[dict] = []
+        kernel_state = {'busy': True, 'last_activity': None}
+
+        def kernel_runner(mode: str, payload: dict) -> dict:
+            if mode == 'unassign':
+                self._unassign_calls.append((str(payload.get('account') or ''), str(payload.get('endpoint') or '')))
+                return {'ok': True, 'released': True}
+            if mode == 'keepalive':
+                ka_payloads.append(dict(payload))
+                out = {'ok': True, 'kernel_busy': kernel_state['busy']}
+                if kernel_state['last_activity'] is not None:
+                    out['kernel_last_activity'] = kernel_state['last_activity']
+                return out
+            return {
+                'ok': True,
+                'accounts_scanned': list(self._accounts),
+                'runtimes': [dict(x) for x in self._live_runtimes],
+                'errors': [],
+            }
+
+        reg = ColabRuntimeRegistry(self.config, root=self.root, runner_fn=kernel_runner, clock_fn=self.clock)
+        reg.adopt_runtime(account='account1', endpoint='m-s-browser-l4', idle_release_sec=600, hard_ttl_minutes=120)
+        # Advance past 600s idle threshold, but remote Jupyter kernel is busy running a user cell -> MUST NOT unassign!
+        self.clock.now += 650.0
+        acts = reg.tick_leases(active_task_endpoints=set(), min_tick_interval_sec=0)
+        self.assertEqual(self._unassign_calls, [])
+        self.assertTrue(any(a['action'] == 'idle_deferred_kernel_active' for a in acts))
+
+        # Now kernel becomes idle, advance 700s, BUT /v1 model inference happened 100s ago -> MUST NOT unassign!
+        kernel_state['busy'] = False
+        self.clock.now += 700.0
+        acts2 = reg.tick_leases(
+            active_task_endpoints=set(),
+            service_last_used_by_endpoint={'m-s-browser-l4': self.clock.now - 100.0},
+            min_tick_interval_sec=0,
+        )
+        self.assertEqual(self._unassign_calls, [])
+        # Also verify 18-minute (1080s) kernel keepalive flag fired since > 1350s elapsed since adopt
+        self.assertTrue(any(p.get('exec_kernel') is True for p in ka_payloads))
+        self.assertTrue(any(a['action'] == 'keepalive_reserved' for a in acts2))
+
+        # Advance another 700s with no /v1 traffic and idle kernel -> now safely unassigns on idle_timeout
+        self.clock.now += 700.0
+        acts3 = reg.tick_leases(active_task_endpoints=set(), min_tick_interval_sec=0)
+        self.assertEqual(len(self._unassign_calls), 1)
+        self.assertTrue(any(a['action'] == 'auto_unassign_idle_timeout' for a in acts3))
+        # Shared per-account lock returns identical lock instance for same normalized account
+        self.assertIs(reg.account_assign_lock('account1'), reg.account_assign_lock('token.account1.json'))
+
 
 class DesktopShortcutTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -463,6 +705,27 @@ class DesktopShortcutTests(unittest.TestCase):
         self.assertIn('desktop.main(["up"])', content)
         self.assertIn('AETHERHUB_HOME', content)
         self.assertIn('launcher.log', content)
+        self.assertIn('MessageBoxW', content)
+
+    def test_uvx_transient_install_refuses_ephemeral_shortcut(self) -> None:
+        with mock.patch('compute.update_check.detect_install_mode', return_value='uvx'):
+            st = desktop_shortcut.shortcut_status(self.root, code_root=self.root)
+            self.assertFalse(st['can_create'])
+            self.assertIn('uvx', st['blocked_reason'])
+            with self.assertRaises(Attention):
+                desktop_shortcut.create_shortcuts(self.root, code_root=self.root)
+
+    def test_windows_icon_fallback_without_pillow_and_linux_escaping(self) -> None:
+        # Missing Pillow must not crash icon helper
+        with mock.patch('desktop.ensure_app_icon', side_effect=ImportError('No module named PIL')):
+            ico = desktop_shortcut._resolve_windows_icon_optional(self.root, code_root=self.root)
+            self.assertIsNone(ico)
+        # Freedesktop Exec= argument escaping handles $, ", `, \, and %
+        escaped = desktop_shortcut._escape_desktop_exec_arg('/tmp/a$b"c%d\\e')
+        self.assertIn('\\$', escaped)
+        self.assertIn('\\"', escaped)
+        self.assertIn('%%', escaped)
+        self.assertIn('\\\\', escaped)
 
     def test_shortcut_status_and_remove_with_mocked_targets(self) -> None:
         desk = self.root / 'Desktop' / 'AetherHub.lnk'
@@ -515,6 +778,8 @@ class ColabQueueAndShortcutRoutesTests(AioHTTPTestCase):
     async def get_application(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
+        self._env_patch = mock.patch.dict('os.environ', {'AETHERHUB_PAUSE_STATUS_PROBES': '1'}, clear=False)
+        self._env_patch.start()
         config = {
             'host': '127.0.0.1',
             'port': 18090,
@@ -525,6 +790,7 @@ class ColabQueueAndShortcutRoutesTests(AioHTTPTestCase):
 
     async def tearDownAsync(self) -> None:
         await super().tearDownAsync()
+        self._env_patch.stop()
         self._tmp.cleanup()
 
     async def test_queue_endpoints_and_literal_bool_paid_guard(self) -> None:

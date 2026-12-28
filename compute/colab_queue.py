@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import random
 import subprocess
 import threading
 import time
@@ -46,8 +47,8 @@ MIN_INTERVAL_SEC = 30
 MAX_INTERVAL_SEC = 600
 DEFAULT_INTERVAL_SEC = 45
 MIN_DURATION_MINUTES = 5
-MAX_DURATION_MINUTES = 240
-DEFAULT_DURATION_MINUTES = 60
+MAX_DURATION_MINUTES = 120
+DEFAULT_DURATION_MINUTES = 30
 
 DEFAULT_SLIDING_IDLE_MINUTES = 30.0
 DEFAULT_HARD_TTL_MINUTES = 120.0
@@ -55,6 +56,12 @@ DEFAULT_ASSIGN_TIMEOUT_SEC = 60.0
 DEFAULT_PROBE_TIMEOUT_SEC = 30.0
 ADOPT_CONFIRM_RETRIES = 3
 ADOPT_RETRY_DELAY_SEC = 1.0
+DEFAULT_MAX_ATTEMPTS_PER_ACCOUNT = 30
+DEFAULT_INTRA_ACCOUNT_PACING_SEC = 3.0
+DEFAULT_JITTER_RATIO = 0.15
+RATE_LIMIT_BACKOFF_SCHEDULE: tuple[float, ...] = (300.0, 900.0)
+VALID_WARM_POLICIES = frozenset({'managed_only', 'adopt_external', 'disabled'})
+REUSABLE_WARM_OWNERS = frozenset({'', 'aetherhub-colab-queue', 'aetherhub-warm-pool'})
 
 SUPPORTED_QUEUE_GPUS: tuple[str, ...] = ('G4', 'H100', 'A100', 'L4', 'T4', 'V5E1', 'V6E1')
 TPU_ACCELS = frozenset({'V5E1', 'V6E1'})
@@ -321,6 +328,26 @@ def _is_runtime_occupied(rt: dict[str, Any]) -> bool:
     return False
 
 
+def _is_reusable_managed_warm(rt: dict[str, Any]) -> bool:
+    """Return True only if a runtime is an idle AetherHub-owned warm lease (not a personal browser notebook or busy service)."""
+    if rt.get('managed_by_aetherhub') or rt.get('service_id'):
+        return False
+    lease = rt.get('lease') if isinstance(rt.get('lease'), dict) else None
+    if not rt.get('adopted') or not lease:
+        return False
+    owner = str(lease.get('owner_project') or '').strip()
+    return owner in REUSABLE_WARM_OWNERS
+
+
+def _normalize_warm_policy(warm_policy: Any, prefer_warm: bool) -> str:
+    if warm_policy is None or str(warm_policy).strip() == '':
+        return 'managed_only' if prefer_warm else 'disabled'
+    val = str(warm_policy).strip().lower()
+    if val not in VALID_WARM_POLICIES:
+        raise Attention(f'无效的 warm_policy：{val}（仅支持 managed_only / adopt_external / disabled）。')
+    return val
+
+
 def _infer_accel_from_gpu_name(gpu_name: str) -> str:
     upper = str(gpu_name or '').upper()
     if 'RTX PRO 6000' in upper or 'BLACKWELL' in upper:
@@ -352,6 +379,9 @@ class ColabAcquireQueue:
         probe_fn: Callable[..., dict[str, Any]] | None = None,
         clock_fn: Callable[[], float] | None = None,
         adopt_retry_delay_sec: float = ADOPT_RETRY_DELAY_SEC,
+        pacing_sec: float = DEFAULT_INTRA_ACCOUNT_PACING_SEC,
+        jitter_ratio: float = DEFAULT_JITTER_RATIO,
+        max_attempts_per_account: int = DEFAULT_MAX_ATTEMPTS_PER_ACCOUNT,
     ):
         self.config = config
         self.root = Path(root or config.get('workbench_root') or ROOT).resolve()
@@ -361,6 +391,9 @@ class ColabAcquireQueue:
         self._probe_fn = probe_fn
         self._clock = clock_fn or time.time
         self._adopt_retry_delay_sec = max(0.0, float(adopt_retry_delay_sec))
+        self._pacing_sec = max(0.0, float(pacing_sec))
+        self._jitter_ratio = max(0.0, min(0.5, float(jitter_ratio)))
+        self._max_attempts_per_account = max(1, int(max_attempts_per_account))
         self._lock = threading.RLock()
         self._generation: int = 0
         self._active_cancel: threading.Event | None = None
@@ -379,6 +412,9 @@ class ColabAcquireQueue:
             'max_minutes': DEFAULT_DURATION_MINUTES,
             'allow_paid': False,
             'prefer_warm': True,
+            'warm_policy': 'managed_only',
+            'auto_unassign': True,
+            'min_vram_gb': 0,
             'sliding_idle_minutes': DEFAULT_SLIDING_IDLE_MINUTES,
             'hard_ttl_minutes': DEFAULT_HARD_TTL_MINUTES,
             'attempt': 0,
@@ -389,6 +425,8 @@ class ColabAcquireQueue:
             'last_message': '',
             'last_error': '',
             'acquired_runtime': None,
+            'detected_external_runtimes': [],
+            'orphan_warnings': [],
             'history': [],
         }
 
@@ -398,6 +436,12 @@ class ColabAcquireQueue:
             snap = dict(self._state)
             snap['gpu_order'] = list(self._state.get('gpu_order') or [])
             snap['history'] = [dict(x) for x in (self._state.get('history') or [])]
+            snap['detected_external_runtimes'] = [
+                dict(x) for x in (self._state.get('detected_external_runtimes') or [])
+            ]
+            snap['orphan_warnings'] = [
+                dict(x) for x in (self._state.get('orphan_warnings') or [])
+            ]
             if isinstance(self._state.get('acquired_runtime'), dict):
                 snap['acquired_runtime'] = dict(self._state['acquired_runtime'])
             nxt = snap.get('next_attempt_at')
@@ -411,6 +455,7 @@ class ColabAcquireQueue:
             else:
                 snap['remaining_queue_sec'] = None
             snap['min_interval_sec'] = MIN_INTERVAL_SEC
+            snap['max_duration_minutes'] = MAX_DURATION_MINUTES
             snap['supported_gpus'] = list(SUPPORTED_QUEUE_GPUS)
             return snap
 
@@ -596,6 +641,9 @@ class ColabAcquireQueue:
         max_minutes: int = DEFAULT_DURATION_MINUTES,
         allow_paid: Any = False,
         prefer_warm: bool = True,
+        warm_policy: Any = None,
+        auto_unassign: Any = True,
+        min_vram_gb: Any = 0,
         sliding_idle_minutes: float = DEFAULT_SLIDING_IDLE_MINUTES,
         hard_ttl_minutes: float = DEFAULT_HARD_TTL_MINUTES,
         label: str = '',
@@ -604,6 +652,8 @@ class ColabAcquireQueue:
             raise Attention('Colab 运行时管理器未初始化，无法启动抢卡队列。')
         if not isinstance(allow_paid, bool):
             raise Attention('参数 allow_paid 必须为布尔值（true/false）。')
+        if not isinstance(auto_unassign, bool):
+            raise Attention('参数 auto_unassign 必须为布尔值（true/false）。')
         settings = compute_colab.colab_settings(self.config)
         disabled = set(settings.get('disabled_accounts') or [])
         clean_gpus = normalize_gpu_order(gpu_order, fallback=settings.get('gpu_order'))
@@ -624,6 +674,8 @@ class ColabAcquireQueue:
         clean_max_min = _clamp_int(max_minutes, DEFAULT_DURATION_MINUTES, MIN_DURATION_MINUTES, MAX_DURATION_MINUTES)
         clean_idle_min = _clamp_float(sliding_idle_minutes, DEFAULT_SLIDING_IDLE_MINUTES, 5.0, 240.0)
         clean_hard_min = _clamp_float(hard_ttl_minutes, DEFAULT_HARD_TTL_MINUTES, 15.0, 480.0)
+        clean_warm_policy = _normalize_warm_policy(warm_policy, bool(prefer_warm))
+        clean_min_vram = _clamp_int(min_vram_gb, 0, 0, 256)
 
         now = float(self._clock())
         with self._lock:
@@ -640,11 +692,19 @@ class ColabAcquireQueue:
                 'interval_sec': clean_interval,
                 'max_minutes': clean_max_min,
                 'allow_paid': allow_paid,
-                'prefer_warm': bool(prefer_warm),
+                'prefer_warm': clean_warm_policy != 'disabled',
+                'warm_policy': clean_warm_policy,
+                'auto_unassign': auto_unassign,
+                'min_vram_gb': clean_min_vram,
                 'sliding_idle_minutes': round(clean_idle_min, 1),
                 'hard_ttl_minutes': round(clean_hard_min, 1),
                 'label': str(label or '').strip()[:80],
                 'expires_at': round(now + clean_max_min * 60.0, 2),
+                'rate_limit_strikes': {},
+                'backoff_until': {},
+                'disqualified_accounts': set(),
+                'attempts_by_account': {},
+                'timed_out_pre_eps': {},
             }
             self._state = {
                 'running': True,
@@ -655,7 +715,10 @@ class ColabAcquireQueue:
                 'interval_sec': clean_interval,
                 'max_minutes': clean_max_min,
                 'allow_paid': allow_paid,
-                'prefer_warm': bool(prefer_warm),
+                'prefer_warm': clean_warm_policy != 'disabled',
+                'warm_policy': clean_warm_policy,
+                'auto_unassign': auto_unassign,
+                'min_vram_gb': clean_min_vram,
                 'sliding_idle_minutes': round(clean_idle_min, 1),
                 'hard_ttl_minutes': round(clean_hard_min, 1),
                 'label': run_cfg['label'],
@@ -667,6 +730,8 @@ class ColabAcquireQueue:
                 'last_message': f"已启动安全排队（目标：{' → '.join(clean_gpus)}，间隔 {clean_interval}s）",
                 'last_error': '',
                 'acquired_runtime': None,
+                'detected_external_runtimes': [],
+                'orphan_warnings': [],
                 'history': [],
             }
             worker = threading.Thread(
@@ -753,6 +818,7 @@ class ColabAcquireQueue:
         label: str,
         cancel_event: threading.Event,
         rescan_before_retry: bool = True,
+        auto_unassign: bool = True,
     ) -> tuple[dict[str, Any] | None, str]:
         """Adopt runtime into a confirmed Warm Lease with bounded retries; returns (result, error)."""
         if self.registry is None:
@@ -774,7 +840,7 @@ class ColabAcquireQueue:
                     owner_project='aetherhub-colab-queue',
                     sliding_idle_minutes=sliding_idle_minutes,
                     hard_ttl_minutes=hard_ttl_minutes,
-                    auto_unassign=True,
+                    auto_unassign=bool(auto_unassign),
                 )
                 if isinstance(res, dict) and isinstance(res.get('lease'), dict) and res['lease'].get('endpoint'):
                     return res, ''
@@ -819,8 +885,9 @@ class ColabAcquireQueue:
         reported_accel: str,
         allowed_gpus: list[str],
         expires_at: float,
+        min_vram_gb: int = 0,
     ) -> tuple[bool, dict[str, Any], str]:
-        """Probe actual GPU/VRAM via nvidia-smi and ensure delivered accelerator is in allowed_gpus."""
+        """Probe actual GPU/VRAM via nvidia-smi and ensure delivered accelerator & VRAM meet requirements."""
         rem = self._remaining_budget(expires_at) if expires_at > 0 else DEFAULT_PROBE_TIMEOUT_SEC
         hw = self._invoke_probe(
             account,
@@ -843,6 +910,11 @@ class ColabAcquireQueue:
             )
         vram_gb = hw.get('vram_gb')
         vram_gb_val = int(vram_gb) if isinstance(vram_gb, (int, float)) and vram_gb > 0 else None
+        if min_vram_gb > 0 and verified_accel not in TPU_ACCELS:
+            if vram_gb_val is None or vram_gb_val < int(min_vram_gb):
+                return False, {'accelerator': verified_accel, 'gpu_name': gpu_name, 'vram_gb': vram_gb_val}, (
+                    f'vram_below_minimum:{vram_gb_val or 0}GB<{int(min_vram_gb)}GB'
+                )
         return True, {
             'accelerator': verified_accel,
             'gpu_name': gpu_name,
@@ -868,6 +940,8 @@ class ColabAcquireQueue:
         label: str,
         expires_at: float,
         round_notes: list[str],
+        auto_unassign: bool = True,
+        min_vram_gb: int = 0,
     ) -> str:
         """Verify hardware, adopt Warm Lease, or roll back a newly assigned runtime.
 
@@ -914,6 +988,7 @@ class ColabAcquireQueue:
             reported_accel=reported_accel,
             allowed_gpus=gpu_order,
             expires_at=expires_at,
+            min_vram_gb=min_vram_gb,
         )
         if not hw_ok:
             rolled_back, rb_err = self._rollback_unassign(acc, ep, reason='hardware_verify_failed')
@@ -961,6 +1036,7 @@ class ColabAcquireQueue:
             label=label,
             cancel_event=cancel_event,
             rescan_before_retry=True,
+            auto_unassign=auto_unassign,
         )
         if not adopted:
             rolled_back, rb_err = self._rollback_unassign(acc, ep, reason='adopt_failed_rollback')
@@ -1043,11 +1119,18 @@ class ColabAcquireQueue:
         target_account = str(run_cfg.get('account') or '')
         shape = str(run_cfg.get('shape') or 'HIGH_RAM')
         allow_paid = bool(run_cfg.get('allow_paid'))
-        prefer_warm = bool(run_cfg.get('prefer_warm', True))
+        warm_policy = str(run_cfg.get('warm_policy') or ('managed_only' if run_cfg.get('prefer_warm', True) else 'disabled'))
+        auto_unassign = bool(run_cfg.get('auto_unassign', True))
+        min_vram_gb = int(run_cfg.get('min_vram_gb') or 0)
         sliding_idle = float(run_cfg.get('sliding_idle_minutes') or DEFAULT_SLIDING_IDLE_MINUTES)
         hard_ttl = float(run_cfg.get('hard_ttl_minutes') or DEFAULT_HARD_TTL_MINUTES)
         label = str(run_cfg.get('label') or '')
         expires_at = float(run_cfg.get('expires_at') or 0.0)
+        rate_limit_strikes: dict[str, int] = run_cfg.setdefault('rate_limit_strikes', {})
+        backoff_until: dict[str, float] = run_cfg.setdefault('backoff_until', {})
+        disqualified_accounts: set[str] = run_cfg.setdefault('disqualified_accounts', set())
+        attempts_by_account: dict[str, int] = run_cfg.setdefault('attempts_by_account', {})
+        timed_out_pre_eps: dict[str, set[str]] = run_cfg.setdefault('timed_out_pre_eps', {})
 
         with self._lock:
             if not self._is_active_run_locked(gen, cancel_event):
@@ -1131,8 +1214,81 @@ class ColabAcquireQueue:
             if acc and isinstance(rt.get('ccu_balance'), (int, float)):
                 balance_by_acc[acc] = float(rt['ccu_balance'])
 
-        # 1) Warm reuse check first (strictly excluding occupied/managed/leased runtimes)
-        if prefer_warm:
+        # 0) Cross-round delayed timeout orphan detection: if a previously timed-out account
+        #    now shows a brand-new unmanaged paid runtime, do NOT double-assign on that account!
+        for prev_acc, old_eps in list(timed_out_pre_eps.items()):
+            if prev_acc not in candidate_accounts:
+                continue
+            late_orphans = [
+                rt for rt in live_runtimes
+                if str(rt.get('account') or '') == prev_acc
+                and str(rt.get('endpoint') or '').strip()
+                and str(rt.get('endpoint') or '').strip() not in old_eps
+                and not _is_runtime_occupied(rt)
+                and _is_paid_colab_accelerator(str(rt.get('accelerator') or '').upper())
+            ]
+            if late_orphans:
+                disqualified_accounts.add(prev_acc)
+                timed_out_pre_eps.pop(prev_acc, None)
+                now_o = float(self._clock())
+                with self._lock:
+                    if self._is_active_run_locked(gen, cancel_event):
+                        warnings_list = list(self._state.get('orphan_warnings') or [])
+                        for ort in late_orphans:
+                            o_ep = str(ort.get('endpoint') or '').strip()
+                            o_acc_lbl = _account_label(prev_acc)
+                            o_accel = str(ort.get('accelerator') or 'GPU').upper()
+                            warnings_list.append({
+                                'ts': round(now_o, 2),
+                                'account': prev_acc,
+                                'account_label': o_acc_lbl,
+                                'endpoint': o_ep,
+                                'accelerator': o_accel,
+                                'detail': f'上轮超时后延迟冒出未托管付费卡 {o_accel} ({o_ep})，已暂停该账号防重复开卡，请核查接管或释放！',
+                            })
+                            self._append_history_locked({
+                                'ts': round(now_o, 2),
+                                'attempt': attempt_no,
+                                'account': o_acc_lbl,
+                                'accelerator': o_accel,
+                                'status': 'orphan_runtime_detected',
+                                'detail': f'检测到超时后延迟生效的未托管付费卡 {o_accel} ({o_ep})，已暂停该账号。',
+                            })
+                        self._state['orphan_warnings'] = warnings_list[-10:]
+                self.broadcast('state')
+            else:
+                timed_out_pre_eps.pop(prev_acc, None)
+
+        # Surface unmanaged external browser runtimes matching gpu_order so the UI can prompt
+        # one-click adopt instead of silently hijacking personal notebooks.
+        detected_external: list[dict[str, Any]] = []
+        for rt in live_runtimes:
+            rt_acc = str(rt.get('account') or '')
+            rt_accel = str(rt.get('accelerator') or '').upper()
+            rt_ep = str(rt.get('endpoint') or '').strip()
+            if (
+                rt_ep
+                and rt_acc in candidate_accounts
+                and rt_accel in gpu_order
+                and not _is_runtime_occupied(rt)
+            ):
+                detected_external.append({
+                    'account': rt_acc,
+                    'account_label': _account_label(rt_acc),
+                    'endpoint': rt_ep,
+                    'accelerator': rt_accel,
+                    'estimated_ccu_per_hour': rt.get('estimated_ccu_per_hour', ESTIMATED_CCU_PER_HOUR.get(rt_accel, 2.0)),
+                    'ccu_balance': rt.get('ccu_balance'),
+                })
+        with self._lock:
+            if self._is_active_run_locked(gen, cancel_event):
+                self._state['detected_external_runtimes'] = detected_external
+
+        # 1) Warm reuse check first (3-tier ownership policy):
+        #    - managed_only (default): ONLY reuse idle AetherHub-owned warm leases; never hijack personal browser notebooks.
+        #    - adopt_external (opt-in): also explicitly adopt unoccupied external browser runtimes.
+        #    - disabled: skip warm reuse and assign fresh.
+        if warm_policy in {'managed_only', 'adopt_external'}:
             for wanted_gpu in gpu_order:
                 for rt in live_runtimes:
                     if cancel_event.is_set():
@@ -1147,8 +1303,14 @@ class ColabAcquireQueue:
                         continue
                     if rt_acc not in candidate_accounts:
                         continue
-                    if _is_runtime_occupied(rt):
-                        continue
+                    is_managed_warm = _is_reusable_managed_warm(rt)
+                    is_unoccupied_external = not _is_runtime_occupied(rt)
+                    if warm_policy == 'managed_only':
+                        if not is_managed_warm:
+                            continue
+                    else:
+                        if not (is_managed_warm or is_unoccupied_external):
+                            continue
                     if _is_paid_colab_accelerator(rt_accel) and not allow_paid:
                         continue
 
@@ -1158,6 +1320,7 @@ class ColabAcquireQueue:
                         reported_accel=rt_accel,
                         allowed_gpus=gpu_order,
                         expires_at=expires_at,
+                        min_vram_gb=min_vram_gb,
                     )
                     now = float(self._clock())
                     if not hw_ok:
@@ -1184,6 +1347,7 @@ class ColabAcquireQueue:
                         label=label,
                         cancel_event=cancel_event,
                         rescan_before_retry=False,
+                        auto_unassign=auto_unassign,
                     )
                     now = float(self._clock())
                     if not adopted:
@@ -1217,8 +1381,9 @@ class ColabAcquireQueue:
                     }
                     with self._lock:
                         if not self._is_active_run_locked(gen, cancel_event):
-                            # Undo only the local lease we just persisted; never unassign pre-existing runtime
-                            self._revert_queue_lease_only(rt_ep)
+                            # Undo only newly persisted lease for external runtimes; never unassign pre-existing runtime
+                            if not is_managed_warm:
+                                self._revert_queue_lease_only(rt_ep)
                             return True
                         self._append_history_locked({
                             'ts': round(now, 2),
@@ -1243,6 +1408,7 @@ class ColabAcquireQueue:
         all_cooling_down = True
         blocked_accounts_this_round: set[str] = set()
         cooldown_noted: set[str] = set()
+        used_accounts_this_round: set[str] = set()
 
         for wanted_gpu in gpu_order:
             if cancel_event.is_set():
@@ -1254,12 +1420,29 @@ class ColabAcquireQueue:
             for acc in candidate_accounts:
                 if cancel_event.is_set():
                     return True
-                if acc in blocked_accounts_this_round:
+                if acc in blocked_accounts_this_round or acc in disqualified_accounts:
                     continue
+                now_chk = float(self._clock())
                 rem_budget = self._remaining_budget(expires_at) if expires_at > 0 else DEFAULT_ASSIGN_TIMEOUT_SEC
                 if expires_at > 0 and rem_budget <= 0:
                     self._mark_timeout_if_active(gen, cancel_event)
                     return True
+
+                # Cross-round 429 exponential backoff check
+                bo_until = float(backoff_until.get(acc, 0.0) or 0.0)
+                if bo_until > now_chk:
+                    rem_bo = int(round(bo_until - now_chk))
+                    if acc not in cooldown_noted:
+                        round_notes.append(f'{_account_label(acc)}: 429 限流退避中({rem_bo}s)')
+                        cooldown_noted.add(acc)
+                    blocked_accounts_this_round.add(acc)
+                    continue
+
+                # Per-account total assign budget cap for this queue session
+                if int(attempts_by_account.get(acc, 0)) >= self._max_attempts_per_account:
+                    disqualified_accounts.add(acc)
+                    round_notes.append(f'{_account_label(acc)}: 已达防风控请求上限({self._max_attempts_per_account})')
+                    continue
 
                 # Re-check churn cooldown before EVERY assignment (including right after rollback)
                 churn = self.registry.account_churn_status(acc)
@@ -1277,7 +1460,17 @@ class ColabAcquireQueue:
                     round_notes.append(f'{_account_label(acc)}/{wanted_gpu}: 余额 {acc_bal:.2f} < 底线 {ccu_floor:.2f}')
                     continue
 
+                # Intra-round pacing between sequential assigns on the same account
+                if acc in used_accounts_this_round and self._pacing_sec > 0:
+                    if cancel_event.wait(timeout=min(self._pacing_sec, max(0.0, rem_budget))):
+                        return True
+                    if expires_at > 0 and self._remaining_budget(expires_at) <= 0:
+                        self._mark_timeout_if_active(gen, cancel_event)
+                        return True
+
                 any_eligible_attempt = True
+                used_accounts_this_round.add(acc)
+                attempts_by_account[acc] = int(attempts_by_account.get(acc, 0)) + 1
                 with self._lock:
                     if not self._is_active_run_locked(gen, cancel_event):
                         return True
@@ -1285,15 +1478,28 @@ class ColabAcquireQueue:
                 self.broadcast('state')
 
                 pre_eps = set(pre_endpoints_by_acc.get(acc) or set())
-                call_timeout = min(DEFAULT_ASSIGN_TIMEOUT_SEC, max(5.0, rem_budget))
-                res = self._invoke_assign(
-                    acc,
-                    wanted_gpu,
-                    shape,
-                    ccu_floor=ccu_floor,
-                    is_paid=is_paid,
-                    timeout_sec=call_timeout,
-                )
+                call_timeout = min(DEFAULT_ASSIGN_TIMEOUT_SEC, max(5.0, self._remaining_budget(expires_at) if expires_at > 0 else DEFAULT_ASSIGN_TIMEOUT_SEC))
+                assign_lock_fn = getattr(self.registry, 'account_assign_lock', None)
+                lock_obj = assign_lock_fn(acc) if callable(assign_lock_fn) else None
+                acquired_lock = False
+                if lock_obj is not None:
+                    acquired_lock = lock_obj.acquire(blocking=False)
+                    if not acquired_lock:
+                        round_notes.append(f'{_account_label(acc)}: 账号正执行其他分配，本轮跳过防撞锁')
+                        blocked_accounts_this_round.add(acc)
+                        continue
+                try:
+                    res = self._invoke_assign(
+                        acc,
+                        wanted_gpu,
+                        shape,
+                        ccu_floor=ccu_floor,
+                        is_paid=is_paid,
+                        timeout_sec=call_timeout,
+                    )
+                finally:
+                    if acquired_lock and lock_obj is not None:
+                        lock_obj.release()
                 now = float(self._clock())
 
                 if isinstance(res, dict) and res.get('ok') and res.get('endpoint'):
@@ -1320,6 +1526,8 @@ class ColabAcquireQueue:
                         label=label,
                         expires_at=expires_at,
                         round_notes=round_notes,
+                        auto_unassign=auto_unassign,
+                        min_vram_gb=min_vram_gb,
                     )
                     if outcome == 'done':
                         return True
@@ -1346,6 +1554,7 @@ class ColabAcquireQueue:
                         ]
                     except Exception as rec_exc:
                         new_rts = []
+                        timed_out_pre_eps[acc] = set(pre_eps)
                         blocked_accounts_this_round.add(acc)
                         round_notes.append(f'{_account_label(acc)}/{wanted_gpu}: timeout_unreconciled')
                         with self._lock:
@@ -1385,13 +1594,28 @@ class ColabAcquireQueue:
                             label=label,
                             expires_at=expires_at,
                             round_notes=round_notes,
+                            auto_unassign=auto_unassign,
+                            min_vram_gb=min_vram_gb,
                         )
                         if outcome == 'done':
                             return True
                         blocked_accounts_this_round.add(acc)
                         continue
-                    # Even if no runtime showed up immediately, stop allocating on this account this cycle
+                    # Even if no runtime showed up immediately, remember pre_eps to catch delayed allocations next round
+                    timed_out_pre_eps[acc] = set(pre_eps)
                     blocked_accounts_this_round.add(acc)
+
+                # Cross-round exponential backoff on rate_limited (429)
+                if code == 'rate_limited':
+                    strikes = int(rate_limit_strikes.get(acc, 0)) + 1
+                    rate_limit_strikes[acc] = strikes
+                    if strikes <= len(RATE_LIMIT_BACKOFF_SCHEDULE):
+                        bo_sec = RATE_LIMIT_BACKOFF_SCHEDULE[strikes - 1]
+                        backoff_until[acc] = now + bo_sec
+                        err_txt = f'触发限流（第 {strikes} 次），该账号进入 {int(bo_sec // 60)} 分钟退避保护。'
+                    else:
+                        disqualified_accounts.add(acc)
+                        err_txt = f'连续 {strikes} 次触发限流，已将该账号移出本次队列以防风控。'
 
                 round_notes.append(f'{_account_label(acc)}/{wanted_gpu}: {code}')
                 with self._lock:
@@ -1415,10 +1639,24 @@ class ColabAcquireQueue:
                         return True
                 if code in {'too_many_assignments', 'auth_error', 'rate_limited', 'ccu_below_floor', 'ccu_balance_unknown'}:
                     blocked_accounts_this_round.add(acc)
+                if code == 'auth_error':
+                    disqualified_accounts.add(acc)
+
+        # If every candidate account has been disqualified (rate-limit cap / attempt budget / orphan / auth), stop cleanly
+        if all(acc in disqualified_accounts for acc in candidate_accounts):
+            summary = '；'.join(round_notes[:4]) or '所有候选账号已达安全保护上限或存在异常'
+            with self._lock:
+                if self._is_active_run_locked(gen, cancel_event):
+                    self._finish_locked(
+                        state='stopped',
+                        message=f'安全保护已自动停止队列：{summary}',
+                    )
+                    self.broadcast('state')
+            return True
 
         summary = '；'.join(round_notes[:4]) or '暂无可用空闲卡'
         if all_cooling_down and not any_eligible_attempt:
-            summary = f'全部候选账号处于防抖冷却中（{summary}），等待下一轮复查。'
+            summary = f'全部候选账号处于防抖/退避冷却中（{summary}），等待下一轮复查。'
         with self._lock:
             if self._is_active_run_locked(gen, cancel_event):
                 self._state['last_message'] = f'第 {attempt_no} 轮未命中：{summary}'
@@ -1456,7 +1694,13 @@ class ColabAcquireQueue:
                         )
                         self.broadcast('state')
                         return
-                    wait_sec = min(float(interval), max(1.0, expires_at - now_after)) if expires_at > 0 else float(interval)
+                    base_wait = float(interval)
+                    if self._jitter_ratio > 0:
+                        base_wait = max(
+                            float(MIN_INTERVAL_SEC),
+                            base_wait * random.uniform(1.0 - self._jitter_ratio, 1.0 + self._jitter_ratio),
+                        )
+                    wait_sec = min(base_wait, max(1.0, expires_at - now_after)) if expires_at > 0 else base_wait
                     self._state['state'] = 'queued'
                     self._state['next_attempt_at'] = round(now_after + wait_sec, 2)
                 self.broadcast('state')

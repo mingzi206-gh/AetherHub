@@ -315,15 +315,21 @@ def register(app, ctx):
         raw_prefer_warm = body.get('prefer_warm', True)
         if not isinstance(raw_prefer_warm, bool):
             raise Attention('参数 prefer_warm 必须为布尔值（true/false）。')
+        raw_auto_unassign = body.get('auto_unassign', True)
+        if not isinstance(raw_auto_unassign, bool):
+            raise Attention('参数 auto_unassign 必须为布尔值（true/false）。')
         res = await asyncio.to_thread(
             ctx.colab_queue.start,
             gpu_order=body.get('gpu_order'),
             account=str(body.get('account') or ''),
             shape=str(body.get('shape') or 'HIGH_RAM'),
             interval_sec=body.get('interval_sec', 45),
-            max_minutes=body.get('max_minutes', 60),
+            max_minutes=body.get('max_minutes', 30),
             allow_paid=raw_allow_paid,
             prefer_warm=raw_prefer_warm,
+            warm_policy=body.get('warm_policy'),
+            auto_unassign=raw_auto_unassign,
+            min_vram_gb=body.get('min_vram_gb', 0),
             sliding_idle_minutes=body.get('sliding_idle_minutes', 30.0),
             hard_ttl_minutes=body.get('hard_ttl_minutes', 120.0),
             label=str(body.get('label') or ''),

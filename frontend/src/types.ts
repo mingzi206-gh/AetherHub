@@ -275,6 +275,24 @@ export interface ColabQueueAcquiredRuntime {
   lease?: ColabLeaseItem | null;
 }
 
+export interface ColabQueueExternalRuntime {
+  account: string;
+  account_label?: string;
+  endpoint: string;
+  accelerator: string;
+  estimated_ccu_per_hour?: number;
+  ccu_balance?: number | null;
+}
+
+export interface ColabQueueOrphanWarning {
+  ts: number;
+  account: string;
+  account_label?: string;
+  endpoint: string;
+  accelerator: string;
+  detail: string;
+}
+
 export interface ColabQueueStatus {
   running: boolean;
   state: 'idle' | 'queued' | 'checking' | 'acquired' | 'stopped' | 'timeout' | 'error' | string;
@@ -283,8 +301,12 @@ export interface ColabQueueStatus {
   shape: 'HIGH_RAM' | 'STANDARD' | string;
   interval_sec: number;
   max_minutes: number;
+  max_duration_minutes?: number;
   allow_paid: boolean;
   prefer_warm: boolean;
+  warm_policy?: 'managed_only' | 'adopt_external' | 'disabled' | string;
+  auto_unassign?: boolean;
+  min_vram_gb?: number;
   sliding_idle_minutes: number;
   hard_ttl_minutes: number;
   attempt: number;
@@ -299,6 +321,8 @@ export interface ColabQueueStatus {
   last_message: string;
   last_error: string;
   acquired_runtime?: ColabQueueAcquiredRuntime | null;
+  detected_external_runtimes?: ColabQueueExternalRuntime[];
+  orphan_warnings?: ColabQueueOrphanWarning[];
   history: ColabQueueHistoryItem[];
 }
 
@@ -320,6 +344,9 @@ export interface ColabRuntimeLiveItem {
 export interface DesktopShortcutStatus {
   ok?: boolean;
   supported: boolean;
+  can_create?: boolean;
+  install_mode?: string;
+  blocked_reason?: string;
   platform?: string;
   desktop_exists: boolean;
   start_menu_exists: boolean;

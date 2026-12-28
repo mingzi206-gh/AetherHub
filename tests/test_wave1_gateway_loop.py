@@ -255,7 +255,7 @@ class C1LifecycleAndRefreshLoopTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(
                     app[web_app.COLAB_REGISTRY_KEY],
                     'tick_leases',
-                    side_effect=lambda *, active_task_endpoints=frozenset(): lease_endpoints_seen.append(set(active_task_endpoints)) or [],
+                    side_effect=lambda *, active_task_endpoints=frozenset(), **_kw: lease_endpoints_seen.append(set(active_task_endpoints)) or [],
                 ),
             ):
                 # Tick 1 at t=200s: paused probes skipped, BUT cloud task poll + keepalive + lease tick ALL run!

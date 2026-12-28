@@ -1855,9 +1855,11 @@ export function ComputeView({
                         type="button"
                         onClick={() => setColabQueueOpen(true)}
                         className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11.5px] font-medium transition-colors ${
-                          state.colab_queue?.running
-                            ? 'border-ok/50 bg-ok-soft text-ok'
-                            : 'border-line bg-surface text-ink-2 hover:border-ink hover:text-ink'
+                          (state.colab_queue?.orphan_warnings?.length || 0) > 0
+                            ? 'border-err-line bg-err-soft text-err'
+                            : state.colab_queue?.running
+                              ? 'border-ok/50 bg-ok-soft text-ok'
+                              : 'border-line bg-surface text-ink-2 hover:border-ink hover:text-ink'
                         }`}
                         title={tx(
                           'Open Colab safe GPU queue & active runtimes panel',
@@ -1865,12 +1867,14 @@ export function ComputeView({
                         )}
                       >
                         <HugeiconsIcon icon={PlayIcon} className="h-3 w-3" />
-                        {state.colab_queue?.running
-                          ? tx(
-                              `Queue #${state.colab_queue.attempt || 1}`,
-                              `排队中 #${state.colab_queue.attempt || 1}`,
-                            )
-                          : tx('GPU Queue', '抢卡队列')}
+                        {(state.colab_queue?.orphan_warnings?.length || 0) > 0
+                          ? tx('Queue Alert!', '队列扣费告警')
+                          : state.colab_queue?.running
+                            ? tx(
+                                `Queue #${state.colab_queue.attempt || 1}`,
+                                `排队中 #${state.colab_queue.attempt || 1}`,
+                              )
+                            : tx('GPU Queue', '抢卡队列')}
                       </button>
                     )}
                     {isColabPool && (

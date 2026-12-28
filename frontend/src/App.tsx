@@ -886,37 +886,47 @@ export default function App() {
                 <span className="text-ink-2">{installModeLabel(updateInfo?.install_mode)}</span>
               </div>
               {shortcutStatus?.supported && (
-                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5">
-                  <div>
-                    <span className="text-ink-3">{tx('Desktop Shortcut', '桌面快捷方式')}</span>
-                    <span className="ml-2 text-[11.5px] text-ink-4">
-                      {shortcutStatus.exists ? tx('Created', '已创建') : tx('Not created', '未创建')}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={shortcutBusy}
-                      onClick={() => void handleCreateShortcut()}
-                      className="rounded-md border border-line-2 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink hover:border-ink disabled:opacity-40"
-                    >
-                      {shortcutBusy
-                        ? tx('Working…', '处理中…')
-                        : shortcutStatus.exists
-                          ? tx('Recreate', '重建快捷方式')
-                          : tx('Create Shortcut', '一键创建')}
-                    </button>
-                    {shortcutStatus.exists && (
+                <div className="mt-2.5 space-y-1.5 border-t border-line pt-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-ink-3">{tx('Desktop Shortcut', '桌面快捷方式')}</span>
+                      <span className="ml-2 text-[11.5px] text-ink-4">
+                        {shortcutStatus.exists ? tx('Created', '已创建') : tx('Not created', '未创建')}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        disabled={shortcutBusy}
-                        onClick={() => void handleRemoveShortcut()}
-                        className="rounded-md border border-err-line bg-err-soft px-2 py-1 text-[12px] font-medium text-err hover:opacity-90 disabled:opacity-40"
+                        disabled={shortcutBusy || shortcutStatus.can_create === false}
+                        onClick={() => void handleCreateShortcut()}
+                        className="rounded-md border border-line-2 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink hover:border-ink disabled:opacity-40"
                       >
-                        {tx('Remove', '移除')}
+                        {shortcutBusy
+                          ? tx('Working…', '处理中…')
+                          : shortcutStatus.exists
+                            ? tx('Recreate', '重建快捷方式')
+                            : tx('Create Shortcut', '一键创建')}
                       </button>
-                    )}
+                      {shortcutStatus.exists && (
+                        <button
+                          type="button"
+                          disabled={shortcutBusy}
+                          onClick={() => void handleRemoveShortcut()}
+                          className="rounded-md border border-err-line bg-err-soft px-2 py-1 text-[12px] font-medium text-err hover:opacity-90 disabled:opacity-40"
+                        >
+                          {tx('Remove', '移除')}
+                        </button>
+                      )}
+                    </div>
                   </div>
+                  {shortcutStatus.blocked_reason && (
+                    <p className="text-[11px] text-warn">{shortcutStatus.blocked_reason}</p>
+                  )}
+                  {shortcutStatus.desktop_path && !shortcutStatus.blocked_reason && (
+                    <p className="truncate font-mono text-[10.5px] text-ink-4" title={shortcutStatus.desktop_path}>
+                      {shortcutStatus.desktop_path}
+                    </p>
+                  )}
                 </div>
               )}
             </div>
