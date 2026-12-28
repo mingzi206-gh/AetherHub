@@ -364,9 +364,11 @@ class ColabAcquireQueueTests(unittest.TestCase):
             return {'ok': True, 'account': account, 'endpoint': 'm-s-fresh-t4', 'accelerator': 'T4'}
 
         q = self._make_queue(assign_fn=fake_assign)
+        stale_thread = None
         try:
             q.start(gpu_order=['G4'], account='account1', allow_paid=True, prefer_warm=False)
             self.assertTrue(first_entered.wait(timeout=3.0))
+            stale_thread = q._thread
             q.stop()
             # Restart across both accounts: account1 is still locked by stale worker so queue safely skips it
             # without concurrent double-assign, succeeds on account2, and rolls back stale account1 GPU when it finishes!
@@ -376,7 +378,11 @@ class ColabAcquireQueueTests(unittest.TestCase):
             while time.monotonic() < deadline and q.status()['running']:
                 time.sleep(0.02)
             release_first.set()
-            time.sleep(0.15)
+            if stale_thread is not None:
+                stale_thread.join(timeout=3.0)
+            unassign_deadline = time.monotonic() + 3.0
+            while time.monotonic() < unassign_deadline and ('token.account1.json', 'm-s-stale-g4') not in self._unassign_calls:
+                time.sleep(0.02)
             st = q.status()
             self.assertEqual(st['state'], 'acquired')
             self.assertEqual(st['acquired_runtime']['account'], 'token.account2.json')
@@ -384,6 +390,8 @@ class ColabAcquireQueueTests(unittest.TestCase):
             self.assertIn(('token.account1.json', 'm-s-stale-g4'), self._unassign_calls)
         finally:
             release_first.set()
+            if stale_thread is not None:
+                stale_thread.join(timeout=3.0)
             q.shutdown(wait=True)
 
     def test_deadline_enforced_between_fallback_assignments(self) -> None:
