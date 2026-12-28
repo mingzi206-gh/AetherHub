@@ -88,6 +88,18 @@ export function ColabQueueModal({
   const [allowPaid, setAllowPaid] = useState<boolean>(false);
 
   const prevStateRef = useRef<string>('');
+  const initializedForOpenRef = useRef<boolean>(false);
+  const onRefreshAllRef = useRef(onRefreshAll);
+  const onNotifyRef = useRef(onNotify);
+  const txRef = useRef(tx);
+  const initialQueueRef = useRef(initialQueue);
+  const defaultOrderRef = useRef(defaultOrder);
+
+  onRefreshAllRef.current = onRefreshAll;
+  onNotifyRef.current = onNotify;
+  txRef.current = tx;
+  initialQueueRef.current = initialQueue;
+  defaultOrderRef.current = defaultOrder;
 
   const needsPaid = useMemo(
     () => gpuOrder.some((g) => GPU_CATALOG.find((c) => c.id === g)?.paid !== false),
@@ -101,20 +113,20 @@ export function ColabQueueModal({
         setQueue(res.queue);
         if (prevStateRef.current !== 'acquired' && res.queue.state === 'acquired' && res.queue.acquired_runtime) {
           const rt = res.queue.acquired_runtime;
-          onNotify(
-            tx(
+          onNotifyRef.current(
+            txRef.current(
               `Colab GPU acquired: ${rt.accelerator} (${rt.account_label || rt.account})`,
               `抢卡成功：已获得 ${rt.accelerator}（${rt.account_label || rt.account}），并已挂载空闲自动释卡`,
             ),
           );
-          void onRefreshAll();
+          void onRefreshAllRef.current();
         }
         prevStateRef.current = res.queue.state;
       }
     } catch {
       // keep previous snapshot
     }
-  }, [onNotify, onRefreshAll, tx]);
+  }, []);
 
   const fetchRuntimes = useCallback(async (force = false) => {
     setLoadingRuntimes(true);
@@ -133,24 +145,34 @@ export function ColabQueueModal({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
-    if (initialQueue) {
-      setQueue(initialQueue);
-      prevStateRef.current = initialQueue.state;
-      if (initialQueue.running) {
-        setGpuOrder(initialQueue.gpu_order.length ? initialQueue.gpu_order : defaultOrder);
-        setSelectedAccount(initialQueue.account || '');
-        setShape(initialQueue.shape === 'STANDARD' ? 'STANDARD' : 'HIGH_RAM');
-        setIntervalSec(initialQueue.interval_sec || 45);
-        setMaxMinutes(initialQueue.max_minutes || 60);
-        setAllowPaid(Boolean(initialQueue.allow_paid));
-      } else {
-        setGpuOrder(defaultOrder);
-      }
+    if (!open) {
+      initializedForOpenRef.current = false;
+      return;
     }
-    void fetchQueue();
-    void fetchRuntimes(false);
-  }, [open, defaultOrder, fetchQueue, fetchRuntimes, initialQueue]);
+    if (!initializedForOpenRef.current) {
+      initializedForOpenRef.current = true;
+      const snap = initialQueueRef.current;
+      const fallbackOrder = defaultOrderRef.current;
+      if (snap) {
+        setQueue(snap);
+        prevStateRef.current = snap.state;
+        if (snap.running) {
+          setGpuOrder(snap.gpu_order.length ? snap.gpu_order : fallbackOrder);
+          setSelectedAccount(snap.account || '');
+          setShape(snap.shape === 'STANDARD' ? 'STANDARD' : 'HIGH_RAM');
+          setIntervalSec(snap.interval_sec || 45);
+          setMaxMinutes(snap.max_minutes || 60);
+          setAllowPaid(Boolean(snap.allow_paid));
+        } else {
+          setGpuOrder(fallbackOrder);
+        }
+      } else {
+        setGpuOrder(fallbackOrder);
+      }
+      void fetchQueue();
+      void fetchRuntimes(false);
+    }
+  }, [open, fetchQueue, fetchRuntimes]);
 
   useEffect(() => {
     if (!open) return;

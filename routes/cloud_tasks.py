@@ -309,6 +309,12 @@ def register(app, ctx):
             body = {}
         if not isinstance(body, dict):
             raise Attention('请求格式无效。')
+        raw_allow_paid = body.get('allow_paid', False)
+        if not isinstance(raw_allow_paid, bool):
+            raise Attention('参数 allow_paid 必须为布尔值（true/false）。')
+        raw_prefer_warm = body.get('prefer_warm', True)
+        if not isinstance(raw_prefer_warm, bool):
+            raise Attention('参数 prefer_warm 必须为布尔值（true/false）。')
         res = await asyncio.to_thread(
             ctx.colab_queue.start,
             gpu_order=body.get('gpu_order'),
@@ -316,8 +322,8 @@ def register(app, ctx):
             shape=str(body.get('shape') or 'HIGH_RAM'),
             interval_sec=body.get('interval_sec', 45),
             max_minutes=body.get('max_minutes', 60),
-            allow_paid=bool(body.get('allow_paid', False)),
-            prefer_warm=body.get('prefer_warm', True) is not False,
+            allow_paid=raw_allow_paid,
+            prefer_warm=raw_prefer_warm,
             sliding_idle_minutes=body.get('sliding_idle_minutes', 30.0),
             hard_ttl_minutes=body.get('hard_ttl_minutes', 120.0),
             label=str(body.get('label') or ''),

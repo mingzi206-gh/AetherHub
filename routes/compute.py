@@ -640,7 +640,8 @@ def register(app, ctx):
                 status=403,
             )
         res = await asyncio.to_thread(desktop_shortcut.remove_shortcuts, ctx.root)
-        return web.json_response(res)
+        status_code = 200 if res.get('ok', True) else 500
+        return web.json_response(res, status=status_code)
 
     app.router.add_post('/api/compute/kaggle/configure', kaggle_configure)
     app.router.add_post('/api/compute/ssh', ssh_add)

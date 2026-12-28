@@ -237,14 +237,19 @@ def remove_shortcuts(data_root: Path | str | None = None) -> dict[str, Any]:
     root = Path(data_root).resolve() if data_root else aetherhub_paths.default_data_root(code_root=ROOT)
     info = _target_paths(root)
     removed: list[str] = []
+    failed: list[dict[str, str]] = []
     for key in ('desktop_path', 'start_menu_path'):
         p: Path | None = info.get(key)
         if p and p.is_file():
             try:
                 p.unlink()
                 removed.append(str(p))
-            except OSError:
-                pass
+            except OSError as exc:
+                failed.append({'path': str(p), 'error': str(exc)})
     st = shortcut_status(root)
     st['removed'] = removed
+    st['failed'] = failed
+    if failed:
+        st['ok'] = False
+        st['error'] = '部分快捷方式移除失败：' + '; '.join(f"{x['path']} ({x['error']})" for x in failed)
     return st

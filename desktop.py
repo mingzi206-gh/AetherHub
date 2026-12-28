@@ -2805,11 +2805,15 @@ def main(argv=None):
                     print(f"  StartMenu : {res['start_menu_path']}")
             elif args.remove or sub in {'remove', 'delete', 'uninstall'}:
                 removed = res.get('removed') or []
+                failed = res.get('failed') or []
                 print('Removed shortcuts: ' + (', '.join(removed) if removed else '(none)'))
+                if failed:
+                    for item in failed:
+                        print(f"Failed to remove {item.get('path')}: {item.get('error')}", file=sys.stderr)
             else:
                 created = res.get('created') or []
                 print('Created shortcuts: ' + (', '.join(created) if created else '(none)'))
-        return 0
+        return 0 if res.get('ok', True) else 1
     if args.command == 'agent':
         import agent_bridge
         sub = (args.target or 'status').strip().lower()

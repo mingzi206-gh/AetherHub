@@ -267,7 +267,8 @@ export interface ColabQueueAcquiredRuntime {
   endpoint: string;
   accelerator: string;
   shape?: string;
-  vram_gb?: number;
+  vram_gb?: number | null;
+  vram_verified?: boolean;
   estimated_ccu_per_hour?: number;
   ccu_balance?: number | null;
   lease?: ColabLeaseItem | null;
@@ -326,6 +327,8 @@ export interface DesktopShortcutStatus {
   start_menu_path?: string;
   created?: string[];
   removed?: string[];
+  failed?: Array<{ path: string; error: string }>;
+  error?: string;
 }
 
 export interface HandoverPolicy {
