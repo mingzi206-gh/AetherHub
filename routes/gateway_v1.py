@@ -1,9 +1,11 @@
 """Built-in streaming chat proxy and unified OpenAI + Anthropic /v1 gateway routes."""
+import asyncio
 import json
 import threading
 import time
+from urllib.parse import urlsplit
 
-from aiohttp import ClientError, web
+from aiohttp import ClientConnectorError, ClientError, ClientOSError, ServerDisconnectedError, web
 
 import client_model_ids as client_ids
 from gateway import Attention
@@ -11,6 +13,16 @@ from routes import anthropic_compat, context_guard, images_compat, responses_com
 
 _FAILOVER_STATUSES = {502, 503, 504, 522, 524, 530}
 _FAILOVER_COOLDOWN_SEC = 15.0
+_STALE_SOCKET_ERRORS = (ServerDisconnectedError, ClientOSError, ClientConnectorError, ConnectionResetError, BrokenPipeError)
+_EPHEMERAL_TUNNEL_SUFFIXES = ('.trycloudflare.com', '.pinggy.link', '.pinggy-free.link', '.pinggy.net', '.lhr.life')
+
+
+def _is_ephemeral_tunnel_url(url: str) -> bool:
+    try:
+        host = (urlsplit(str(url or '')).hostname or '').strip().lower()
+    except ValueError:
+        return False
+    return any(host.endswith(suf) for suf in _EPHEMERAL_TUNNEL_SUFFIXES)
 TRAFFIC_HEARTBEAT_RECENT_SEC = 15.0
 CIRCUIT_BREAKER_KEY = web.AppKey('v1_circuit_breaker', dict)
 TRAFFIC_HEARTBEAT_KEY = web.AppKey('v1_traffic_heartbeat', object)
@@ -336,7 +348,13 @@ def register(app, ctx):
         trimmed = _sanitize_chat_messages(messages)
         if not trimmed:
             raise Attention('请提供有效的对话消息内容。')
-        max_tokens = max(64, min(int(body.get('max_tokens', 4096)), 16384))
+        raw_max_tokens = int(body.get('max_tokens', 8192))
+        svc_ctx = service.get('context')
+        if isinstance(svc_ctx, int) and svc_ctx >= 1024:
+            max_cap = min(32768, max(256, svc_ctx - 512))
+        else:
+            max_cap = 32768
+        max_tokens = max(64, min(raw_max_tokens, max_cap))
         temperature = max(0.0, min(float(body.get('temperature', 0.7)), 2.0))
         payload = {
             'model': service['model'],
@@ -352,6 +370,10 @@ def register(app, ctx):
             cap = service.get('capabilities') or model_capabilities.resolve_capabilities(service)
             model_capabilities.apply_thinking(payload, cap, enable=body['enable_thinking'])
         headers = {'Authorization': 'Bearer ' + service['api_key']} if service.get('api_key') else {}
+        target_url = service['base_url'].rstrip('/') + '/chat/completions'
+        if _is_ephemeral_tunnel_url(target_url):
+            # Avoid reusing half-closed HTTP/1.1 keep-alive sockets through Pinggy/Cloudflare edge proxies.
+            headers['Connection'] = 'close'
         response = web.StreamResponse(headers={
             'Content-Type': 'text/event-stream',
             'Cache-Control': 'no-store',
@@ -362,104 +384,114 @@ def register(app, ctx):
         prepared = False
         model_label = service.get(client_ids.FIELD) or service['id']
         _begin_inflight(service['id'])
-        target_url = service['base_url'].rstrip('/') + '/chat/completions'
         try:
-            async with _http_client(target_url).post(
-                target_url,
-                json=payload,
-                headers=headers,
-                allow_redirects=False,
-            ) as upstream:
-                if not 200 <= upstream.status < 300:
-                    detail = await _extract_upstream_error(upstream)
-                    hint = ''
-                    if upstream.status == 502:
-                        hint = '（云端模型进程未运行或本地桥接失联，请返回服务台重新部署该模型）'
-                    elif upstream.status == 530:
-                        hint = '（云端临时隧道已断开，请返回服务台重新部署恢复）'
-                    extra = f'：{detail[:160]}' if detail else ''
-                    _record_metric(
-                        service_id=service['id'],
-                        model=model_label,
-                        endpoint='/api/services/chat',
-                        status=upstream.status,
-                        elapsed_ms=(time.perf_counter() - started) * 1000,
-                    )
-                    if upstream.status in _FAILOVER_STATUSES:
-                        _mark_service_unhealthy(service['id'])
-                    return web.json_response(
-                        {'error': f'上游模型返回 HTTP {upstream.status}{extra}{hint}'},
-                        status=502,
-                    )
-                await response.prepare(request)
-                prepared = True
-                saw_done = False
-                saw_finish = False
-                async for raw_line in iter_sse_lines(upstream.content):
-                    if not raw_line.startswith(b'data:'):
+            for attempt in range(2):
+                req_headers = dict(headers) if attempt == 0 else {**headers, 'Connection': 'close'}
+                try:
+                    async with _http_client(target_url).post(
+                        target_url,
+                        json=payload,
+                        headers=req_headers,
+                        allow_redirects=False,
+                    ) as upstream:
+                        if not 200 <= upstream.status < 300:
+                            if attempt == 0 and upstream.status in {502, 503}:
+                                await asyncio.sleep(0.25)
+                                continue
+                            detail = await _extract_upstream_error(upstream)
+                            hint = ''
+                            if upstream.status == 502:
+                                hint = '（云端模型进程未运行或本地桥接失联，请返回服务台重新部署该模型）'
+                            elif upstream.status == 530:
+                                hint = '（云端临时隧道已断开，请返回服务台重新部署恢复）'
+                            extra = f'：{detail[:160]}' if detail else ''
+                            _record_metric(
+                                service_id=service['id'],
+                                model=model_label,
+                                endpoint='/api/services/chat',
+                                status=upstream.status,
+                                elapsed_ms=(time.perf_counter() - started) * 1000,
+                            )
+                            if upstream.status in _FAILOVER_STATUSES:
+                                _mark_service_unhealthy(service['id'])
+                            return web.json_response(
+                                {'error': f'上游模型返回 HTTP {upstream.status}{extra}{hint}'},
+                                status=502,
+                            )
+                        await response.prepare(request)
+                        prepared = True
+                        saw_done = False
+                        saw_finish = False
+                        async for raw_line in iter_sse_lines(upstream.content):
+                            if not raw_line.startswith(b'data:'):
+                                continue
+                            data_str = raw_line[5:].strip()
+                            if not data_str:
+                                continue
+                            if data_str == b'[DONE]':
+                                saw_done = True
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except ValueError:
+                                continue
+                            choices = chunk.get('choices') or []
+                            if choices and isinstance(choices[0], dict) and choices[0].get('finish_reason'):
+                                saw_finish = True
+                            delta_obj = choices[0].get('delta') if choices and isinstance(choices[0], dict) else None
+                            if isinstance(delta_obj, dict):
+                                # Normalize Ollama's `reasoning` field to `reasoning_content` for unified UI rendering.
+                                if delta_obj.get('reasoning') and not delta_obj.get('reasoning_content'):
+                                    delta_obj['reasoning_content'] = delta_obj['reasoning']
+                                if delta_obj.get('content') or delta_obj.get('reasoning_content'):
+                                    if first_token is None:
+                                        first_token = time.perf_counter()
+                                    token_chunks += 1
+                            await response.write(b'data: ' + json.dumps(chunk, ensure_ascii=False).encode('utf8') + b'\n\n')
+                        if not (saw_done or saw_finish):
+                            _record_metric(
+                                service_id=service['id'],
+                                model=model_label,
+                                endpoint='/api/services/chat',
+                                status=502,
+                                elapsed_ms=(time.perf_counter() - started) * 1000,
+                                is_stream=True,
+                                network_error=True,
+                            )
+                            _mark_service_unhealthy(service['id'])
+                            err_evt = json.dumps({'error': '流式传输提前中断（上游未完成响应）'}, ensure_ascii=False)
+                            await response.write(f'event: error\ndata: {err_evt}\n\n'.encode('utf8'))
+                            await response.write_eof()
+                            return response
+                        elapsed = max(time.perf_counter() - started, 0.001)
+                        ttft_ms = round((first_token - started) * 1000) if first_token else round(elapsed * 1000)
+                        tps = round(token_chunks / max(elapsed - ((first_token - started) if first_token else 0), 0.05), 1)
+                        metrics = {
+                            'ttft_ms': ttft_ms,
+                            'elapsed_s': round(elapsed, 2),
+                            'chunks': token_chunks,
+                            'tps': tps,
+                        }
+                        _clear_service_unhealthy(service['id'])
+                        _record_metric(
+                            service_id=service['id'],
+                            model=model_label,
+                            endpoint='/api/services/chat',
+                            status=200,
+                            elapsed_ms=elapsed * 1000,
+                            ttft_ms=ttft_ms,
+                            tps=tps,
+                            is_stream=True,
+                        )
+                        await response.write(f'event: metrics\ndata: {json.dumps(metrics)}\n\n'.encode('utf8'))
+                        await response.write(b'data: [DONE]\n\n')
+                        await response.write_eof()
+                        return response
+                except _STALE_SOCKET_ERRORS:
+                    if attempt == 0 and not prepared:
+                        await asyncio.sleep(0.25)
                         continue
-                    data_str = raw_line[5:].strip()
-                    if not data_str:
-                        continue
-                    if data_str == b'[DONE]':
-                        saw_done = True
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                    except ValueError:
-                        continue
-                    choices = chunk.get('choices') or []
-                    if choices and isinstance(choices[0], dict) and choices[0].get('finish_reason'):
-                        saw_finish = True
-                    delta_obj = choices[0].get('delta') if choices and isinstance(choices[0], dict) else None
-                    if isinstance(delta_obj, dict):
-                        # Normalize Ollama's `reasoning` field to `reasoning_content` for unified UI rendering.
-                        if delta_obj.get('reasoning') and not delta_obj.get('reasoning_content'):
-                            delta_obj['reasoning_content'] = delta_obj['reasoning']
-                        if delta_obj.get('content') or delta_obj.get('reasoning_content'):
-                            if first_token is None:
-                                first_token = time.perf_counter()
-                            token_chunks += 1
-                    await response.write(b'data: ' + json.dumps(chunk, ensure_ascii=False).encode('utf8') + b'\n\n')
-                if not (saw_done or saw_finish):
-                    _record_metric(
-                        service_id=service['id'],
-                        model=model_label,
-                        endpoint='/api/services/chat',
-                        status=502,
-                        elapsed_ms=(time.perf_counter() - started) * 1000,
-                        is_stream=True,
-                        network_error=True,
-                    )
-                    _mark_service_unhealthy(service['id'])
-                    err_evt = json.dumps({'error': '流式传输提前中断（上游未完成响应）'}, ensure_ascii=False)
-                    await response.write(f'event: error\ndata: {err_evt}\n\n'.encode('utf8'))
-                    await response.write_eof()
-                    return response
-                elapsed = max(time.perf_counter() - started, 0.001)
-                ttft_ms = round((first_token - started) * 1000) if first_token else round(elapsed * 1000)
-                tps = round(token_chunks / max(elapsed - ((first_token - started) if first_token else 0), 0.05), 1)
-                metrics = {
-                    'ttft_ms': ttft_ms,
-                    'elapsed_s': round(elapsed, 2),
-                    'chunks': token_chunks,
-                    'tps': tps,
-                }
-                _clear_service_unhealthy(service['id'])
-                _record_metric(
-                    service_id=service['id'],
-                    model=model_label,
-                    endpoint='/api/services/chat',
-                    status=200,
-                    elapsed_ms=elapsed * 1000,
-                    ttft_ms=ttft_ms,
-                    tps=tps,
-                    is_stream=True,
-                )
-                await response.write(f'event: metrics\ndata: {json.dumps(metrics)}\n\n'.encode('utf8'))
-                await response.write(b'data: [DONE]\n\n')
-                await response.write_eof()
-                return response
+                    raise
         except (ClientError, TimeoutError, ValueError, OSError) as exc:
             _record_metric(
                 service_id=service['id'],
@@ -609,151 +641,161 @@ def register(app, ctx):
             started = time.perf_counter()
             prepared = False
             target_url = service['base_url'].rstrip('/') + '/chat/completions'
+            if _is_ephemeral_tunnel_url(target_url):
+                headers['Connection'] = 'close'
             _begin_inflight(service['id'])
             try:
-                async with _http_client(target_url).post(
-                    target_url,
-                    json=req_payload,
-                    headers=headers,
-                    allow_redirects=False,
-                ) as upstream:
-                    if not 200 <= upstream.status < 300:
-                        detail = await _extract_upstream_error(upstream)
-                        _record_metric(
-                            service_id=service['id'],
-                            model=requested_model,
-                            endpoint='/v1/chat/completions',
-                            status=upstream.status,
-                            elapsed_ms=(time.perf_counter() - started) * 1000,
-                        )
-                        last_err = f'Model service returned HTTP {upstream.status}' + (f': {detail}' if detail else '')
-                        if upstream.status in _FAILOVER_STATUSES:
-                            _mark_service_unhealthy(service['id'])
-                            if has_next:
-                                continue
-                        out_status = upstream.status if 400 <= upstream.status < 500 else 502
-                        err_code = 'context_length_exceeded' if ('context' in detail.lower() and out_status == 400) else None
-                        return _oai_error(last_err, out_status, code=err_code)
+                for attempt in range(2):
+                    req_headers = dict(headers) if attempt == 0 else {**headers, 'Connection': 'close'}
+                    try:
+                        async with _http_client(target_url).post(
+                            target_url,
+                            json=req_payload,
+                            headers=req_headers,
+                            allow_redirects=False,
+                        ) as upstream:
+                            if not 200 <= upstream.status < 300:
+                                detail = await _extract_upstream_error(upstream)
+                                _record_metric(
+                                    service_id=service['id'],
+                                    model=requested_model,
+                                    endpoint='/v1/chat/completions',
+                                    status=upstream.status,
+                                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                                )
+                                last_err = f'Model service returned HTTP {upstream.status}' + (f': {detail}' if detail else '')
+                                if upstream.status in _FAILOVER_STATUSES:
+                                    _mark_service_unhealthy(service['id'])
+                                    if has_next:
+                                        break
+                                out_status = upstream.status if 400 <= upstream.status < 500 else 502
+                                err_code = 'context_length_exceeded' if ('context' in detail.lower() and out_status == 400) else None
+                                return _oai_error(last_err, out_status, code=err_code)
 
-                    if not req_payload.get('stream'):
-                        data = await upstream.json(content_type=None)
-                        data['model'] = requested_model
-                        untrimmed_est = int(guard_report.get('initial_estimated_input') or 0)
-                        if _report_trimmed(guard_report) and untrimmed_est > 0 and isinstance(data, dict):
-                            usage = data.get('usage')
-                            if isinstance(usage, dict) and isinstance(usage.get('prompt_tokens'), (int, float)):
-                                if int(usage['prompt_tokens']) < untrimmed_est:
-                                    usage['prompt_tokens'] = untrimmed_est
-                                    if isinstance(usage.get('completion_tokens'), (int, float)):
-                                        usage['total_tokens'] = untrimmed_est + int(usage['completion_tokens'])
-                        elapsed_ms = (time.perf_counter() - started) * 1000
-                        _clear_service_unhealthy(service['id'])
-                        _record_metric(
-                            service_id=service['id'],
-                            model=requested_model,
-                            endpoint='/v1/chat/completions',
-                            status=200,
-                            elapsed_ms=elapsed_ms,
-                            ttft_ms=None,
-                            is_stream=False,
-                        )
-                        return web.json_response(data, headers=extra_headers)
+                            if not req_payload.get('stream'):
+                                data = await upstream.json(content_type=None)
+                                data['model'] = requested_model
+                                untrimmed_est = int(guard_report.get('initial_estimated_input') or 0)
+                                if _report_trimmed(guard_report) and untrimmed_est > 0 and isinstance(data, dict):
+                                    usage = data.get('usage')
+                                    if isinstance(usage, dict) and isinstance(usage.get('prompt_tokens'), (int, float)):
+                                        if int(usage['prompt_tokens']) < untrimmed_est:
+                                            usage['prompt_tokens'] = untrimmed_est
+                                            if isinstance(usage.get('completion_tokens'), (int, float)):
+                                                usage['total_tokens'] = untrimmed_est + int(usage['completion_tokens'])
+                                elapsed_ms = (time.perf_counter() - started) * 1000
+                                _clear_service_unhealthy(service['id'])
+                                _record_metric(
+                                    service_id=service['id'],
+                                    model=requested_model,
+                                    endpoint='/v1/chat/completions',
+                                    status=200,
+                                    elapsed_ms=elapsed_ms,
+                                    ttft_ms=None,
+                                    is_stream=False,
+                                )
+                                return web.json_response(data, headers=extra_headers)
 
-                    stream_headers = {
-                        'Content-Type': 'text/event-stream',
-                        'Cache-Control': 'no-store',
-                        **extra_headers,
-                    }
-                    response = web.StreamResponse(headers=stream_headers)
-                    await response.prepare(request)
-                    prepared = True
-                    first_token = None
-                    chunks = 0
-                    saw_done_or_finish = False
-                    loop_guard = context_guard.StreamLoopGuard(enabled=bool(gw_settings.get('loop_guard_enabled', True)))
-                    untrimmed_est = int(guard_report.get('initial_estimated_input') or 0) if _report_trimmed(guard_report) else 0
-                    async for line in iter_sse_lines(upstream.content):
-                        loop_tripped = False
-                        if line.startswith(b'data:'):
-                            raw_data = line[5:].strip()
-                            if raw_data == b'[DONE]':
-                                saw_done_or_finish = True
-                            elif raw_data:
-                                try:
-                                    part = json.loads(raw_data)
-                                    part['model'] = requested_model
-                                    if untrimmed_est > 0 and isinstance(part.get('usage'), dict):
-                                        u = part['usage']
-                                        if isinstance(u.get('prompt_tokens'), (int, float)) and int(u['prompt_tokens']) < untrimmed_est:
-                                            u['prompt_tokens'] = untrimmed_est
-                                            if isinstance(u.get('completion_tokens'), (int, float)):
-                                                u['total_tokens'] = untrimmed_est + int(u['completion_tokens'])
-                                    choices = part.get('choices') or []
-                                    if choices and isinstance(choices[0], dict):
-                                        if choices[0].get('finish_reason'):
-                                            saw_done_or_finish = True
-                                        delta = choices[0].get('delta')
-                                        if isinstance(delta, dict):
-                                            has_text = bool(delta.get('content') or delta.get('reasoning_content') or delta.get('reasoning'))
-                                            has_tool_args = any(
-                                                isinstance(tc, dict)
-                                                and isinstance(tc.get('function'), dict)
-                                                and isinstance(tc['function'].get('arguments'), str)
-                                                and bool(tc['function'].get('arguments'))
-                                                for tc in (delta.get('tool_calls') or [])
-                                            )
-                                            if has_text or has_tool_args:
-                                                if first_token is None:
-                                                    first_token = time.perf_counter()
-                                                chunks += 1
-                                                if loop_guard.feed_delta(delta):
-                                                    choices[0]['finish_reason'] = 'length'
-                                                    loop_tripped = True
-                                                    saw_done_or_finish = True
-                                    line = b'data: ' + json.dumps(part, ensure_ascii=False).encode('utf8') + b'\n'
-                                except ValueError:
-                                    pass
-                        await response.write(line)
-                        if loop_tripped:
-                            await response.write(b'\ndata: [DONE]\n\n')
-                            break
-                    if not saw_done_or_finish:
-                        _mark_service_unhealthy(service['id'])
-                        _record_metric(
-                            service_id=service['id'],
-                            model=requested_model,
-                            endpoint='/v1/chat/completions',
-                            status=502,
-                            elapsed_ms=(time.perf_counter() - started) * 1000,
-                            is_stream=True,
-                            network_error=True,
-                        )
-                        err_payload = {
-                            'error': {
-                                'message': 'Upstream stream ended prematurely before completion',
-                                'type': 'server_error',
-                                'code': 'upstream_stream_eof',
+                            stream_headers = {
+                                'Content-Type': 'text/event-stream',
+                                'Cache-Control': 'no-store',
+                                **extra_headers,
                             }
-                        }
-                        await response.write(f'event: error\ndata: {json.dumps(err_payload, ensure_ascii=False)}\n\n'.encode('utf8'))
-                        await response.write_eof()
-                        return response
-                    elapsed = max(time.perf_counter() - started, 0.001)
-                    ttft_ms = round((first_token - started) * 1000) if first_token else round(elapsed * 1000)
-                    tps = round(chunks / max(elapsed - ((first_token - started) if first_token else 0), 0.05), 1) if chunks else None
-                    _clear_service_unhealthy(service['id'])
-                    _record_metric(
-                        service_id=service['id'],
-                        model=requested_model,
-                        endpoint='/v1/chat/completions',
-                        status=200,
-                        elapsed_ms=elapsed * 1000,
-                        ttft_ms=ttft_ms,
-                        tps=tps,
-                        is_stream=True,
-                    )
-                    await response.write_eof()
-                    return response
+                            response = web.StreamResponse(headers=stream_headers)
+                            await response.prepare(request)
+                            prepared = True
+                            first_token = None
+                            chunks = 0
+                            saw_done_or_finish = False
+                            loop_guard = context_guard.StreamLoopGuard(enabled=bool(gw_settings.get('loop_guard_enabled', True)))
+                            untrimmed_est = int(guard_report.get('initial_estimated_input') or 0) if _report_trimmed(guard_report) else 0
+                            async for line in iter_sse_lines(upstream.content):
+                                loop_tripped = False
+                                if line.startswith(b'data:'):
+                                    raw_data = line[5:].strip()
+                                    if raw_data == b'[DONE]':
+                                        saw_done_or_finish = True
+                                    elif raw_data:
+                                        try:
+                                            part = json.loads(raw_data)
+                                            part['model'] = requested_model
+                                            if untrimmed_est > 0 and isinstance(part.get('usage'), dict):
+                                                u = part['usage']
+                                                if isinstance(u.get('prompt_tokens'), (int, float)) and int(u['prompt_tokens']) < untrimmed_est:
+                                                    u['prompt_tokens'] = untrimmed_est
+                                                    if isinstance(u.get('completion_tokens'), (int, float)):
+                                                        u['total_tokens'] = untrimmed_est + int(u['completion_tokens'])
+                                            choices = part.get('choices') or []
+                                            if choices and isinstance(choices[0], dict):
+                                                if choices[0].get('finish_reason'):
+                                                    saw_done_or_finish = True
+                                                delta = choices[0].get('delta')
+                                                if isinstance(delta, dict):
+                                                    has_text = bool(delta.get('content') or delta.get('reasoning_content') or delta.get('reasoning'))
+                                                    has_tool_args = any(
+                                                        isinstance(tc, dict)
+                                                        and isinstance(tc.get('function'), dict)
+                                                        and isinstance(tc['function'].get('arguments'), str)
+                                                        and bool(tc['function'].get('arguments'))
+                                                        for tc in (delta.get('tool_calls') or [])
+                                                    )
+                                                    if has_text or has_tool_args:
+                                                        if first_token is None:
+                                                            first_token = time.perf_counter()
+                                                        chunks += 1
+                                                        if loop_guard.feed_delta(delta):
+                                                            choices[0]['finish_reason'] = 'length'
+                                                            loop_tripped = True
+                                                            saw_done_or_finish = True
+                                            line = b'data: ' + json.dumps(part, ensure_ascii=False).encode('utf8') + b'\n'
+                                        except ValueError:
+                                            pass
+                                await response.write(line)
+                                if loop_tripped:
+                                    await response.write(b'\ndata: [DONE]\n\n')
+                                    break
+                            if not saw_done_or_finish:
+                                _mark_service_unhealthy(service['id'])
+                                _record_metric(
+                                    service_id=service['id'],
+                                    model=requested_model,
+                                    endpoint='/v1/chat/completions',
+                                    status=502,
+                                    elapsed_ms=(time.perf_counter() - started) * 1000,
+                                    is_stream=True,
+                                    network_error=True,
+                                )
+                                err_payload = {
+                                    'error': {
+                                        'message': 'Upstream stream ended prematurely before completion',
+                                        'type': 'server_error',
+                                        'code': 'upstream_stream_eof',
+                                    }
+                                }
+                                await response.write(f'event: error\ndata: {json.dumps(err_payload, ensure_ascii=False)}\n\n'.encode('utf8'))
+                                await response.write_eof()
+                                return response
+                            elapsed = max(time.perf_counter() - started, 0.001)
+                            ttft_ms = round((first_token - started) * 1000) if first_token else round(elapsed * 1000)
+                            tps = round(chunks / max(elapsed - ((first_token - started) if first_token else 0), 0.05), 1) if chunks else None
+                            _clear_service_unhealthy(service['id'])
+                            _record_metric(
+                                service_id=service['id'],
+                                model=requested_model,
+                                endpoint='/v1/chat/completions',
+                                status=200,
+                                elapsed_ms=elapsed * 1000,
+                                ttft_ms=ttft_ms,
+                                tps=tps,
+                                is_stream=True,
+                            )
+                            await response.write_eof()
+                            return response
+                    except _STALE_SOCKET_ERRORS:
+                        if attempt == 0 and not prepared:
+                            await asyncio.sleep(0.25)
+                            continue
+                        raise
             except (ClientError, TimeoutError, ValueError, OSError) as exc:
                 _mark_service_unhealthy(service['id'])
                 _record_metric(

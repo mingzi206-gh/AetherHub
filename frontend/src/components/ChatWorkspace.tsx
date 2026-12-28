@@ -34,7 +34,7 @@ interface ChatWorkspaceProps {
   onNotify?: (msg: string, tone?: 'info' | 'error') => void;
 }
 
-const MAX_TOKEN_OPTIONS = [1024, 2048, 4096, 8192, 16384];
+const MAX_TOKEN_OPTIONS = [1024, 2048, 4096, 8192, 16384, 32768];
 
 export function ChatWorkspace({
   mode,
@@ -232,7 +232,12 @@ export function ChatWorkspace({
     abortRef.current?.abort();
   };
 
-  const streamCompletion = async (threadId: string, history: ChatMessage[], settings: ChatSettings) => {
+  const streamCompletion = async (
+    threadId: string,
+    history: ChatMessage[],
+    settings: ChatSettings,
+    options?: { rollbackUserOnPreTokenError?: boolean },
+  ) => {
     if (!activeService) return;
     setError('');
     setStreaming(true);
@@ -281,6 +286,7 @@ export function ChatWorkspace({
     let reply = '';
     let reasoning = '';
     let metrics: ChatMessage['metrics'];
+    let finishReason: string | undefined;
 
     try {
       const resp = await fetch('/api/services/chat', {
@@ -325,7 +331,10 @@ export function ChatWorkspace({
               ? {
                   ...t,
                   updatedAt: Date.now(),
-                  messages: [...history, { role: 'assistant', content: reply, reasoning, metrics }],
+                  messages: [
+                    ...history,
+                    { role: 'assistant', content: reply, reasoning, metrics, ...(finishReason ? { finishReason } : {}) },
+                  ],
                 }
               : t,
           ),
@@ -354,7 +363,11 @@ export function ChatWorkspace({
               } else if (currentEvent === 'error') {
                 setError(parsed.error || tx('Generation interrupted', '生成中断'));
               } else {
-                const deltaObj = parsed?.choices?.[0]?.delta || {};
+                const choice0 = parsed?.choices?.[0];
+                if (typeof choice0?.finish_reason === 'string' && choice0.finish_reason) {
+                  finishReason = choice0.finish_reason;
+                }
+                const deltaObj = choice0?.delta || {};
                 const deltaReason = deltaObj.reasoning_content || deltaObj.reasoning;
                 if (deltaReason) {
                   reasoning += deltaReason;
@@ -379,7 +392,23 @@ export function ChatWorkspace({
         }
       } else {
         setError(err instanceof Error ? err.message : tx('Chat request failed', '对话请求失败'));
-        setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, messages: history } : t)));
+        const canRollbackUser =
+          Boolean(options?.rollbackUserOnPreTokenError) &&
+          !reply &&
+          !reasoning &&
+          history.length > 0 &&
+          history[history.length - 1].role === 'user';
+        if (canRollbackUser) {
+          const failedUser = history[history.length - 1];
+          const prevHistory = history.slice(0, -1);
+          setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, messages: prevHistory } : t)));
+          setInput((cur) => (cur.trim() ? cur : failedUser.content));
+          if (failedUser.images && failedUser.images.length > 0) {
+            setPendingImages((cur) => (cur.length > 0 ? cur : failedUser.images || []));
+          }
+        } else {
+          setThreads((prev) => prev.map((t) => (t.id === threadId ? { ...t, messages: history } : t)));
+        }
       }
     } finally {
       abortRef.current = null;
@@ -437,17 +466,38 @@ export function ChatWorkspace({
     const nextHistory: ChatMessage[] = [...thread.messages, userMsg];
     setInput('');
     setPendingImages([]);
-    await streamCompletion(thread.id, nextHistory, thread.settings || DEFAULT_CHAT_SETTINGS);
+    await streamCompletion(thread.id, nextHistory, thread.settings || DEFAULT_CHAT_SETTINGS, {
+      rollbackUserOnPreTokenError: true,
+    });
   };
 
-  const handleRegenerate = async () => {
+  const handleRegenerate = async (overrideSettings?: Partial<ChatSettings>) => {
     if (streaming || !activeThread || !activeService || activeThread.messages.length === 0) return;
     const msgs = [...activeThread.messages];
     if (msgs[msgs.length - 1].role === 'assistant') {
       msgs.pop();
     }
     if (msgs.length === 0 || msgs[msgs.length - 1].role !== 'user') return;
-    await streamCompletion(activeThread.id, msgs, activeThread.settings || DEFAULT_CHAT_SETTINGS);
+    const nextSettings: ChatSettings = {
+      ...(activeThread.settings || DEFAULT_CHAT_SETTINGS),
+      ...(overrideSettings || {}),
+    };
+    if (overrideSettings) {
+      updateSettings(overrideSettings);
+    }
+    await streamCompletion(activeThread.id, msgs, nextSettings);
+  };
+
+  const handleContinueTruncated = async () => {
+    if (streaming || !activeThread || !activeService) return;
+    const prompt = tx(
+      'Please continue right from where you stopped without repeating previous text.',
+      '请从刚才中断的地方继续输出，不要重复已写内容。',
+    );
+    const nextHistory: ChatMessage[] = [...activeThread.messages, { role: 'user', content: prompt }];
+    await streamCompletion(activeThread.id, nextHistory, activeThread.settings || DEFAULT_CHAT_SETTINGS, {
+      rollbackUserOnPreTokenError: true,
+    });
   };
 
   const handleCopyMsg = async (idx: number, text: string) => {
@@ -860,6 +910,54 @@ export function ChatWorkspace({
                         reasoning={m.reasoning}
                         streaming={isAssistantStreaming}
                       />
+                      {!isAssistantStreaming && m.finishReason === 'length' && (
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-warn-line bg-warn-soft px-3 py-2 text-[13px] text-warn">
+                          <span>
+                            {!m.content && m.reasoning
+                              ? tx(
+                                  `Reasoning used all ${settings.maxTokens} output tokens before writing the final answer.`,
+                                  `思考过程已用满单次输出上限（${settings.maxTokens} tokens），尚未输出正文。`,
+                                )
+                              : tx(
+                                  `Output hit the ${settings.maxTokens}-token limit and was truncated.`,
+                                  `已达到单次输出上限（${settings.maxTokens} tokens），回答被截断。`,
+                                )}
+                          </span>
+                          {isLast && !streaming && activeService && (
+                            <div className="flex items-center gap-1.5">
+                              {settings.maxTokens < 32768 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const nextLimit =
+                                      MAX_TOKEN_OPTIONS.find((tk) => tk > settings.maxTokens) || 32768;
+                                    void handleRegenerate({ maxTokens: nextLimit });
+                                  }}
+                                  className="rounded border border-warn-line bg-surface px-2 py-0.5 text-[12.5px] font-medium text-ink transition hover:border-ink"
+                                >
+                                  {(() => {
+                                    const nextLimit =
+                                      MAX_TOKEN_OPTIONS.find((tk) => tk > settings.maxTokens) || 32768;
+                                    return tx(
+                                      `Retry with ${nextLimit / 1024}K`,
+                                      `升到 ${nextLimit / 1024}K 重试`,
+                                    );
+                                  })()}
+                                </button>
+                              )}
+                              {m.content && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleContinueTruncated()}
+                                  className="rounded border border-warn-line bg-surface px-2 py-0.5 text-[12.5px] font-medium text-ink transition hover:border-ink"
+                                >
+                                  {tx('Continue', '继续生成')}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
 

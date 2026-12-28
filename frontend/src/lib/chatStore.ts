@@ -13,6 +13,7 @@ export interface ChatMessage {
   reasoning?: string;
   images?: string[];
   metrics?: ChatMetrics;
+  finishReason?: string;
 }
 
 export interface ChatSettings {
@@ -71,7 +72,7 @@ export const SYSTEM_PRESETS = getSystemPresets('en');
 export const DEFAULT_CHAT_SETTINGS: ChatSettings = {
   systemPrompt: '',
   temperature: 0.7,
-  maxTokens: 4096,
+  maxTokens: 8192,
   enableThinking: false,
 };
 

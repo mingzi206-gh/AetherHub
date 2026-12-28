@@ -319,6 +319,84 @@ class GatewayUpgradesTests(unittest.IsolatedAsyncioTestCase):
             st_after = await (await client.get('/api/state', headers={'Host': self.host_hdr})).json()
             self.assertEqual(st_after['gateway']['active_count'], 0)
 
+    async def test_service_chat_retries_stale_socket_and_clamps_32k_max_tokens(self):
+        from aiohttp import ServerDisconnectedError
+        import app as backend_app
+        from routes import gateway_v1
+
+        self.assertTrue(gateway_v1._is_ephemeral_tunnel_url('https://abc.run.pinggy-free.link/v1/chat/completions'))
+        self.assertTrue(gateway_v1._is_ephemeral_tunnel_url('https://demo.trycloudflare.com/v1'))
+        self.assertFalse(gateway_v1._is_ephemeral_tunnel_url('http://127.0.0.1:18192/v1'))
+
+        app = self._build_app({
+            'wb-pinggy-sim': {
+                'id': 'wb-pinggy-sim',
+                'kind': 'language',
+                'title': 'NemoChonk 95B',
+                'machine': 'colab-a100',
+                'status': 'ready',
+                'base_url': self.ok_base,
+                'model': 'nemochonk-live',
+                'context': 16384,
+                'key': 'sk-pinggy-sim',
+                'client_model_id': 'nemochonk-95b-test',
+            },
+        })
+        async with TestClient(TestServer(app)) as client:
+            st = await (await client.get('/api/state', headers={'Host': self.host_hdr})).json()
+            csrf = st['csrf']
+            api_headers = {'Host': self.host_hdr, 'Origin': self.origin, 'X-Workbench-Token': csrf}
+
+            real_http = app[backend_app.HTTP_LOCAL_CLIENT_KEY]
+            orig_post = real_http.post
+            post_attempts = []
+
+            class _FlakyPostCM:
+                def __init__(self, idx, args, kwargs):
+                    self._idx = idx
+                    self._args = args
+                    self._kwargs = kwargs
+                    self._inner = None
+
+                async def __aenter__(self):
+                    if self._idx == 0:
+                        raise ServerDisconnectedError('Simulated closed Pinggy keep-alive socket')
+                    self._inner = orig_post(*self._args, **self._kwargs)
+                    return await self._inner.__aenter__()
+
+                async def __aexit__(self, *exc):
+                    if self._inner is not None:
+                        return await self._inner.__aexit__(*exc)
+                    return False
+
+            def flaky_post(*args, **kwargs):
+                idx = len(post_attempts)
+                post_attempts.append((idx, dict(kwargs.get('headers') or {})))
+                return _FlakyPostCM(idx, args, kwargs)
+
+            real_http.post = flaky_post
+            try:
+                chat_r = await client.post(
+                    '/api/services/chat',
+                    headers=api_headers,
+                    json={
+                        'service_id': 'wb-pinggy-sim',
+                        'max_tokens': 32768,
+                        'messages': [{'role': 'user', 'content': 'Second turn after idle tunnel'}],
+                    },
+                )
+            finally:
+                real_http.post = orig_post
+
+            self.assertEqual(chat_r.status, 200)
+            sse_text = await chat_r.text()
+            self.assertIn('event: metrics', sse_text)
+            # First attempt failed with stale socket; second attempt retried automatically with Connection: close
+            self.assertEqual(len(post_attempts), 2)
+            self.assertEqual(post_attempts[1][1].get('Connection'), 'close')
+            # Requested 32768 clamped safely against context=16384 -> 16384 - 512 = 15872
+            self.assertEqual(self.upstream_calls[-1][1]['max_tokens'], 15872)
+
 
 class KaggleLlamaDualT4Tests(unittest.TestCase):
     def test_kaggle_llama_dual_t4_and_qwen4_35b_128k_admission(self):
