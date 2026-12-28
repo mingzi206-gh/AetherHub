@@ -89,7 +89,11 @@ accel_enum = getattr(Accelerator, accel_key, None)
 if accel_enum is None:
     print(json.dumps({'ok': False, 'code': 'unsupported_accelerator', 'error': f'Unsupported accelerator: {accel_key}'}))
     raise SystemExit(0)
-shape_enum = Shape.HIGH_RAM if str(shape_name or '').strip().upper() == 'HIGH_RAM' else Shape.STANDARD
+# Google Colab only accepts shape=hm (HIGH_RAM) on A100/T4; G4/H100/L4/TPU require Shape.STANDARD.
+if accel_key in ('A100', 'T4') and str(shape_name or '').strip().upper() == 'HIGH_RAM':
+    shape_enum = Shape.HIGH_RAM
+else:
+    shape_enum = Shape.STANDARD
 try:
     ccu_floor = max(0.0, float(ccu_floor_raw or 0.0))
 except (TypeError, ValueError):
@@ -99,13 +103,57 @@ is_paid = str(is_paid_raw or '').strip().lower() in ('1', 'true', 'yes')
 with sess:
     cli = Client(Prod(), sess)
     ccu_balance = None
+    eligible_set = None
+    ineligible_set = set()
     try:
-        usage = cli.get_consumption_user_info()
-        bal = getattr(usage, 'paid_compute_units_balance', None)
-        if isinstance(bal, (int, float)):
-            ccu_balance = round(float(bal), 2)
+        raw_ccu = cli._issue_request(f'{cli.colab_domain.rstrip("/")}/tun/m/ccu-info', schema=None)
+        if not isinstance(raw_ccu, dict):
+            raw_resp = sess.get(
+                f'{cli.colab_domain.rstrip("/")}/tun/m/ccu-info',
+                params={'authuser': '0'},
+                headers={'Accept': 'application/json', 'X-Colab-Client-Agent': 'vscode'},
+                timeout=15,
+            )
+            if raw_resp.ok:
+                txt = raw_resp.text.lstrip()
+                if txt.startswith(")]}'"):
+                    txt = txt.split('\n', 1)[1] if '\n' in txt else txt[4:]
+                raw_ccu = json.loads(txt)
+        if isinstance(raw_ccu, dict):
+            bal = raw_ccu.get('currentBalance')
+            if isinstance(bal, (int, float)):
+                ccu_balance = round(float(bal), 2)
+            elig_items = []
+            for key in ('eligibleGpus', 'eligibleTpus', 'eligibleAccelerators'):
+                vals = raw_ccu.get(key)
+                if isinstance(vals, list):
+                    elig_items.extend(str(v).strip().upper() for v in vals if str(v).strip())
+            if elig_items:
+                eligible_set = set(elig_items)
+            inelig_vals = raw_ccu.get('ineligibleGpus')
+            if isinstance(inelig_vals, list):
+                ineligible_set.update(str(v).strip().upper() for v in inelig_vals if str(v).strip())
     except Exception:
         pass
+    if ccu_balance is None:
+        try:
+            usage = cli.get_consumption_user_info()
+            bal = getattr(usage, 'paid_compute_units_balance', None)
+            if isinstance(bal, (int, float)):
+                ccu_balance = round(float(bal), 2)
+        except Exception:
+            pass
+    if accel_key in ineligible_set or (eligible_set is not None and accel_key not in eligible_set and accel_key != 'T4'):
+        elig_desc = ', '.join(sorted(eligible_set)) if eligible_set else 'unknown'
+        print(json.dumps({
+            'ok': False,
+            'code': 'ineligible_gpu',
+            'account': account,
+            'accelerator': accel_key,
+            'ccu_balance': ccu_balance,
+            'error': f'账号套餐不支持 {accel_key}（可用: {elig_desc}），后续轮次自动跳过。',
+        }, ensure_ascii=False))
+        raise SystemExit(0)
     if is_paid and ccu_floor > 0.0:
         if ccu_balance is None:
             print(json.dumps({
@@ -168,20 +216,27 @@ with sess:
         ename = type(exc).__name__
         status = getattr(exc, 'status_code', None) or getattr(exc, 'status', None)
         resp = getattr(exc, 'response', None)
+        req = getattr(exc, 'request', None)
+        method = str(getattr(req, 'method', '') or '').upper()
+        reason = str(getattr(resp, 'reason', '') or '').strip()
         if status is None and resp is not None:
             status = getattr(resp, 'status_code', None)
         msg = str(exc or '')
-        low = (ename + ' ' + msg).lower()
+        body = str(getattr(exc, 'response_body', '') or '')
+        low = (ename + ' ' + msg + ' ' + body + ' ' + reason).lower()
         if status == 412 or 'toomanyassignments' in low or 'too many' in low:
             code = 'too_many_assignments'
         elif status == 429 or 'rate' in low or 'quota' in low or 'limit' in low:
             code = 'rate_limited'
         elif status in (401, 403) or 'unauthorized' in low or 'forbidden' in low:
             code = 'auth_error'
-        elif 'unavailable' in low or 'capacity' in low or 'denylist' in low or 'not available' in low:
+        elif status == 503 or 'unavailable' in low or 'capacity' in low or 'denylist' in low or 'not available' in low:
             code = 'unavailable'
         else:
             code = 'assign_failed'
+        short_err = f'HTTP {status} {reason}'.strip() if status else f'{ename}: {msg[:160]}'
+        if method and status:
+            short_err = f'{short_err} ({method} /tun/m/assign)'
         print(json.dumps({
             'ok': False,
             'code': code,
@@ -189,7 +244,7 @@ with sess:
             'account': account,
             'accelerator': accel_key,
             'ccu_balance': ccu_balance,
-            'error': f'{ename}: {msg[:180]}' if msg else ename,
+            'error': short_err[:180],
         }, ensure_ascii=False))
 """
 
@@ -1131,6 +1186,7 @@ class ColabAcquireQueue:
         disqualified_accounts: set[str] = run_cfg.setdefault('disqualified_accounts', set())
         attempts_by_account: dict[str, int] = run_cfg.setdefault('attempts_by_account', {})
         timed_out_pre_eps: dict[str, set[str]] = run_cfg.setdefault('timed_out_pre_eps', {})
+        ineligible_pairs: set[tuple[str, str]] = run_cfg.setdefault('ineligible_pairs', set())
 
         with self._lock:
             if not self._is_active_run_locked(gen, cancel_event):
@@ -1422,6 +1478,8 @@ class ColabAcquireQueue:
                     return True
                 if acc in blocked_accounts_this_round or acc in disqualified_accounts:
                     continue
+                if (acc, wanted_gpu) in ineligible_pairs:
+                    continue
                 now_chk = float(self._clock())
                 rem_budget = self._remaining_budget(expires_at) if expires_at > 0 else DEFAULT_ASSIGN_TIMEOUT_SEC
                 if expires_at > 0 and rem_budget <= 0:
@@ -1637,14 +1695,23 @@ class ColabAcquireQueue:
                         )
                         self.broadcast('state')
                         return True
+                if code == 'ineligible_gpu':
+                    ineligible_pairs.add((acc, wanted_gpu))
+                    # Preflight rejected by tier before cli.assign(); do not consume per-account assign budget
+                    attempts_by_account[acc] = max(0, int(attempts_by_account.get(acc, 1)) - 1)
                 if code in {'too_many_assignments', 'auth_error', 'rate_limited', 'ccu_below_floor', 'ccu_balance_unknown'}:
                     blocked_accounts_this_round.add(acc)
                 if code == 'auth_error':
                     disqualified_accounts.add(acc)
 
         # If every candidate account has been disqualified (rate-limit cap / attempt budget / orphan / auth), stop cleanly
-        if all(acc in disqualified_accounts for acc in candidate_accounts):
-            summary = '；'.join(round_notes[:4]) or '所有候选账号已达安全保护上限或存在异常'
+        active_gpus = [g for g in gpu_order if not (_is_paid_colab_accelerator(g) and not allow_paid)]
+        all_pairs_ineligible = bool(active_gpus) and all(
+            (acc in disqualified_accounts) or all((acc, g) in ineligible_pairs for g in active_gpus)
+            for acc in candidate_accounts
+        )
+        if all(acc in disqualified_accounts for acc in candidate_accounts) or all_pairs_ineligible:
+            summary = '；'.join(round_notes[:4]) or '所有候选账号已达安全保护上限或套餐均不支持所选显卡'
             with self._lock:
                 if self._is_active_run_locked(gen, cancel_event):
                     self._finish_locked(

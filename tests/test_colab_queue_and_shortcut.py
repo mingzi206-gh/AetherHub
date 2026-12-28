@@ -697,6 +697,88 @@ class ColabAcquireQueueTests(unittest.TestCase):
         # Shared per-account lock returns identical lock instance for same normalized account
         self.assertIs(reg.account_assign_lock('account1'), reg.account_assign_lock('token.account1.json'))
 
+    def test_assign_snippet_enforces_standard_shape_for_g4_h100_l4_and_skips_ineligible_pairs(self) -> None:
+        from compute.colab_queue import _ASSIGN_ONE_SNIPPET
+
+        # Verify snippet guards Shape.HIGH_RAM to A100/T4 only and checks ccu-info ineligibleGpus
+        self.assertIn("if accel_key in ('A100', 'T4')", _ASSIGN_ONE_SNIPPET)
+        self.assertIn("ineligibleGpus", _ASSIGN_ONE_SNIPPET)
+
+        # Cross-round ineligible_gpu caching: account1 rejects H100 once, skipped on round 2 without wasting budget
+        self._accounts = ['token.account1.json', 'token.account2.json']
+        calls: list[tuple[str, str]] = []
+
+        def fake_assign(account: str, accel: str, shape: str, **kwargs) -> dict:
+            calls.append((account, accel))
+            if account == 'token.account1.json' and accel == 'H100':
+                return {'ok': False, 'code': 'ineligible_gpu', 'error': 'Account tier excludes H100'}
+            return {'ok': False, 'code': 'unavailable', 'error': 'HTTP 503 Service Unavailable'}
+
+        q = self._make_queue(assign_fn=fake_assign)
+        ev = threading.Event()
+        run_cfg = {
+            'gpu_order': ['H100'],
+            'account': '',
+            'shape': 'STANDARD',
+            'allow_paid': True,
+            'warm_policy': 'disabled',
+            'auto_unassign': True,
+            'min_vram_gb': 80,
+            'sliding_idle_minutes': 20.0,
+            'hard_ttl_minutes': 120.0,
+            'label': '',
+            'expires_at': self.clock.now + 1800.0,
+        }
+        with q._lock:
+            q._generation = 1
+            q._active_cancel = ev
+            q._state['running'] = True
+        # Round 1: tries both account1 (ineligible_gpu) and account2 (unavailable)
+        self.assertFalse(q._run_one_cycle(1, ev, run_cfg))
+        self.assertEqual(calls, [('token.account1.json', 'H100'), ('token.account2.json', 'H100')])
+        self.assertEqual(run_cfg['attempts_by_account'].get('token.account1.json', 0), 0)
+        # Round 2: skips account1/H100 permanently, only probes account2/H100
+        self.clock.now += 45.0
+        self.assertFalse(q._run_one_cycle(1, ev, run_cfg))
+        self.assertEqual(
+            calls,
+            [
+                ('token.account1.json', 'H100'),
+                ('token.account2.json', 'H100'),
+                ('token.account2.json', 'H100'),
+            ],
+        )
+
+    def test_queue_stops_cleanly_when_all_accounts_ineligible_for_requested_gpus(self) -> None:
+        self._accounts = ['token.account1.json']
+
+        def fake_assign(account: str, accel: str, shape: str, **kwargs) -> dict:
+            return {'ok': False, 'code': 'ineligible_gpu', 'error': 'Account tier excludes H100'}
+
+        q = self._make_queue(assign_fn=fake_assign)
+        ev = threading.Event()
+        run_cfg = {
+            'gpu_order': ['H100'],
+            'account': '',
+            'shape': 'STANDARD',
+            'allow_paid': True,
+            'warm_policy': 'disabled',
+            'auto_unassign': True,
+            'min_vram_gb': 80,
+            'sliding_idle_minutes': 20.0,
+            'hard_ttl_minutes': 120.0,
+            'label': '',
+            'expires_at': self.clock.now + 1800.0,
+        }
+        with q._lock:
+            q._generation = 1
+            q._active_cancel = ev
+            q._state['running'] = True
+        self.assertTrue(q._run_one_cycle(1, ev, run_cfg))
+        st = q.status()
+        self.assertEqual(st['state'], 'stopped')
+        self.assertFalse(st['running'])
+
 
 class DesktopShortcutTests(unittest.TestCase):
     def setUp(self) -> None:
