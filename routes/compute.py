@@ -601,6 +601,50 @@ def register(app, ctx):
     app.router.add_get('/api/compute/auth/remote-browser/qr', remote_browser_qr_image)
     app.router.add_post('/api/compute/auth/remote-browser/action', remote_browser_action)
     app.router.add_post('/api/compute/auth/remote-browser/stop', remote_browser_stop)
+    async def desktop_shortcut_get(request):
+        import desktop_shortcut
+
+        if not _is_strict_loopback_request(request, ctx.config):
+            return web.json_response({'ok': True, 'supported': False, 'exists': False, 'desktop_exists': False, 'start_menu_exists': False})
+        res = await asyncio.to_thread(desktop_shortcut.shortcut_status, ctx.root)
+        return web.json_response(res)
+
+    async def desktop_shortcut_create(request):
+        import desktop_shortcut
+
+        if not _is_strict_loopback_request(request, ctx.config):
+            return web.json_response(
+                {'error': '安全限制：仅允许本机回环桌面环境创建快捷方式。'},
+                status=403,
+            )
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        res = await asyncio.to_thread(
+            desktop_shortcut.create_shortcuts,
+            ctx.root,
+            desktop=body.get('desktop', True) is not False,
+            start_menu=body.get('start_menu', True) is not False,
+        )
+        return web.json_response(res)
+
+    async def desktop_shortcut_remove(request):
+        import desktop_shortcut
+
+        if not _is_strict_loopback_request(request, ctx.config):
+            return web.json_response(
+                {'error': '安全限制：仅允许本机回环桌面环境移除快捷方式。'},
+                status=403,
+            )
+        res = await asyncio.to_thread(desktop_shortcut.remove_shortcuts, ctx.root)
+        return web.json_response(res)
+
     app.router.add_post('/api/compute/kaggle/configure', kaggle_configure)
     app.router.add_post('/api/compute/ssh', ssh_add)
     app.router.add_delete('/api/compute/ssh/{identity}', ssh_remove)
+    app.router.add_get('/api/desktop/shortcut', desktop_shortcut_get)
+    app.router.add_post('/api/desktop/shortcut', desktop_shortcut_create)
+    app.router.add_delete('/api/desktop/shortcut', desktop_shortcut_remove)

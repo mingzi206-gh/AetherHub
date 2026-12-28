@@ -2654,9 +2654,9 @@ def main(argv=None):
     parser.add_argument(
         'command',
         nargs='?',
-        choices=['up', 'desktop', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import', 'agent', 'run', 'colab', 'task', 'acquire', 'upgrade'],
+        choices=['up', 'desktop', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import', 'agent', 'run', 'colab', 'task', 'acquire', 'upgrade', 'shortcut'],
         default='up',
-        help='Subcommand: up/desktop, serve, open, doctor, auth, pair, sync-export/sync-import, agent, run, colab, task, acquire, upgrade, status, stop',
+        help='Subcommand: up/desktop, serve, open, doctor, auth, pair, sync-export/sync-import, agent, run, colab, task, acquire, upgrade, shortcut, status, stop',
     )
     parser.add_argument('target', nargs='?', default='', help='Target (auth: modelscope/radeon/colab/kaggle; agent: install/uninstall/status; run: claude/codex; colab: list/adopt/lease/unassign; task: submit/status/list/cancel)')
     parser.add_argument('extra', nargs='*', help='Extra positional arguments (e.g. `agent install antigravity` or `run claude -- --help`)')
@@ -2738,6 +2738,10 @@ def main(argv=None):
     # Explicit upgrade options
     parser.add_argument('--check', action='store_true', help='upgrade 模式：仅联网检查最新版本与升级指引，不执行升级')
     parser.add_argument('--force', action='store_true', help='upgrade 模式：即使存在运行中的模型/任务或已是最新版仍强制执行升级')
+    # Desktop shortcut options
+    parser.add_argument('--remove', action='store_true', help='shortcut 模式：移除已创建的桌面与开始菜单快捷方式')
+    parser.add_argument('--no-desktop', action='store_true', help='shortcut 模式：跳过创建桌面快捷方式')
+    parser.add_argument('--no-start-menu', action='store_true', help='shortcut 模式：跳过创建开始菜单/应用菜单快捷方式')
     args, unknown_extra = parser.parse_known_args(argv)
     if unknown_extra and args.command != 'run':
         parser.error(f"unrecognized arguments: {' '.join(unknown_extra)}")
@@ -2776,6 +2780,36 @@ def main(argv=None):
         return _cli_acquire(config, args, data_dir, raw_argv=argv)
     if args.command == 'upgrade':
         return _cli_upgrade(config, args, data_dir)
+    if args.command == 'shortcut':
+        import desktop_shortcut
+        sub = (args.target or '').strip().lower()
+        if args.status or sub == 'status':
+            res = desktop_shortcut.shortcut_status(data_dir)
+        elif args.remove or sub in {'remove', 'delete', 'uninstall'}:
+            res = desktop_shortcut.remove_shortcuts(data_dir)
+        else:
+            res = desktop_shortcut.create_shortcuts(
+                data_dir,
+                desktop=not args.no_desktop,
+                start_menu=not args.no_start_menu,
+                code_root=ROOT,
+            )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if args.status or sub == 'status':
+                print(f"AetherHub shortcuts ({res.get('platform')}): desktop={res.get('desktop_exists')} start_menu={res.get('start_menu_exists')}")
+                if res.get('desktop_path'):
+                    print(f"  Desktop   : {res['desktop_path']}")
+                if res.get('start_menu_path'):
+                    print(f"  StartMenu : {res['start_menu_path']}")
+            elif args.remove or sub in {'remove', 'delete', 'uninstall'}:
+                removed = res.get('removed') or []
+                print('Removed shortcuts: ' + (', '.join(removed) if removed else '(none)'))
+            else:
+                created = res.get('created') or []
+                print('Created shortcuts: ' + (', '.join(created) if created else '(none)'))
+        return 0
     if args.command == 'agent':
         import agent_bridge
         sub = (args.target or 'status').strip().lower()

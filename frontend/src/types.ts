@@ -251,6 +251,83 @@ export interface ColabLeasesSnapshot {
   churn_by_account?: Record<string, ColabAccountChurn>;
 }
 
+export interface ColabQueueHistoryItem {
+  ts: number;
+  attempt: number;
+  account?: string;
+  accelerator?: string;
+  status: string;
+  detail: string;
+}
+
+export interface ColabQueueAcquiredRuntime {
+  mode: 'assigned' | 'warm_reused' | string;
+  account: string;
+  account_label?: string;
+  endpoint: string;
+  accelerator: string;
+  shape?: string;
+  vram_gb?: number;
+  estimated_ccu_per_hour?: number;
+  ccu_balance?: number | null;
+  lease?: ColabLeaseItem | null;
+}
+
+export interface ColabQueueStatus {
+  running: boolean;
+  state: 'idle' | 'queued' | 'checking' | 'acquired' | 'stopped' | 'timeout' | 'error' | string;
+  gpu_order: string[];
+  account: string;
+  shape: 'HIGH_RAM' | 'STANDARD' | string;
+  interval_sec: number;
+  max_minutes: number;
+  allow_paid: boolean;
+  prefer_warm: boolean;
+  sliding_idle_minutes: number;
+  hard_ttl_minutes: number;
+  attempt: number;
+  started_at?: number | null;
+  expires_at?: number | null;
+  next_attempt_at?: number | null;
+  finished_at?: number | null;
+  next_attempt_in_sec?: number | null;
+  remaining_queue_sec?: number | null;
+  min_interval_sec?: number;
+  supported_gpus?: string[];
+  last_message: string;
+  last_error: string;
+  acquired_runtime?: ColabQueueAcquiredRuntime | null;
+  history: ColabQueueHistoryItem[];
+}
+
+export interface ColabRuntimeLiveItem {
+  account: string;
+  account_label?: string;
+  endpoint: string;
+  runtime_id?: string;
+  accelerator: string;
+  estimated_ccu_per_hour?: number;
+  ccu_balance?: number | null;
+  managed_by_aetherhub?: boolean;
+  service_id?: string | null;
+  adopted?: boolean;
+  lease?: ColabLeaseItem | null;
+  burning_warning?: boolean;
+}
+
+export interface DesktopShortcutStatus {
+  ok?: boolean;
+  supported: boolean;
+  platform?: string;
+  desktop_exists: boolean;
+  start_menu_exists: boolean;
+  exists: boolean;
+  desktop_path?: string;
+  start_menu_path?: string;
+  created?: string[];
+  removed?: string[];
+}
+
 export interface HandoverPolicy {
   alias: string;
   enabled: boolean;
@@ -369,6 +446,7 @@ export interface AppState {
   };
   local: LocalSnapshot;
   colab_settings?: ColabSettings;
+  colab_queue?: ColabQueueStatus;
   hub_tokens?: {
     hf_configured: boolean;
     hf_source: 'saved' | 'env' | 'none';
