@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowDown01Icon, ArrowLeft01Icon, ArrowRight01Icon, Cancel01Icon, FolderOpenIcon, Layers01Icon, Link02Icon, Loading03Icon, PlusSignIcon, RocketIcon, SparklesIcon, Tick02Icon } from '@hugeicons/core-free-icons';
-import type { DeployPlanItem, DeployPlanResponse, HfInspectResponse } from '../types';
+import type { DeployPlanItem, DeployPlanResponse, HfInspectResponse, PlacementAssessment } from '../types';
 import { apiRequest } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { ComputeTargetStep } from './deploy/ComputeTargetStep';
@@ -31,6 +31,7 @@ const COLAB_VRAM_MAP: Record<string, number> = {
 export function DeployWorkspace({
   initialModel,
   initialSourceMode = 'library',
+  swapTargetService = null,
   returnLabel,
   state,
   platforms,
@@ -49,6 +50,7 @@ export function DeployWorkspace({
   const [savingColabInline, setSavingColabInline] = useState(false);
   const [pickingLocal, setPickingLocal] = useState<'main' | 'mmproj' | null>(null);
   const [importingLocalRow, setImportingLocalRow] = useState(false);
+  const [placementCheck, setPlacementCheck] = useState<PlacementAssessment | null>(null);
 
   const validModels = useMemo(
     () => state.catalog.models.filter((m) => !m.deployment_issue),
@@ -716,14 +718,25 @@ export function DeployWorkspace({
 
   useEffect(() => {
     const first = makeRow(initialModel, initialSourceMode);
+    if (swapTargetService) {
+      first.machine = swapTargetService.machine;
+      first.placementMode = 'swap';
+      first.replaceServices = [swapTargetService.id];
+      first.colabAccount = swapTargetService.colab_account || undefined;
+      first.targetColabEndpoint = swapTargetService.colab_endpoint || undefined;
+      first.swapFromTitle = swapTargetService.title;
+      first.userTouched = true;
+      const ssh = state.release.machines.find((m) => m.id === swapTargetService.machine);
+      if (ssh?.devices[0]) first.devices = [ssh.devices[0].uuid];
+    }
     setRows([first]);
     setActiveIdx(0);
     setColabPanelOpen(false);
     setColabExpanded(false);
-    if (first.sourceMode === 'library' && first.model) {
+    if (first.sourceMode === 'library' && first.model && !swapTargetService) {
       void requestPlanForModel(first.key, first.model, true);
     }
-  }, [initialModel, initialSourceMode]);
+  }, [initialModel, initialSourceMode, swapTargetService]);
 
   useEffect(() => {
     if (!rows.length || Object.keys(platforms).length === 0) return;
@@ -745,6 +758,67 @@ export function DeployWorkspace({
   }, [platforms]);
 
   const safeIdx = rows.length ? Math.min(activeIdx, rows.length - 1) : 0;
+  const activeRow = rows[safeIdx];
+
+  useEffect(() => {
+    if (!activeRow || activeRow.raceEnabled || !activeRow.machine || !activeRow.model || activeRow.sourceMode !== 'library') {
+      setPlacementCheck(null);
+      return;
+    }
+    const hasOccupants = state.release.services.some(
+      (s) => s.status === 'ready' && s.machine === activeRow.machine,
+    );
+    if (!hasOccupants) {
+      setPlacementCheck(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void apiRequest<PlacementAssessment>('/api/deployments/placement-check', {
+        body: {
+          model: activeRow.model,
+          machine: activeRow.machine,
+          context: activeRow.context,
+          devices: activeRow.devices,
+          ...(activeRow.colabAccount ? { colab_account: activeRow.colabAccount } : {}),
+        },
+      })
+        .then((res) => {
+          if (cancelled) return;
+          setPlacementCheck(res);
+          if (!swapTargetService && res.occupants.length > 0 && !activeRow.placementMode) {
+            setRows((prev) =>
+              prev.map((item, i) =>
+                i === safeIdx && !item.placementMode
+                  ? {
+                      ...item,
+                      placementMode: res.can_cohost ? 'cohost' : 'swap',
+                      replaceServices: res.can_cohost ? undefined : res.occupants.map((o) => o.id),
+                    }
+                  : item,
+              ),
+            );
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setPlacementCheck(null);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    activeRow?.machine,
+    activeRow?.model,
+    activeRow?.context,
+    activeRow?.colabAccount,
+    activeRow?.raceEnabled,
+    activeRow?.sourceMode,
+    state.release.services,
+    safeIdx,
+    swapTargetService,
+  ]);
 
   const submitBlocker = useMemo(() => {
     if (!rows.length) return tx('Add at least one deployment item', '请添加部署项');
@@ -766,6 +840,20 @@ export function DeployWorkspace({
         ) {
           return tx('Select a quantization file', '请选择量化版本');
         }
+      }
+      if (r.raceEnabled) {
+        const picked = r.raceMachines || [];
+        if (picked.length < 2) {
+          return tx('Select at least 2 candidate nodes to race', '多卡竞速至少需要勾选 2 个候选算力节点');
+        }
+        const ranked = buildRankedTargets(r);
+        for (const mid of picked) {
+          const t = ranked.find((x) => x.id === mid);
+          if (t && t.kind === 'cloud' && platforms[t.id] && !t.loggedIn) {
+            return tx(`Sign in to "${t.name}" before racing it`, `请先登录「${t.name}」再加入竞速`);
+          }
+        }
+        continue;
       }
       if (!r.machine) return tx('Select a compute node', '请选择算力节点');
       if (r.machine === 'colab-a100') {
@@ -795,7 +883,7 @@ export function DeployWorkspace({
   }, [rows, platforms, localEngineReady, state, isZh]);
 
   const hasPaidColab = useMemo(
-    () => rows.some((r) => r.machine === 'colab-a100'),
+    () => rows.some((r) => (r.raceEnabled ? (r.raceMachines || []).includes('colab-a100') : r.machine === 'colab-a100')),
     [rows],
   );
 
@@ -1017,6 +1105,9 @@ export function DeployWorkspace({
         devices: string[];
         colab_account?: string;
         colab_gpu_order?: string[];
+        placement_mode?: 'auto' | 'cohost' | 'swap';
+        replace_services?: string[];
+        target_colab_endpoint?: string;
       }> = [];
 
       for (const row of rows) {
@@ -1106,13 +1197,46 @@ export function DeployWorkspace({
           finalModelId.startsWith('hf-image:') ||
           webappPresets.some((w) => w.id === finalModelId);
         const colabOrderOverride =
-          finalMachine === 'colab-a100'
+          finalMachine === 'colab-a100' || (row.raceEnabled && (row.raceMachines || []).includes('colab-a100'))
             ? row.colabGpuMode === 'single' && row.colabGpuSingle
               ? [row.colabGpuSingle]
               : row.colabGpuOrder?.length
                 ? row.colabGpuOrder
                 : undefined
             : undefined;
+
+        if (rows.length === 1 && row.raceEnabled && (row.raceMachines?.length ?? 0) >= 2 && !isVisualOrApp) {
+          const candidates = (row.raceMachines || []).map((mid) => {
+            const ssh = state.release.machines.find((m) => m.id === mid);
+            return {
+              machine: mid,
+              devices: ssh?.devices[0] ? [ssh.devices[0].uuid] : [],
+              ...((mid === 'colab-a100' || mid === 'colab-t4') && row.colabAccount
+                ? { colab_account: row.colabAccount }
+                : {}),
+              ...(mid === 'colab-a100' && colabOrderOverride ? { colab_gpu_order: colabOrderOverride } : {}),
+            };
+          });
+          await apiRequest('/api/deployments/race', {
+            body: {
+              model: finalModelId,
+              context: row.context,
+              candidates,
+              win_on: row.raceWinOn || 'gpu_acquired',
+              auto_fallback: true,
+              placement_mode: 'auto',
+            },
+          });
+          onNotify(
+            tx(
+              `Started ${candidates.length}-node parallel GPU race`,
+              `已发起 ${candidates.length} 路多卡并发竞速部署，率先抢到算力的节点将自动胜出`,
+            ),
+          );
+          onSubmitted();
+          return;
+        }
+
         resolvedRows.push({
           model: finalModelId,
           machine: finalMachine,
@@ -1122,15 +1246,23 @@ export function DeployWorkspace({
             ? { colab_account: row.colabAccount }
             : {}),
           ...(colabOrderOverride ? { colab_gpu_order: colabOrderOverride } : {}),
+          ...(row.placementMode ? { placement_mode: row.placementMode } : {}),
+          ...(row.placementMode === 'swap' && row.replaceServices?.length ? { replace_services: row.replaceServices } : {}),
+          ...(row.targetColabEndpoint ? { target_colab_endpoint: row.targetColabEndpoint } : {}),
         });
       }
 
       await apiRequest('/api/deployments', { body: { rows: resolvedRows } });
+      const firstMode = resolvedRows[0]?.placement_mode;
       onNotify(
-        tx(
-          `Submitted ${resolvedRows.length} deployment job${resolvedRows.length > 1 ? 's' : ''}`,
-          `已提交 ${resolvedRows.length} 项部署任务`,
-        ),
+        firstMode === 'swap'
+          ? tx('Warm swap submitted: unloading old model while keeping GPU alive', '已提交原地换模：卸载旧模型并保留热卡加载新模型')
+          : firstMode === 'cohost'
+            ? tx('Co-host deployment submitted on warm GPU', '已提交同卡共存部署（不打断现有服务）')
+            : tx(
+                `Submitted ${resolvedRows.length} deployment job${resolvedRows.length > 1 ? 's' : ''}`,
+                `已提交 ${resolvedRows.length} 项部署任务`,
+              ),
       );
       onSubmitted();
     } catch (err) {
@@ -1652,6 +1784,9 @@ export function DeployWorkspace({
               sshMachine={sshMachine}
               isPlanActive={isPlanActive}
               planSummaryNote={planSummaryNote}
+              canRace={rows.length === 1 && !spec.isImage && !spec.isWebApp && !spec.isOllama && row.sourceMode !== 'local'}
+              placement={placementCheck}
+              swapTargetTitle={row.swapFromTitle || swapTargetService?.title || ''}
               onOpenCompute={onOpenCompute}
               updateRow={updateRow}
             />
@@ -2141,9 +2276,15 @@ export function DeployWorkspace({
             {submitting ? <HugeiconsIcon icon={Loading03Icon} className="h-3.5 w-3.5 animate-spin" /> : <HugeiconsIcon icon={RocketIcon} className="h-3.5 w-3.5" />}
             {submitting
               ? tx('Submitting…', '正在提交…')
-              : rows.length > 1
-                ? tx(`Deploy All (${rows.length})`, `立即部署全部 (${rows.length})`)
-                : tx('Deploy Now', '立即部署')}
+              : rows.length === 1 && row.raceEnabled
+                ? tx(`Race Deploy (${row.raceMachines?.length || 0} GPUs)`, `并发竞速部署 (${row.raceMachines?.length || 0} 张卡)`)
+                : rows.length === 1 && row.placementMode === 'swap'
+                  ? tx('Swap Model (Keep GPU)', '卸载旧模并原地加载')
+                  : rows.length === 1 && row.placementMode === 'cohost' && placementCheck?.occupants?.length
+                    ? tx('Co-host on Warm GPU', '同卡共存部署')
+                    : rows.length > 1
+                      ? tx(`Deploy All (${rows.length})`, `立即部署全部 (${rows.length})`)
+                      : tx('Deploy Now', '立即部署')}
           </button>
         </div>
       </div>

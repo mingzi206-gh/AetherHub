@@ -16,6 +16,7 @@ from PIL import Image, ImageStat
 
 import client_model_ids as client_ids
 from compute import colab_apps
+from compute import deploy_scheduler
 from compute import local as local_compute
 from compute import radeon_apps
 from gateway import Attention, Stopped, atomic_json, session
@@ -106,6 +107,9 @@ class Release:
         self.config = manager.config
         self.inflight = {}
         self.last_manual_stop_at = 0.0
+        self.race_coordinator = deploy_scheduler.RaceCoordinator()
+        self._platforms_provider = None
+        self._colab_registry = None
         self._disk_stamp = self._file_stamp()
         self._last_saved = copy.deepcopy(self.data)
         for batch in self.data["batches"].values():
@@ -228,6 +232,7 @@ class Release:
                         "id", "kind", "title", "machine", "status", "verified_at",
                         "ui_url", "bridge_base", "health_path", "entry_links", "space_id",
                         client_ids.FIELD, "context", "draining",
+                        "estimated_vram_gib", "colab_accelerator", "colab_account", "colab_endpoint",
                     )
                     if k in s
                 }
@@ -817,6 +822,16 @@ class Release:
                     cleaned_order.append(gname)
             if cleaned_order:
                 colab_gpu_order = cleaned_order
+        placement_mode = str(row.get("placement_mode") or "auto").strip().lower()
+        if placement_mode not in deploy_scheduler.VALID_PLACEMENT_MODES:
+            raise Attention(f"不支持的节点调度模式：{placement_mode}（可选 auto / cohost / swap / strict）。")
+        replace_services = None
+        if row.get("replace_services") is not None:
+            raw_rep = row.get("replace_services")
+            if not isinstance(raw_rep, list) or not all(isinstance(x, str) and x.strip() for x in raw_rep):
+                raise Attention("replace_services 必须为非空服务 ID 列表。")
+            replace_services = [x.strip() for x in raw_rep]
+        target_colab_endpoint = str(row.get("target_colab_endpoint") or "").strip() or None
         return dict(
             model=model,
             title=title,
@@ -826,6 +841,9 @@ class Release:
             **({"engine": model_engine} if model_engine else {}),
             **({"colab_account": colab_account} if colab_account else {}),
             **({"colab_gpu_order": colab_gpu_order} if colab_gpu_order else {}),
+            **({"placement_mode": placement_mode} if placement_mode != "auto" else {}),
+            **({"replace_services": replace_services} if replace_services else {}),
+            **({"target_colab_endpoint": target_colab_endpoint} if target_colab_endpoint else {}),
             machine=target,
             machine_name=machine["alias"] if machine else platform["name"],
             context=context,
@@ -833,6 +851,161 @@ class Release:
             min_mib=min_mib,
             kind="image" if image else ("webapp" if is_webapp else "language"),
         )
+
+    def _live_platforms(self, platforms=None):
+        if isinstance(platforms, dict):
+            return platforms
+        if callable(self._platforms_provider):
+            try:
+                snap = self._platforms_provider()
+                if isinstance(snap, dict):
+                    return snap
+            except Exception:
+                pass
+        return {}
+
+    def assess_placement(self, raw_row, *, platforms=None):
+        """Return live per-card VRAM occupancy & co-host/swap recommendation for a candidate deployment row."""
+        row_spec = self.spec(raw_row)
+        target_sid = self.service_id(row_spec)
+        with self.lock:
+            self._merge_from_disk_locked()
+            return deploy_scheduler.assess_node_placement(
+                row_spec,
+                services=self.data["services"],
+                batches=self.data["batches"],
+                machines=self.data["machines"],
+                config=self.config,
+                platforms=self._live_platforms(platforms),
+                ignore_service_id=target_sid,
+            )
+
+    def submit_race(self, body):
+        """Submit 2..6 candidate compute nodes to race concurrently for a single model deployment."""
+        if not isinstance(body, dict):
+            raise Attention("竞速部署请求格式无效。")
+        model = body.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise Attention("请先选择要竞速部署的模型。")
+        raw_candidates = body.get("candidates")
+        if not isinstance(raw_candidates, list) or not (2 <= len(raw_candidates) <= 6):
+            raise Attention("多卡并发竞速需提供 2 至 6 个候选算力节点。")
+        win_on = str(body.get("win_on") or "gpu_acquired").strip().lower()
+        if win_on not in deploy_scheduler.VALID_RACE_WIN_STAGES:
+            raise Attention(f"不支持的竞速判定阶段：{win_on}（可选 gpu_acquired / service_ready）。")
+        auto_fallback = body.get("auto_fallback", True) is not False
+        default_placement = str(body.get("placement_mode") or "auto").strip().lower()
+        if default_placement not in deploy_scheduler.VALID_PLACEMENT_MODES:
+            raise Attention(f"不支持的节点调度模式：{default_placement}。")
+
+        token = body.get("request_id") or secrets.token_hex(16)
+        if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token):
+            raise Attention("提交编号格式无效。")
+
+        rows_input = []
+        seen_keys = set()
+        for cand in raw_candidates:
+            if not isinstance(cand, dict) or not isinstance(cand.get("machine"), str):
+                raise Attention("候选算力节点格式无效。")
+            merged = dict(cand)
+            merged.setdefault("model", model)
+            if "context" in body and "context" not in merged and body["context"] is not None:
+                merged["context"] = body["context"]
+            merged.setdefault("placement_mode", default_placement)
+            dedup_key = (
+                merged["machine"],
+                tuple(sorted(merged.get("devices") or [])),
+                str(merged.get("colab_account") or ""),
+            )
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            rows_input.append(merged)
+
+        if len(rows_input) < 2:
+            raise Attention("多卡竞速至少需要 2 个互不相同的候选算力节点。")
+
+        digest = hashlib.sha256(
+            json.dumps({"race": True, "win_on": win_on, "rows": rows_input}, sort_keys=True).encode()
+        ).hexdigest()
+        with self.lock:
+            previous = self.data["batches"].get(token)
+            if previous:
+                if previous["digest"] != digest:
+                    raise Attention("提交编号冲突，请刷新后重试。")
+                return {"id": token, "race": previous.get("race")}
+            values = []
+            valid_indices = []
+            for idx, raw in enumerate(rows_input):
+                try:
+                    row = dict(self.spec(raw), state="queued", message="等待并发竞速启动", race_role="candidate")
+                    valid_indices.append(idx)
+                except Attention as err:
+                    row = dict(
+                        title=str(raw.get("model", ""))[:120],
+                        machine=str(raw.get("machine", ""))[:120],
+                        machine_name=str(raw.get("machine", ""))[:120],
+                        state="invalid",
+                        message=str(err),
+                        race_role="invalid",
+                    )
+                values.append(row)
+            if not valid_indices:
+                raise Attention("所选候选节点均不满足该模型部署条件：" + (values[0].get("message") or ""))
+            race_snap = self.race_coordinator.register_race(
+                token,
+                win_on=win_on,
+                auto_fallback=auto_fallback,
+                candidate_indices=valid_indices,
+            )
+            self.data["batches"][token] = {
+                "id": token,
+                "digest": digest,
+                "created": stamp(),
+                "rows": values,
+                "race": race_snap,
+            }
+            self.save()
+        for idx in valid_indices:
+            self.start_row(token, idx, initial=True)
+        with self.lock:
+            latest_race = self.race_coordinator.snapshot(token)
+            if latest_race and token in self.data["batches"]:
+                self.data["batches"][token]["race"] = latest_race
+                self.save()
+        return {"id": token, "race": latest_race or race_snap, "candidates": len(valid_indices)}
+
+    def swap_service(self, body):
+        """Unload a running model service while keeping its warm GPU alive, then load a new model on that exact card."""
+        if not isinstance(body, dict):
+            raise Attention("换模请求格式无效。")
+        service_id = str(body.get("service_id") or "").strip()
+        new_model = body.get("model")
+        if not service_id or not isinstance(new_model, str) or not new_model.strip():
+            raise Attention("请提供要替换的服务 ID 和新模型。")
+        with self.lock:
+            self._merge_from_disk_locked()
+            svc = self.data["services"].get(service_id)
+            if not svc or svc.get("status") != "ready":
+                raise Attention("目标服务当前未处于运行状态，无法执行原地换模。")
+            svc_copy = dict(svc)
+            svc_row = self.find_service_row(service_id)
+        row_payload = {
+            "model": new_model,
+            "machine": svc_copy["machine"],
+            "devices": list(svc_copy.get("devices") or (svc_row or {}).get("devices") or []),
+            "placement_mode": "swap",
+            "replace_services": [service_id],
+        }
+        if body.get("context") is not None:
+            row_payload["context"] = body["context"]
+        if svc_copy.get("colab_account"):
+            row_payload["colab_account"] = svc_copy["colab_account"]
+        if svc_copy.get("colab_endpoint"):
+            row_payload["target_colab_endpoint"] = svc_copy["colab_endpoint"]
+        if body.get("colab_gpu_order"):
+            row_payload["colab_gpu_order"] = body["colab_gpu_order"]
+        return self.submit({"rows": [row_payload], **({"request_id": body["request_id"]} if body.get("request_id") else {})})
 
     def submit(self, body):
         token, rows = body.get("request_id"), body.get("rows")
@@ -886,36 +1059,49 @@ class Release:
             ):
                 raise Attention("当前状态无法重新提交。")
             try:
-                for item in self.data["services"].values():
-                    if row["machine"] in {"local-gpu", "radeon"}:
-                        # Local Ollama serves multiple models; Radeon enforces single-GPU auto-replace in deploy()
-                        continue
-                    overlap = not row["devices"] or set(row["devices"]).intersection(
-                        item.get("devices", row["devices"])
-                    )
-                    if (
-                        item.get("status") == "ready"
-                        and item["machine"] == row["machine"]
-                        and overlap
-                        and item["id"] != self.service_id(row)
-                    ):
-                        raise Attention(
-                            "该算力节点上已有服务「" + item["title"] + "」，请先停止或改选其他节点。"
-                        )
+                assessment = deploy_scheduler.assess_node_placement(
+                    row,
+                    services=self.data["services"],
+                    batches=self.data["batches"],
+                    machines=self.data["machines"],
+                    config=self.config,
+                    platforms=self._live_platforms(),
+                    ignore_service_id=self.service_id(row),
+                )
+                placement_plan = deploy_scheduler.resolve_placement_action(
+                    row.get("placement_mode", "auto"),
+                    assessment,
+                    replace_services=row.get("replace_services"),
+                )
+                row["placement_plan"] = placement_plan
                 job = self.manager.start(
                     "release_deploy",
                     {
                         "batch": token,
                         "index": index,
                         "devices": row["devices"],
+                        "placement_plan": placement_plan,
                         "deployment": {"model": row["title"], "platform": row["machine_name"]},
                     },
                     target=row["machine"],
                 )
-                row.update(state="running", job=job["id"], message="正在连接算力节点")
+                start_msg = (
+                    "同卡共存模式：正在复用热卡连接节点"
+                    if placement_plan.get("action") == "cohost"
+                    else (
+                        "原地换模模式：正在卸载旧模型并保留热卡"
+                        if placement_plan.get("action") == "swap"
+                        else "正在连接算力节点"
+                    )
+                )
+                row.update(state="running", job=job["id"], message=start_msg)
             except Attention as err:
                 row.pop("job", None)
                 row.update(state="attention", message=str(err))
+                if self.race_coordinator.is_racing_batch(token):
+                    term = self.race_coordinator.report_candidate_terminal(token, index, failed=True, cancelled=False)
+                    if term.get("race"):
+                        batch["race"] = term["race"]
             self.save()
         return {"id": token}
 
@@ -965,12 +1151,105 @@ class Release:
             stopped_ids.append(sid)
         return stopped_ids
 
+    def _unload_services_keep_warm(self, config, service_ids, emit, cancel):
+        """Unload specific model service(s) while strictly preserving their warm cloud GPU runtime."""
+        stopped_ids = []
+        for sid in list(service_ids or []):
+            if cancel.is_set():
+                raise Stopped("已取消原地换模。")
+            with self.lock:
+                self._merge_from_disk_locked()
+                svc = self.data["services"].get(sid)
+                if not svc or svc.get("status") != "ready":
+                    continue
+                svc_title = str(svc.get("title") or sid)
+            emit(f"原地换模：正在卸载旧模型「{svc_title}」释放显存（保留热卡不销毁）…")
+            stop_cfg = dict(config)
+            stop_cfg["_keep_runtime"] = True
+            stop_cfg["release_task"] = {"service": sid, "auto_drain": True, "keep_runtime": True}
+            self.stop_service(stop_cfg, emit, cancel)
+            with self.lock:
+                for batch in self.data["batches"].values():
+                    for item in batch["rows"]:
+                        if item.get("service") == sid:
+                            item.update(state="stopped", message="已原地卸载释放显存（保留热卡供新模型加载）")
+                self.save()
+            stopped_ids.append(sid)
+        return stopped_ids
+
+    def _cancel_race_losers(self, token, cancel_indices, winner_label):
+        """Immediately signal cancellation to slower sibling candidates in a racing batch."""
+        if not cancel_indices:
+            return
+        with self.manager.lock, self.lock:
+            batch = self.data["batches"].get(token)
+            if not batch:
+                return
+            for li in cancel_indices:
+                if not (0 <= li < len(batch["rows"])):
+                    continue
+                lrow = batch["rows"][li]
+                jid = lrow.get("job")
+                if jid and jid in self.manager.runs:
+                    run = self.manager.runs[jid]
+                    if run.value.get("state") in {"running", "cancelling"}:
+                        run.cancel.set()
+                        run.value["state"] = "cancelling"
+                        run.value["logs"].append(f"[race] 竞速已由「{winner_label}」胜出，自动取消本路申请。")
+                        self.manager.save(run.value)
+                if lrow.get("state") in {"queued", "running"}:
+                    lrow.update(
+                        state="cancelled",
+                        race_role="loser",
+                        message=f"竞速已由「{winner_label}」抢先胜出，已自动取消本路申请",
+                    )
+            snap = self.race_coordinator.snapshot(token)
+            if snap:
+                batch["race"] = snap
+            self.save()
+
+    def _rollback_late_loser_runtime(self, token, index, meta):
+        """Release a newly allocated late-arriving cloud GPU from a losing race candidate (never touches reused GPUs)."""
+        if not isinstance(meta, dict):
+            return
+        if meta.get("reused"):
+            return
+        provider = str(meta.get("provider") or "")
+        endpoint = str(meta.get("endpoint") or "").strip()
+        account = str(meta.get("account") or "").strip()
+        if provider not in {"colab-a100", "colab-t4"} or not endpoint:
+            return
+
+        def _worker():
+            detail = f"rollback {provider} {account}:{endpoint}"
+            try:
+                reg = self._colab_registry
+                if reg is not None and hasattr(reg, "unassign_runtime"):
+                    reg.unassign_runtime(account or None, endpoint)
+                    detail = f"已自动释放晚到竞速落败 Colab GPU ({endpoint})"
+                else:
+                    detail = f"记录晚到竞速落败 Colab GPU ({endpoint})，无 registry 句柄"
+            except Exception as exc:
+                detail = f"晚到 Colab GPU ({endpoint}) 自动释放异常：{type(exc).__name__}"
+            snap = self.race_coordinator.record_late_rollback(token, index, detail)
+            if snap:
+                with self.lock:
+                    if token in self.data["batches"]:
+                        self.data["batches"][token]["race"] = snap
+                        self.save()
+
+        threading.Thread(target=_worker, name=f"race-rollback-{token[:8]}-{index}", daemon=True).start()
+
     def deploy(self, config, emit, cancel):
         token, index = config["release_task"]["batch"], config["release_task"]["index"]
         with self.lock:
-            row = self.data["batches"][token]["rows"][index]
+            batch_obj = self.data["batches"][token]
+            row = batch_obj["rows"][index]
             machine = self.data["machines"].get(row["machine"])
             identity = self.service_id(row)
+            placement_plan = dict(config["release_task"].get("placement_plan") or row.get("placement_plan") or {})
+        in_race = self.race_coordinator.is_racing_batch(token)
+        race_gpu_claimed = {"done": False}
 
         def update(message):
             emit(message)
@@ -979,15 +1258,53 @@ class Release:
                     row.update(message=getattr(message, "message", str(message)))
                     self.save()
 
+        def on_gpu_acquired(meta=None):
+            if not in_race or race_gpu_claimed["done"]:
+                return
+            race_gpu_claimed["done"] = True
+            claim = self.race_coordinator.claim_gpu_acquired(token, index, machine=row["machine"])
+            if claim.get("race"):
+                with self.lock:
+                    if token in self.data["batches"]:
+                        self.data["batches"][token]["race"] = claim["race"]
+                        if claim.get("won"):
+                            row["race_role"] = "winner"
+                        self.save()
+            if claim.get("won"):
+                update(f"竞速胜出！「{row['machine_name']}」率先拿到算力，已取消其余候选节点。")
+                self._cancel_race_losers(token, claim.get("cancel_indices") or [], row["machine_name"])
+            elif claim.get("should_rollback"):
+                self._rollback_late_loser_runtime(token, index, meta)
+                winner_m = claim.get("winner_machine") or "其他节点"
+                raise Stopped(f"竞速已由「{winner_m}」抢先拿到算力，已自动停止本路申请。")
+
         try:
-            if row["machine"] == "radeon":
+            if placement_plan.get("action") == "swap" and placement_plan.get("stop_service_ids"):
+                if row["machine"] == "radeon" and not row.get("replace_services"):
+                    self._stop_conflicting_radeon_services(config, identity, update, cancel)
+                else:
+                    self._unload_services_keep_warm(config, placement_plan["stop_service_ids"], update, cancel)
+            elif row["machine"] == "radeon" and placement_plan.get("action") != "cohost":
                 self._stop_conflicting_radeon_services(config, identity, update, cancel)
+
+            if placement_plan.get("allow_cohost"):
+                config["_allow_cohost"] = True
+            if placement_plan.get("target_colab_endpoint"):
+                config["_target_colab_endpoint"] = placement_plan["target_colab_endpoint"]
+            elif row.get("target_colab_endpoint"):
+                config["_target_colab_endpoint"] = row["target_colab_endpoint"]
+            if placement_plan.get("target_colab_account") and not row.get("colab_account"):
+                config["_force_colab_account"] = placement_plan["target_colab_account"]
+
             if row["machine"] == "local-gpu":
+                on_gpu_acquired({"provider": "local-gpu", "reused": True})
                 endpoint = local_compute.deploy_local(config, identity, row, update, cancel, catalog_module=catalog)
             elif machine:
+                on_gpu_acquired({"provider": row["machine"], "reused": True})
                 endpoint = self.ssh_service(machine, identity, row, update, cancel)
             elif row["kind"] == "image":
                 self.wait_modelscope(config, update, cancel)
+                on_gpu_acquired({"provider": IMAGE_PROVIDER, "reused": True})
                 result = providers.recover_image(config, update, cancel)
                 if not result.get("connected") or not result.get("image"):
                     raise Attention("ComfyUI 工作流验证尚未通过。")
@@ -998,6 +1315,7 @@ class Release:
                     endpoint = colab_apps.deploy_colab_webapp(config, identity, row, wspec, update, cancel)
                 else:
                     self.wait_radeon(config, update, cancel)
+                    on_gpu_acquired({"provider": "radeon", "reused": True})
                     endpoint = radeon_apps.deploy_radeon_webapp(
                         config,
                         identity,
@@ -1013,10 +1331,14 @@ class Release:
                     config["_force_colab_account"] = row["colab_account"]
                 if row.get("colab_gpu_order"):
                     config["_force_colab_gpu_order"] = list(row["colab_gpu_order"])
+                if in_race:
+                    config["_on_gpu_acquired"] = on_gpu_acquired
                 if row["machine"].startswith("modelscope-"):
                     self.wait_modelscope(config, update, cancel, selection["provider"])
+                    on_gpu_acquired({"provider": selection["provider"], "reused": True})
                 elif row["machine"] == "radeon":
                     self.wait_radeon(config, update, cancel)
+                    on_gpu_acquired({"provider": "radeon", "reused": True})
                 language_options.prepare(config, update, cancel)
                 check_res = language_options.check_candidate(config, update, cancel, chat=False)
                 conn = language_options.connection(config, selection, cancel)
@@ -1025,6 +1347,7 @@ class Release:
                 for meta_k in (
                     "colab_endpoint",
                     "colab_account",
+                    "colab_accelerator",
                     "remote_root",
                     "remote_port",
                     "local_port",
@@ -1069,21 +1392,75 @@ class Release:
                 actual_ctx = check_res.get("context") if isinstance(check_res, dict) else None
                 if isinstance(actual_ctx, int) and actual_ctx >= 1024:
                     endpoint["actual_context"] = actual_ctx
+            endpoint["estimated_vram_gib"] = deploy_scheduler.estimate_model_vram_gib(
+                row.get("model"),
+                endpoint.get("actual_context") or row.get("context"),
+                config,
+                fallback_min_mib=int(row.get("min_mib") or 0),
+                kind=str(row.get("kind") or "language"),
+            )
             if cancel.is_set():
                 raise Stopped("已结束本机等待。")
             update("正在验证服务可用性")
             self.verify(identity, row, endpoint, cancel)
+            if in_race:
+                ready_claim = self.race_coordinator.claim_service_ready(
+                    token, index, service_id=identity, machine=row["machine"]
+                )
+                if ready_claim.get("race"):
+                    with self.lock:
+                        if token in self.data["batches"]:
+                            self.data["batches"][token]["race"] = ready_claim["race"]
+                            row["race_role"] = "winner" if ready_claim.get("won") else "loser"
+                            self.save()
+                if ready_claim.get("won"):
+                    self._cancel_race_losers(token, ready_claim.get("cancel_indices") or [], row["machine_name"])
+                elif ready_claim.get("should_stop_self"):
+                    update("竞速已由其他更快节点完成，正在自动清理本路晚到服务…")
+                    try:
+                        stop_cfg = dict(config)
+                        stop_cfg["release_task"] = {"service": identity, "auto_drain": True}
+                        self.stop_service(stop_cfg, lambda _m: None, threading.Event())
+                    except Exception:
+                        pass
+                    with self.lock:
+                        row.update(
+                            state="cancelled",
+                            race_role="loser",
+                            message=f"竞速已由「{ready_claim.get('winner_machine') or '其他节点'}」先完成，本路晚到服务已自动停止",
+                        )
+                        self.save()
+                    return {"service": identity, "passed": False, "race_lost": True}
             update("服务验证通过，已就绪")
             return {"service": identity, "passed": True}
         except Exception as err:
             from jobs import public_error
 
+            fallback_idx = None
             with self.lock:
                 if row["state"] == "withdrawing":
                     self.finish_withdrawal(row)
                 else:
                     row.update(state="cancelled" if isinstance(err, Stopped) else "attention", message=public_error(err))
+                if in_race:
+                    term = self.race_coordinator.report_candidate_terminal(
+                        token,
+                        index,
+                        failed=not isinstance(err, Stopped),
+                        cancelled=isinstance(err, Stopped),
+                    )
+                    if term.get("race") and token in self.data["batches"]:
+                        self.data["batches"][token]["race"] = term["race"]
+                    fallback_idx = term.get("fallback_index")
                 self.save()
+            if fallback_idx is not None:
+                def _promote_fallback(fb_i=fallback_idx):
+                    time.sleep(0.15)
+                    try:
+                        self.start_row(token, fb_i, initial=False)
+                    except Exception:
+                        pass
+                threading.Thread(target=_promote_fallback, name=f"race-fallback-{token[:8]}", daemon=True).start()
             raise
 
     @staticmethod
@@ -1994,6 +2371,9 @@ class Release:
     def stop_service(self, config, emit, cancel):
         task_meta = config.get("release_task") or {}
         identity = task_meta["service"]
+        if task_meta.get("keep_runtime"):
+            config = dict(config)
+            config["_keep_runtime"] = True
         if not task_meta.get("auto_drain"):
             self.last_manual_stop_at = time.time()
         with self.lock:

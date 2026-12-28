@@ -124,8 +124,12 @@ def main(control_file):
         deployment_id = control.get('deployment_id')
         runtime_id = control.get('runtime_id')
         current_runtime_id = hashlib.sha256(proxy.url.rstrip('/').encode()).hexdigest()
+        deployments_map = marker.get('deployments') if isinstance(marker.get('deployments'), dict) else {}
+        top_matches = marker.get('remote_root') == remote and marker.get('deployment_id') == deployment_id
+        map_entry = deployments_map.get(deployment_id) if isinstance(deployments_map.get(deployment_id), dict) else None
+        map_matches = bool(map_entry and map_entry.get('remote_root') == remote)
         if (not remote or not re.fullmatch(r'/content/ai-workbench-[a-z0-9-]+', remote)
-                or marker.get('remote_root') != remote or marker.get('deployment_id') != deployment_id
+                or not (top_matches or map_matches)
                 or not runtime_id or marker.get('runtime_id') != runtime_id
                 or runtime_id != current_runtime_id):
             continue
@@ -139,12 +143,38 @@ def main(control_file):
         else:
             stop_state = 'stopped'
 
+        # Update co-hosted deployments ledger in ai-workbench-owner.json; NEVER unassign if sibling models remain.
+        remaining_deps = {k: v for k, v in deployments_map.items() if k != deployment_id}
+        if deployments_map:
+            updated_marker = dict(marker)
+            updated_marker['deployments'] = remaining_deps
+            if remaining_deps:
+                nxt_id, nxt_meta = next(iter(remaining_deps.items()))
+                updated_marker['deployment_id'] = nxt_id
+                if isinstance(nxt_meta, dict) and nxt_meta.get('remote_root'):
+                    updated_marker['remote_root'] = nxt_meta['remote_root']
+            try:
+                client_session.request(
+                    'PUT',
+                    proxy.url.rstrip('/') + '/api/contents/content/ai-workbench-owner.json',
+                    params={'colab-runtime-proxy-token': proxy.token},
+                    headers={'X-Colab-Runtime-Proxy-Token': proxy.token},
+                    timeout=20,
+                    json={'type': 'file', 'format': 'text', 'content': json.dumps(updated_marker, separators=(',', ':'))},
+                )
+            except Exception:
+                pass
+
         gpu_running = True
-        reason = (
-            'Owned runtime and stopped model process were verified; Colab GPU session remains allocated'
-            if stop_state == 'already_stopped'
-            else 'Model process stop was confirmed; Colab GPU session remains allocated'
-        )
+        if remaining_deps:
+            release_gpu = False
+            reason = f'Model process stopped; Colab GPU kept alive for {len(remaining_deps)} co-hosted model(s)'
+        else:
+            reason = (
+                'Owned runtime and stopped model process were verified; Colab GPU session remains allocated'
+                if stop_state == 'already_stopped'
+                else 'Model process stop was confirmed; Colab GPU session remains allocated'
+            )
         ep = getattr(assignment, 'endpoint', '') or ''
         if release_gpu and ep and hasattr(client, 'unassign'):
             try:
@@ -154,7 +184,13 @@ def main(control_file):
             except Exception as unassign_err:
                 reason = f'Model stopped, but GPU unassign failed ({type(unassign_err).__name__}); please verify in Colab'
 
-        result = {'state': stop_state, 'gpu_running': gpu_running, 'gpu_released': not gpu_running, 'reason': reason}
+        result = {
+            'state': stop_state,
+            'gpu_running': gpu_running,
+            'gpu_released': not gpu_running,
+            'cohosted_remaining': len(remaining_deps),
+            'reason': reason,
+        }
         path.with_suffix('.result.json').write_text(json.dumps(result), encoding='utf8')
         print(
             'Colab GPU runtime unassigned; CCU billing stopped.'

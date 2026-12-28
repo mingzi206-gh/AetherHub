@@ -35,6 +35,7 @@ interface ServicesViewProps {
   platforms: Record<string, PlatformStatus>;
   onRefresh: () => Promise<void>;
   onOpenDeploy: (modelId?: string, mode?: 'library' | 'link' | 'local') => void;
+  onSwapService?: (service: DeployedService) => void;
   onOpenCompute: () => void;
   onOpenGatewayModal: () => void;
   onOpenServiceModal: (service: DeployedService) => void;
@@ -67,6 +68,7 @@ export function ServicesView({
   platforms,
   onRefresh,
   onOpenDeploy,
+  onSwapService,
   onOpenCompute,
   onOpenGatewayModal,
   onOpenServiceModal,
@@ -284,6 +286,29 @@ export function ServicesView({
                         <span className="rounded-lg bg-surface-3 px-2 py-0.5 text-[14px] text-ink-2">
                           {tProvider(row.machine || '', row.machine_name)}
                         </span>
+                        {batch.race && (
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[12px] font-medium ${
+                              row.race_role === 'winner'
+                                ? 'bg-ok-soft text-ok'
+                                : 'bg-info-soft text-info'
+                            }`}
+                          >
+                            {row.race_role === 'winner'
+                              ? tx('Race Winner', '竞速胜出')
+                              : tx('Racing', '多卡竞速中')}
+                          </span>
+                        )}
+                        {row.placement_mode === 'cohost' && (
+                          <span className="rounded-full bg-ok-soft px-2 py-0.5 text-[12px] font-medium text-ok">
+                            {tx('Co-host', '同卡共存')}
+                          </span>
+                        )}
+                        {row.placement_mode === 'swap' && (
+                          <span className="rounded-full bg-surface-3 px-2 py-0.5 text-[12px] font-medium text-ink-2">
+                            {tx('Warm Swap', '原地换模')}
+                          </span>
+                        )}
                         {row.context && (
                           <span className="font-mono text-[14px] text-ink-3">
                             {formatContext(row.context)}
@@ -930,6 +955,16 @@ export function ServicesView({
                     </div>
 
                     <div className="flex items-center gap-1.5">
+                      {!isDisconnected && svc.kind === 'language' && onSwapService && (
+                        <button
+                          type="button"
+                          onClick={() => onSwapService(svc)}
+                          className="btn btn-outline"
+                          title={tx('Unload this model while keeping the warm GPU alive, then load another model', '卸载当前模型但保留热卡不关机，几秒原地切换新模型')}
+                        >
+                          {tx('Swap', '换模')}
+                        </button>
+                      )}
                       {!isDisconnected && linked && (
                         <button
                           type="button"

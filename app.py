@@ -537,6 +537,8 @@ def create_app(config=None, jobs=None):
     app[BRIDGE_MANAGER_KEY] = bridge_mgr
     app[RECONCILER_KEY] = reconciler
     colab_registry = ColabRuntimeRegistry(config, root=manager.root, delivery=delivery, broadcast=broadcast)
+    delivery._platforms_provider = lambda: compute.platforms.copy()
+    delivery._colab_registry = colab_registry
     colab_queue = ColabAcquireQueue(config, root=manager.root, registry=colab_registry, broadcast=broadcast)
     cloud_tasks = CloudTaskManager(config, root=manager.root, colab_registry=colab_registry, delivery=delivery, broadcast=broadcast)
 

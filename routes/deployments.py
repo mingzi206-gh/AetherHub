@@ -15,6 +15,32 @@ def register(app, ctx):
         result = await asyncio.to_thread(ctx.delivery.submit, body)
         return web.json_response(result)
 
+    async def deploy_race(request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise Attention('请求格式有误。')
+        result = await asyncio.to_thread(ctx.delivery.submit_race, body)
+        return web.json_response(result)
+
+    async def deploy_placement_check(request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise Attention('请求格式有误。')
+        platforms_snap = getattr(ctx.compute, 'platforms', None) if ctx.compute is not None else None
+        result = await asyncio.to_thread(
+            ctx.delivery.assess_placement,
+            body,
+            platforms=platforms_snap.copy() if isinstance(platforms_snap, dict) else None,
+        )
+        return web.json_response(result)
+
+    async def service_swap(request):
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise Attention('请求格式有误。')
+        result = await asyncio.to_thread(ctx.delivery.swap_service, body)
+        return web.json_response(result)
+
     async def deploy_retry(request):
         body = await request.json()
         result = await asyncio.to_thread(ctx.delivery.start_row, body.get('id'), body.get('index'))
@@ -43,6 +69,7 @@ def register(app, ctx):
     async def service_stop(request):
         body = await request.json()
         service_id = body.get('id')
+        keep_runtime = bool(body.get('keep_runtime', False)) if isinstance(body, dict) else False
         with ctx.manager.lock, ctx.delivery.lock:
             service = ctx.delivery.data['services'].get(service_id)
             if not service or service.get('status') != 'ready':
@@ -58,7 +85,12 @@ def register(app, ctx):
             }
             result = ctx.manager.start(
                 'release_stop',
-                {'service': service['id'], 'devices': devices, 'deployment': deployment_meta},
+                {
+                    'service': service['id'],
+                    'devices': devices,
+                    'deployment': deployment_meta,
+                    **({'keep_runtime': True} if keep_runtime else {}),
+                },
                 target=service['machine'],
             )
         return web.json_response(result)
@@ -166,11 +198,14 @@ def register(app, ctx):
         return web.FileResponse(target)
 
     app.router.add_post('/api/deployments', deploy_submit)
+    app.router.add_post('/api/deployments/race', deploy_race)
+    app.router.add_post('/api/deployments/placement-check', deploy_placement_check)
     app.router.add_post('/api/deployments/retry', deploy_retry)
     app.router.add_post('/api/deployments/withdraw', deploy_withdraw)
     app.router.add_post('/api/deployments/dismiss', deploy_dismiss)
     app.router.add_post('/api/services/connection', service_connection)
     app.router.add_post('/api/services/stop', service_stop)
+    app.router.add_post('/api/services/swap', service_swap)
     app.router.add_post('/api/services/dismiss', service_dismiss)
     app.router.add_post('/api/webapps/adopt', webapp_adopt)
     app.router.add_post('/api/release/reload', release_reload)

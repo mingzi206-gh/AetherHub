@@ -631,7 +631,8 @@ def stop_colab_service(config, record, emit, cancel, *, command_fn=None, root=RO
     if not account and provider == 'colab-a100':
         account = 'token.account2.json'
     opts = colab_settings(config)
-    release_gpu = bool(opts['release_on_stop'])
+    keep_runtime = bool(config.get('_keep_runtime'))
+    release_gpu = False if keep_runtime else bool(opts['release_on_stop'])
     atomic_json(
         control,
         {
@@ -656,7 +657,7 @@ def stop_colab_service(config, record, emit, cancel, *, command_fn=None, root=RO
     value = json.loads(control.with_suffix('.result.json').read_text(encoding='utf8'))
     if value.get('state') == 'unknown' or value.get('gpu_running') is None:
         raise Attention('Colab服务归属或停止状态无法确认；GPU会话可能仍在运行，需人工检查。')
-    if value.get('gpu_running'):
+    if value.get('gpu_running') and not keep_runtime and not int(value.get('cohosted_remaining') or 0):
         gpu_label = 'Colab 高显存 GPU' if provider == 'colab-a100' else 'Colab T4'
         config.setdefault('_close_manual', []).append(
             f'{gpu_label} 服务已停；为保留临时磁盘，GPU 未自动释放，请在 Colab 检查保存后结束会话。'

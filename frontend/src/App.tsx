@@ -84,6 +84,7 @@ export default function App() {
   const [deployReturnView, setDeployReturnView] = useState<ViewId>('services');
   const [deployInitialModel, setDeployInitialModel] = useState<string | undefined>(undefined);
   const [deployInitialMode, setDeployInitialMode] = useState<'library' | 'link' | 'local'>('library');
+  const [deploySwapService, setDeploySwapService] = useState<DeployedService | null>(null);
 
   const [connModal, setConnModal] = useState<{
     open: boolean;
@@ -303,8 +304,19 @@ export default function App() {
     if (view !== 'deploy') {
       setDeployReturnView(view);
     }
+    setDeploySwapService(null);
     setDeployInitialModel(modelId);
     setDeployInitialMode(mode);
+    setView('deploy');
+  };
+
+  const openSwapDeploy = (service: DeployedService) => {
+    if (view !== 'deploy') {
+      setDeployReturnView(view);
+    }
+    setDeploySwapService(service);
+    setDeployInitialModel(undefined);
+    setDeployInitialMode('library');
     setView('deploy');
   };
 
@@ -831,6 +843,7 @@ export default function App() {
                     platforms={platforms}
                     onRefresh={fetchState}
                     onOpenDeploy={openDeploy}
+                    onSwapService={openSwapDeploy}
                     onOpenCompute={() => setView('compute')}
                     onOpenGatewayModal={() => setConnModal({ open: true, mode: 'gateway' })}
                     onOpenServiceModal={(svc) =>
@@ -915,13 +928,18 @@ export default function App() {
             <DeployWorkspace
               initialModel={deployInitialModel}
               initialSourceMode={deployInitialMode}
+              swapTargetService={deploySwapService}
               returnLabel={viewMeta[deployReturnView === 'deploy' ? 'services' : deployReturnView].title}
               state={state}
               platforms={platforms}
-              onBack={() => setView(deployReturnView === 'deploy' ? 'services' : deployReturnView)}
+              onBack={() => {
+                setDeploySwapService(null);
+                setView(deployReturnView === 'deploy' ? 'services' : deployReturnView);
+              }}
               onOpenCompute={() => setView('compute')}
               onRefreshState={fetchState}
               onSubmitted={() => {
+                setDeploySwapService(null);
                 setView('services');
                 void fetchState();
               }}

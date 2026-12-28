@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { HugeiconsIcon } from '@hugeicons/react';
 import { ArrowDown01Icon, ArrowRight01Icon, CpuIcon, HardDriveIcon, LinkSquare01Icon, SparklesIcon, Tick02Icon } from '@hugeicons/core-free-icons';
-import type { SshMachine } from '../../types';
+import type { PlacementAssessment, SshMachine } from '../../types';
 import { openExternalUrl } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
 import {
@@ -20,6 +20,9 @@ interface ComputeTargetStepProps {
   sshMachine: SshMachine | undefined;
   isPlanActive?: boolean;
   planSummaryNote?: string;
+  canRace?: boolean;
+  placement?: PlacementAssessment | null;
+  swapTargetTitle?: string;
   onOpenCompute?: () => void;
   updateRow: (idx: number, updater: (prev: DraftItem) => DraftItem) => void;
 }
@@ -33,6 +36,9 @@ export function ComputeTargetStep({
   sshMachine,
   isPlanActive,
   planSummaryNote,
+  canRace = false,
+  placement = null,
+  swapTargetTitle = '',
   onOpenCompute,
   updateRow,
 }: ComputeTargetStepProps) {
@@ -45,6 +51,36 @@ export function ComputeTargetStep({
   const unloggedCount = unavailableTargets.filter((t) => t.kind === 'cloud' && !t.loggedIn).length;
   const forceShowUnavailable =
     availableTargets.length === 0 || unavailableTargets.some((t) => t.id === row.machine);
+
+  const raceMode = Boolean(canRace && row.raceEnabled);
+  const raceSelected = row.raceMachines || [];
+
+  const toggleRaceTarget = (t: RankedTarget) => {
+    updateRow(idx, (r) => {
+      const cur = r.raceMachines || [];
+      const exists = cur.includes(t.id);
+      const next = exists ? cur.filter((id) => id !== t.id) : cur.length < 6 ? [...cur, t.id] : cur;
+      return {
+        ...r,
+        raceEnabled: true,
+        raceMachines: next,
+        machine: next[0] || r.machine,
+        userTouched: true,
+      };
+    });
+  };
+
+  const enableRaceMode = () => {
+    const autoPicks = availableTargets.slice(0, 3).map((t) => t.id);
+    const fallbackPicks = autoPicks.length >= 2 ? autoPicks : rankedTargets.filter((t) => t.fitsVram).slice(0, 3).map((t) => t.id);
+    updateRow(idx, (r) => ({
+      ...r,
+      raceEnabled: true,
+      raceMachines: (r.raceMachines && r.raceMachines.length >= 2) ? r.raceMachines : fallbackPicks,
+      raceWinOn: r.raceWinOn || 'gpu_acquired',
+      userTouched: true,
+    }));
+  };
 
   const handleSelectTarget = (t: RankedTarget) => {
     updateRow(idx, (r) => {
@@ -86,7 +122,7 @@ export function ComputeTargetStep({
   };
 
   const renderTargetCard = (t: RankedTarget, isBest: boolean, dimmed: boolean) => {
-    const selected = row.machine === t.id;
+    const selected = raceMode ? raceSelected.includes(t.id) : row.machine === t.id;
     const usedPct =
       t.vram > 0 && t.vramUsedGib != null
         ? Math.min(100, Math.round((t.vramUsedGib / t.vram) * 100))
@@ -96,7 +132,7 @@ export function ComputeTargetStep({
       <button
         key={t.id}
         type="button"
-        onClick={() => handleSelectTarget(t)}
+        onClick={() => (raceMode ? toggleRaceTarget(t) : handleSelectTarget(t))}
         className={`flex w-full flex-col rounded-lg border px-3 py-2.5 text-left transition ${
           selected
             ? 'border-ink bg-surface ring-1 ring-ink/5'
@@ -108,7 +144,9 @@ export function ComputeTargetStep({
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <span
-              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+              className={`flex h-4 w-4 shrink-0 items-center justify-center border ${
+                raceMode ? 'rounded' : 'rounded-full'
+              } ${
                 selected ? 'border-ink solid' : 'border-line-2 bg-surface'
               }`}
             >
@@ -277,7 +315,28 @@ export function ComputeTargetStep({
     <div className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[14px] font-semibold text-ink">{tx('3. Compute Node', '3. 选择算力节点')}</span>
-        {isPlanActive && planSummaryNote ? (
+        {canRace && !swapTargetTitle ? (
+          <div className="inline-flex rounded-lg border border-line-2 bg-surface-2 p-0.5 text-[12px]">
+            <button
+              type="button"
+              onClick={() => updateRow(idx, (r) => ({ ...r, raceEnabled: false }))}
+              className={`rounded-md px-2.5 py-0.5 font-medium transition ${
+                !raceMode ? 'solid' : 'text-ink-3 hover:text-ink'
+              }`}
+            >
+              {tx('Single Node', '单卡部署')}
+            </button>
+            <button
+              type="button"
+              onClick={enableRaceMode}
+              className={`rounded-md px-2.5 py-0.5 font-medium transition ${
+                raceMode ? 'solid' : 'text-ink-3 hover:text-ink'
+              }`}
+            >
+              {tx('Multi-GPU Race', '多卡并发竞速')}
+            </button>
+          </div>
+        ) : isPlanActive && planSummaryNote ? (
           <span className="inline-flex items-center gap-1 rounded-lg bg-ok-soft px-2 py-0.5 text-[12px] font-medium text-ok">
             <HugeiconsIcon icon={Tick02Icon} className="h-3 w-3" />
             {planSummaryNote}
@@ -286,6 +345,127 @@ export function ComputeTargetStep({
           <span className="text-[12px] text-ink-4">{tx('Free available nodes first', '优先免费可用节点')}</span>
         )}
       </div>
+
+      {swapTargetTitle && (
+        <div className="rounded-lg border border-ok-line bg-ok-soft/60 px-3 py-2 text-[12.5px] text-ok">
+          {tx(
+            `Warm Swap target: will unload "${swapTargetTitle}" while keeping its GPU alive, then load the new model immediately.`,
+            `原地换模：将卸载「${swapTargetTitle}」释放显存并保留当前热卡不关机，几秒直接加载新模型。`,
+          )}
+        </div>
+      )}
+
+      {raceMode && (
+        <div className="space-y-2 rounded-lg border border-line bg-surface-2 px-3 py-2.5 text-[12.5px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-ink">
+              {tx(
+                `Pick 2–6 candidate nodes (${raceSelected.length} selected)`,
+                `勾选 2 至 6 张候选卡同时抢（已选 ${raceSelected.length} 张）`,
+              )}
+            </span>
+            <div className="inline-flex rounded-md border border-line-2 bg-surface p-0.5 text-[11.5px]">
+              <button
+                type="button"
+                onClick={() => updateRow(idx, (r) => ({ ...r, raceWinOn: 'gpu_acquired' }))}
+                className={`rounded px-2 py-0.5 font-medium transition ${
+                  (row.raceWinOn || 'gpu_acquired') === 'gpu_acquired' ? 'solid' : 'text-ink-3 hover:text-ink'
+                }`}
+              >
+                {tx('First GPU Wins (Saves Quota)', '先拿到卡就用谁（省算力）')}
+              </button>
+              <button
+                type="button"
+                onClick={() => updateRow(idx, (r) => ({ ...r, raceWinOn: 'service_ready' }))}
+                className={`rounded px-2 py-0.5 font-medium transition ${
+                  row.raceWinOn === 'service_ready' ? 'solid' : 'text-ink-3 hover:text-ink'
+                }`}
+              >
+                {tx('First Ready Wins', '先跑通就用谁')}
+              </button>
+            </div>
+          </div>
+          <p className="text-[12px] text-ink-3">
+            {tx(
+              'Requests launch in parallel; once the first node wins, slower requests are automatically cancelled and any late cloud GPU is rolled back. If the winner fails to load, the next candidate takes over automatically.',
+              '勾选的节点会同时发起抢卡申请，第一张胜出后立即停止其余候选并自动退回晚到云卡；若胜出节点加载失败，会自动切到下一候选节点。',
+            )}
+          </p>
+        </div>
+      )}
+
+      {!raceMode && placement && placement.occupants.length > 0 && (
+        <div className="space-y-2 rounded-lg border border-line bg-surface-2 px-3 py-2.5 text-[12.5px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-ink">
+              {tx(
+                `Warm GPU occupied (${placement.occupants.map((o) => o.title).join(', ')})`,
+                `当前热卡已运行「${placement.occupants.map((o) => o.title).join('、')}」`,
+              )}
+            </span>
+            {placement.total_vram_gib > 0 && (
+              <span className="font-mono text-[12px] text-ink-3">
+                {tx(
+                  `Used ~${placement.used_vram_gib.toFixed(1)}G / ${placement.total_vram_gib.toFixed(0)}G (Free ~${placement.free_vram_gib.toFixed(1)}G)`,
+                  `已用 ~${placement.used_vram_gib.toFixed(1)}G / 共 ${placement.total_vram_gib.toFixed(0)}G（余 ~${placement.free_vram_gib.toFixed(1)}G）`,
+                )}
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <button
+              type="button"
+              disabled={!placement.can_cohost}
+              onClick={() => updateRow(idx, (r) => ({ ...r, placementMode: 'cohost', replaceServices: undefined }))}
+              className={`rounded-lg border px-2.5 py-2 text-left transition ${
+                (row.placementMode || (placement.can_cohost ? 'cohost' : 'swap')) === 'cohost' && placement.can_cohost
+                  ? 'border-ok bg-ok-soft/70 text-ink'
+                  : 'border-line bg-surface text-ink-3 hover:border-line-2'
+              } disabled:cursor-not-allowed disabled:opacity-45`}
+            >
+              <div className="text-[12.5px] font-medium text-ink">
+                {tx('Co-host Alongside', '同卡加跑（多模型共存）')}
+              </div>
+              <div className="mt-0.5 text-[11.5px] text-ink-3">
+                {placement.can_cohost
+                  ? tx(
+                      `Leaves ~${Math.max(0, placement.remaining_after_cohost_gib).toFixed(1)}G free; keeps existing model live.`,
+                      `加载后预计仍余 ~${Math.max(0, placement.remaining_after_cohost_gib).toFixed(1)}G，独立端口不打断旧模型。`,
+                    )
+                  : tx('Not enough free VRAM or node is single-model.', '剩余显存不足或该平台仅支持单模型。')}
+              </div>
+            </button>
+            <button
+              type="button"
+              disabled={!placement.can_swap}
+              onClick={() =>
+                updateRow(idx, (r) => ({
+                  ...r,
+                  placementMode: 'swap',
+                  replaceServices: r.replaceServices?.length ? r.replaceServices : placement.occupants.map((o) => o.id),
+                }))
+              }
+              className={`rounded-lg border px-2.5 py-2 text-left transition ${
+                (row.placementMode || (placement.can_cohost ? 'cohost' : 'swap')) === 'swap' && placement.can_swap
+                  ? 'border-ink bg-surface text-ink ring-1 ring-ink/10'
+                  : 'border-line bg-surface text-ink-3 hover:border-line-2'
+              } disabled:cursor-not-allowed disabled:opacity-45`}
+            >
+              <div className="text-[12.5px] font-medium text-ink">
+                {tx('Warm Swap (Keep GPU)', '原地换模（保卡不重抢）')}
+              </div>
+              <div className="mt-0.5 text-[11.5px] text-ink-3">
+                {placement.can_swap
+                  ? tx(
+                      'Unloads old model process, keeps warm GPU alive, loads new model immediately.',
+                      '仅卸载旧模型释放显存，保留当前云卡不关机，直接加载新模型。',
+                    )
+                  : tx('Model exceeds total card VRAM.', '模型显存需求超过该卡总显存。')}
+              </div>
+            </button>
+          </div>
+        </div>
+      )}
 
       {rankedTargets.length === 0 ? (
         <p className="rounded-lg border border-dashed border-line-2 bg-surface p-4 text-[14px] text-ink-3">

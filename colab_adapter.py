@@ -398,12 +398,16 @@ def main(control_file):
 
     # Pre-flight all configured accounts: prefer reusable matching/owned/explicitly-adopted runtime,
     # NEVER implicitly take over an unmarked personal Colab Notebook.
+    allow_cohost = bool(control.get('allow_cohost'))
+    target_endpoint = str(control.get('target_colab_endpoint') or '').strip()
+    port = catalog.deployment(selection, config=wb_cfg)['remote_port'] if catalog.is_new(selection) else 11434
     adopted_info = _load_adopted_leases(control)
     inspected_accounts = []
     chosen = None
     chosen_account = None
     client_session = None
     client = None
+    reused_warm = False
     for cand_acc in candidate_accounts:
         try:
             _, cand_sess = credentials(cand_acc)
@@ -420,7 +424,9 @@ def main(control_file):
             })
             # Check immediately if this account already has a matching owned or explicitly adopted runtime
             for assignment in cand_assigns:
-                if getattr(assignment, 'accelerator', None) not in target_accels:
+                if target_endpoint and str(getattr(assignment, 'endpoint', '') or '').strip() != target_endpoint:
+                    continue
+                if not target_endpoint and getattr(assignment, 'accelerator', None) not in target_accels:
                     continue
                 proxy = assignment.runtime_proxy_info
                 marker = cand_sess.request(
@@ -436,10 +442,21 @@ def main(control_file):
                     except (ValueError, AttributeError):
                         marker_value = None
                 runtime_id = hashlib.sha256(proxy.url.rstrip('/').encode()).hexdigest()
+                existing_deps = (
+                    dict(marker_value.get('deployments'))
+                    if isinstance(marker_value, dict) and isinstance(marker_value.get('deployments'), dict)
+                    else {}
+                )
                 marked = (
                     isinstance(marker_value, dict) and marker_value.get('project') == 'ai-workbench'
-                    and marker_value.get('deployment_id') == deployment_id
-                    and marker_value.get('runtime_id') == runtime_id and marker_value.get('remote_root') == remote
+                    and marker_value.get('runtime_id') == runtime_id
+                    and (
+                        (marker_value.get('deployment_id') == deployment_id and marker_value.get('remote_root') == remote)
+                        or (
+                            isinstance(existing_deps.get(deployment_id), dict)
+                            and existing_deps[deployment_id].get('remote_root') == remote
+                        )
+                    )
                 )
                 legacy_owned = is_owned_runtime(cand_sess, assignment)
                 explicitly_adopted = _is_explicitly_adopted(adopted_info, cand_acc, assignment, runtime_id)
@@ -455,14 +472,27 @@ def main(control_file):
                         if marker_value.get('runtime_id') not in (None, runtime_id):
                             print(f'跳过 runtime_id 不匹配的 Colab 运行时（{cand_acc}），保留原状态。', flush=True)
                             continue
-                        if (
+                        prev_active = (
                             marker_value.get('deployment_id') not in (None, deployment_id)
                             or marker_value.get('remote_root') not in (None, remote)
-                        ) and _is_previous_deployment_active(cand_sess, proxy, marker_value):
+                        ) and _is_previous_deployment_active(cand_sess, proxy, marker_value)
+                        if prev_active and not allow_cohost:
                             print(f'跳过仍有活跃部署运行中的 Colab 运行时（{cand_acc}），请先停止原模型后再切换。', flush=True)
                             continue
-                    ownership = {'project': 'ai-workbench', 'deployment_id': deployment_id,
-                                 'runtime_id': runtime_id, 'remote_root': remote}
+                        if prev_active and allow_cohost:
+                            prev_dep = str(marker_value.get('deployment_id') or '').strip()
+                            prev_root = str(marker_value.get('remote_root') or '').strip()
+                            if prev_dep and prev_root and prev_dep not in existing_deps:
+                                existing_deps[prev_dep] = {'remote_root': prev_root}
+                            print(f'大显存热卡同卡共存模式：复用已有 Colab 运行时（{cand_acc}），以独立端口挂载新模型。', flush=True)
+                    existing_deps[deployment_id] = {'remote_root': remote, 'remote_port': port}
+                    ownership = {
+                        'project': 'ai-workbench',
+                        'deployment_id': deployment_id,
+                        'runtime_id': runtime_id,
+                        'remote_root': remote,
+                        'deployments': existing_deps,
+                    }
                     cand_sess.request(
                         'PUT', proxy.url.rstrip('/') + '/api/contents/content/ai-workbench-owner.json',
                         params={'colab-runtime-proxy-token': proxy.token},
@@ -473,6 +503,7 @@ def main(control_file):
                 chosen_account = cand_acc
                 client_session = cand_sess
                 client = cand_cli
+                reused_warm = True
                 break
             if chosen is not None:
                 break
@@ -558,8 +589,13 @@ def main(control_file):
                 )
             raise RuntimeError(f'未能申请到 Colab GPU（已轮询 {len(free_accounts)} 个空闲账号）：{last_err}')
         proxy = chosen.runtime_proxy_info
-        ownership = {'project': 'ai-workbench', 'deployment_id': deployment_id,
-                     'runtime_id': hashlib.sha256(proxy.url.rstrip('/').encode()).hexdigest(), 'remote_root': remote}
+        ownership = {
+            'project': 'ai-workbench',
+            'deployment_id': deployment_id,
+            'runtime_id': hashlib.sha256(proxy.url.rstrip('/').encode()).hexdigest(),
+            'remote_root': remote,
+            'deployments': {deployment_id: {'remote_root': remote, 'remote_port': port}},
+        }
         request(chosen, 'PUT', 'ai-workbench-owner.json', json={
             'type': 'file', 'format': 'text', 'content': json.dumps(ownership, separators=(',', ':'))}).raise_for_status()
         marker = request(chosen, 'GET', 'ai-workbench-owner.json')
@@ -570,10 +606,20 @@ def main(control_file):
     else:
         print(f'复用已确认归属的 Colab {getattr(chosen, "accelerator", "GPU")}（{chosen_account}），不释放其他运行时。', flush=True)
     account = chosen_account
+    chosen_accel_name = str(getattr(getattr(chosen, 'accelerator', None), 'name', None) or getattr(chosen, 'accelerator', '') or '').upper()
+    print(
+        'WORKBENCH_GPU_ACQUIRED=' + json.dumps({
+            'provider': provider,
+            'account': account,
+            'endpoint': getattr(chosen, 'endpoint', '') or '',
+            'accelerator': chosen_accel_name,
+            'reused': bool(reused_warm),
+        }, ensure_ascii=False),
+        flush=True,
+    )
 
     connection_file = Path(control['connection_file'])
     value = json.loads(connection_file.read_text(encoding='utf8'))
-    port = catalog.deployment(selection, config=wb_cfg)['remote_port'] if catalog.is_new(selection) else 11434
     manifest = catalog.manifest(selection, config=wb_cfg)
     import runtime_versions
     llama_tag = runtime_versions.llama_tag(wb_cfg)
@@ -676,6 +722,7 @@ def main(control_file):
                 runtime_id=hashlib.sha256(proxy.url.rstrip('/').encode()).hexdigest(),
                 colab_endpoint=getattr(chosen, 'endpoint', '') or '',
                 colab_account=account,
+                colab_accelerator=chosen_accel_name,
                 engine='llama.cpp',
             )
             connection_file.write_text(json.dumps(value), encoding='utf8')

@@ -330,13 +330,29 @@ def prepare(config, emit, cancel):
                 'gpu_order': list(force_gpu_order) if force_gpu_order else c_opts['gpu_order'],
                 'strict_gpu_order': bool(force_gpu_order),
                 'drive_cache': c_opts['drive_cache'],
+                'allow_cohost': bool(config.get('_allow_cohost')),
+                'target_colab_endpoint': str(config.get('_target_colab_endpoint') or ''),
             },
         )
         venv_py = replica_root / '.venv/Scripts/python.exe'
         if not venv_py.is_file():
             venv_py = replica_root / '.venv/bin/python'
         runner_py = str(venv_py) if venv_py.is_file() else sys.executable
-        providers.command([runner_py, '-B', '-X', 'utf8', str(ROOT / 'colab_adapter.py'), str(control)], emit, cancel, timeout=2400)
+        on_gpu_acq = config.get('_on_gpu_acquired')
+
+        def _colab_emit(message):
+            text = getattr(message, 'message', str(message))
+            if isinstance(text, str) and text.startswith('WORKBENCH_GPU_ACQUIRED='):
+                if callable(on_gpu_acq):
+                    try:
+                        payload = json.loads(text.split('=', 1)[1])
+                        on_gpu_acq(payload if isinstance(payload, dict) else {})
+                    except Exception:
+                        pass
+                return
+            emit(message)
+
+        providers.command([runner_py, '-B', '-X', 'utf8', str(ROOT / 'colab_adapter.py'), str(control)], _colab_emit, cancel, timeout=2400)
     return {'prepared': True, 'selection': selection}
 
 

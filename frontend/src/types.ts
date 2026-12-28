@@ -128,6 +128,20 @@ export interface WebAppPreset {
   description?: string;
 }
 
+export interface DeploymentRaceMeta {
+  id: string;
+  mode: 'race';
+  win_on: 'gpu_acquired' | 'service_ready' | string;
+  auto_fallback: boolean;
+  state: 'racing' | 'won_gpu' | 'won' | 'failed' | 'cancelled' | string;
+  winner_index: number | null;
+  winner_machine: string | null;
+  winner_service: string | null;
+  failed_indices?: number[];
+  cancelled_by_race?: number[];
+  late_rollbacks?: Array<{ index: number; detail: string; ts: number }>;
+}
+
 export interface DeploymentRow {
   model?: string;
   title: string;
@@ -141,12 +155,42 @@ export interface DeploymentRow {
   message?: string;
   job?: string;
   service?: string;
+  race_role?: 'candidate' | 'winner' | 'loser' | 'invalid' | string;
+  placement_mode?: 'auto' | 'cohost' | 'swap' | 'strict' | string;
 }
 
 export interface DeploymentBatch {
   id: string;
   created: string;
   rows: DeploymentRow[];
+  race?: DeploymentRaceMeta;
+}
+
+export interface PlacementOccupant {
+  id: string;
+  title: string;
+  model: string;
+  context?: number | null;
+  kind: string;
+  vram_gib: number;
+  colab_endpoint?: string;
+  colab_account?: string;
+}
+
+export interface PlacementAssessment {
+  machine: string;
+  total_vram_gib: number;
+  used_vram_gib: number;
+  free_vram_gib: number;
+  requested_vram_gib: number;
+  safety_headroom_gib: number;
+  remaining_after_cohost_gib: number;
+  occupants: PlacementOccupant[];
+  supports_cohost: boolean;
+  can_cohost: boolean;
+  can_swap: boolean;
+  recommendation: 'fresh' | 'cohost' | 'swap' | 'insufficient_vram' | string;
+  reason: string;
 }
 
 export interface DeployedService {
@@ -163,6 +207,10 @@ export interface DeployedService {
   entry_links?: Array<{ label: string; url: string }>;
   client_model_id?: string;
   context?: number | null;
+  estimated_vram_gib?: number;
+  colab_accelerator?: string;
+  colab_account?: string;
+  colab_endpoint?: string;
 }
 
 export interface StageDownload {

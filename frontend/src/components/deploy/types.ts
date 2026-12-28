@@ -1,4 +1,12 @@
-import type { AppState, DeployPlanResponse, HfInspectFile, HfInspectResponse, ModelInfo, PlatformStatus } from '../../types';
+import type {
+  AppState,
+  DeployedService,
+  DeployPlanResponse,
+  HfInspectFile,
+  HfInspectResponse,
+  ModelInfo,
+  PlatformStatus,
+} from '../../types';
 
 export const IMAGE_MODEL_ID = 'qwen-image-21-turbo';
 export const CONTEXT_PRESETS = [4096, 8192, 16384, 32768, 65536, 131072];
@@ -35,11 +43,19 @@ export interface DraftItem {
   localMmprojPath: string;
   plan?: DeployPlanResponse | null;
   userTouched?: boolean;
+  raceEnabled?: boolean;
+  raceMachines?: string[];
+  raceWinOn?: 'gpu_acquired' | 'service_ready';
+  placementMode?: 'auto' | 'cohost' | 'swap';
+  replaceServices?: string[];
+  targetColabEndpoint?: string;
+  swapFromTitle?: string;
 }
 
 export interface DeployWorkspaceProps {
   initialModel?: string;
   initialSourceMode?: 'library' | 'link' | 'local';
+  swapTargetService?: DeployedService | null;
   returnLabel: string;
   state: AppState;
   platforms: Record<string, PlatformStatus>;
