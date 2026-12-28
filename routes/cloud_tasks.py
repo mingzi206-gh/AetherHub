@@ -295,10 +295,54 @@ def register(app, ctx):
         res = await asyncio.to_thread(ctx.cloud_tasks.cancel_task, task_id)
         return web.json_response(res)
 
+    async def colab_queue_status(request):
+        if ctx.colab_queue is None:
+            raise Attention('Colab 抢卡队列管理器未初始化。')
+        return web.json_response({'ok': True, 'queue': ctx.colab_queue.status()})
+
+    async def colab_queue_start(request):
+        if ctx.colab_queue is None:
+            raise Attention('Colab 抢卡队列管理器未初始化。')
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            raise Attention('请求格式无效。')
+        raw_allow_paid = body.get('allow_paid', False)
+        if not isinstance(raw_allow_paid, bool):
+            raise Attention('参数 allow_paid 必须为布尔值（true/false）。')
+        raw_prefer_warm = body.get('prefer_warm', True)
+        if not isinstance(raw_prefer_warm, bool):
+            raise Attention('参数 prefer_warm 必须为布尔值（true/false）。')
+        res = await asyncio.to_thread(
+            ctx.colab_queue.start,
+            gpu_order=body.get('gpu_order'),
+            account=str(body.get('account') or ''),
+            shape=str(body.get('shape') or 'HIGH_RAM'),
+            interval_sec=body.get('interval_sec', 45),
+            max_minutes=body.get('max_minutes', 60),
+            allow_paid=raw_allow_paid,
+            prefer_warm=raw_prefer_warm,
+            sliding_idle_minutes=body.get('sliding_idle_minutes', 30.0),
+            hard_ttl_minutes=body.get('hard_ttl_minutes', 120.0),
+            label=str(body.get('label') or ''),
+        )
+        return web.json_response({'ok': True, 'queue': res})
+
+    async def colab_queue_stop(request):
+        if ctx.colab_queue is None:
+            raise Attention('Colab 抢卡队列管理器未初始化。')
+        res = await asyncio.to_thread(ctx.colab_queue.stop)
+        return web.json_response({'ok': True, 'queue': res})
+
     app.router.add_get('/api/colab/runtimes', colab_runtimes_list)
     app.router.add_get('/api/colab/leases', colab_leases_list)
     app.router.add_post('/api/colab/runtimes/adopt', colab_runtime_adopt)
     app.router.add_post('/api/colab/runtimes/unassign', colab_runtime_unassign)
+    app.router.add_get('/api/colab/queue', colab_queue_status)
+    app.router.add_post('/api/colab/queue/start', colab_queue_start)
+    app.router.add_post('/api/colab/queue/stop', colab_queue_stop)
     app.router.add_post('/api/compute/acquire', compute_acquire)
     app.router.add_get('/api/cloud/tasks', cloud_tasks_list)
     app.router.add_post('/api/cloud/tasks', cloud_tasks_submit)

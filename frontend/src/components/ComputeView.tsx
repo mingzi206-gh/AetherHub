@@ -14,6 +14,7 @@ import type {
 import { apiRequest, copyToClipboard, formatRelativeTime, openExternalUrl } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { BrandLogo } from './BrandLogo';
+import { ColabQueueModal } from './ColabQueueModal';
 
 interface ConciergeStartResult {
   ok?: boolean;
@@ -308,6 +309,7 @@ export function ComputeView({
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
   const colabPollRef = useRef<number | null>(null);
   const [colabLeases, setColabLeases] = useState<ColabLeasesSnapshot | null>(null);
+  const [colabQueueOpen, setColabQueueOpen] = useState(false);
   const [showMoreClouds, setShowMoreClouds] = useState(false);
   const [addNodeOpen, setAddNodeOpen] = useState(false);
 
@@ -1848,6 +1850,29 @@ export function ComputeView({
                     <span className="rounded-md bg-surface-3 px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-ink-2 tabular-nums">
                       {isColabPool ? '15–96G' : `${p.vram_gib}G`}
                     </span>
+                    {isColabPool && (
+                      <button
+                        type="button"
+                        onClick={() => setColabQueueOpen(true)}
+                        className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11.5px] font-medium transition-colors ${
+                          state.colab_queue?.running
+                            ? 'border-ok/50 bg-ok-soft text-ok'
+                            : 'border-line bg-surface text-ink-2 hover:border-ink hover:text-ink'
+                        }`}
+                        title={tx(
+                          'Open Colab safe GPU queue & active runtimes panel',
+                          '打开 Colab 安全排队抢卡与在线实例控制台',
+                        )}
+                      >
+                        <HugeiconsIcon icon={PlayIcon} className="h-3 w-3" />
+                        {state.colab_queue?.running
+                          ? tx(
+                              `Queue #${state.colab_queue.attempt || 1}`,
+                              `排队中 #${state.colab_queue.attempt || 1}`,
+                            )
+                          : tx('GPU Queue', '抢卡队列')}
+                      </button>
+                    )}
                     {isColabPool && (
                       <div className="relative" ref={colabPopoverRef}>
                         <button
@@ -3569,6 +3594,20 @@ export function ComputeView({
           </div>
         </div>
       )}
+
+      <ColabQueueModal
+        open={colabQueueOpen}
+        onClose={() => setColabQueueOpen(false)}
+        accounts={platforms['colab-a100']?.accounts || platforms['colab-t4']?.accounts || []}
+        colabSettings={state.colab_settings}
+        initialQueue={state.colab_queue}
+        onRefreshAll={async () => {
+          await refreshColabLeases();
+          await onRefreshPlatforms(true);
+          await onRefreshState();
+        }}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

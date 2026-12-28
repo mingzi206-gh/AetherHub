@@ -21,6 +21,7 @@ class AppContext:
     metrics: Any = None
     guardian: Any = None
     colab_registry: Any = None
+    colab_queue: Any = None
     cloud_tasks: Any = None
     auth_concierge: Any = None
 

@@ -83,6 +83,7 @@ py-modules = [
   "deployment_planner",
   "deployment_progress",
   "desktop",
+  "desktop_shortcut",
   "gateway",
   "gateway_metrics",
   "hf_hub",

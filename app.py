@@ -29,6 +29,7 @@ from compute import update_check as compute_update_check
 from compute.auth_concierge import AuthConciergeManager
 from compute.bridge_manager import BridgeManager, get_active_bridge_manager, set_active_bridge_manager
 from compute.cloud_tasks import ACTIVE_STAGES as CLOUD_TASK_ACTIVE_STAGES, CloudTaskManager
+from compute.colab_queue import ColabAcquireQueue
 from compute.colab_runtimes import ColabRuntimeRegistry
 from compute.radeon_reconciler import RadeonReconciler
 import compute_status
@@ -54,6 +55,7 @@ REFRESH_ONCE_KEY = web.AppKey('refresh_once', object)
 BRIDGE_MANAGER_KEY = web.AppKey('bridge_manager', BridgeManager)
 RECONCILER_KEY = web.AppKey('reconciler', RadeonReconciler)
 COLAB_REGISTRY_KEY = web.AppKey('colab_registry', ColabRuntimeRegistry)
+COLAB_QUEUE_KEY = web.AppKey('colab_queue', ColabAcquireQueue)
 CLOUD_TASKS_KEY = web.AppKey('cloud_tasks', CloudTaskManager)
 AUTH_CONCIERGE_KEY = web.AppKey('auth_concierge', AuthConciergeManager)
 LOGIN_RATE_LIMITER_KEY = web.AppKey('login_rate_limiter', object)
@@ -500,6 +502,7 @@ def create_app(config=None, jobs=None):
     app[BRIDGE_MANAGER_KEY] = bridge_mgr
     app[RECONCILER_KEY] = reconciler
     colab_registry = ColabRuntimeRegistry(config, root=manager.root, delivery=delivery, broadcast=broadcast)
+    colab_queue = ColabAcquireQueue(config, root=manager.root, registry=colab_registry, broadcast=broadcast)
     cloud_tasks = CloudTaskManager(config, root=manager.root, colab_registry=colab_registry, delivery=delivery, broadcast=broadcast)
 
     def _on_concierge_auth(_provider: str) -> None:
@@ -513,6 +516,7 @@ def create_app(config=None, jobs=None):
         status_provider=lambda: {'platforms': compute.platforms.copy()},
     )
     app[COLAB_REGISTRY_KEY] = colab_registry
+    app[COLAB_QUEUE_KEY] = colab_queue
     app[CLOUD_TASKS_KEY] = cloud_tasks
     app[AUTH_CONCIERGE_KEY] = auth_concierge
     login_limiter = LoginRateLimiter()
@@ -735,6 +739,7 @@ def create_app(config=None, jobs=None):
             if sess is not None and not sess.closed:
                 await sess.close()
         reconciler.shutdown(wait=False)
+        colab_queue.shutdown(wait=False)
         if get_active_bridge_manager() is bridge_mgr:
             set_active_bridge_manager(None)
         await asyncio.to_thread(bridge_mgr.stop_all, shutdown_timeout=3.0)
@@ -773,6 +778,7 @@ def create_app(config=None, jobs=None):
             'health': health,
             'alerts': (reconciler.alerts_snapshot() + colab_registry.alerts_snapshot())[:25],
             'radeon_queue': reconciler.queue_status_snapshot(),
+            'colab_queue': colab_queue.status(),
             'colab_leases': colab_registry.leases_snapshot(),
             'cloud_tasks': cloud_tasks.list_tasks(limit=15),
             'jobs': manager.recent(),
@@ -910,6 +916,7 @@ def create_app(config=None, jobs=None):
         metrics=metrics,
         guardian=guardian,
         colab_registry=colab_registry,
+        colab_queue=colab_queue,
         cloud_tasks=cloud_tasks,
         auth_concierge=auth_concierge,
     )

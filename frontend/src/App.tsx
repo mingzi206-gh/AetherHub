@@ -22,7 +22,7 @@ import {
   Tick02Icon,
   WifiOff01Icon,
 } from '@hugeicons/core-free-icons';
-import type { AppState, DeployedService, PlatformStatus, UpdateStatus, ViewId } from './types';
+import type { AppState, DeployedService, DesktopShortcutStatus, PlatformStatus, UpdateStatus, ViewId } from './types';
 import { apiRequest, copyToClipboard, openExternalUrl, setCsrfToken } from './lib/api';
 import { useI18n } from './lib/i18n';
 import { applyTheme, getThemeMode, onSystemThemeChange, setThemeMode, type ThemeMode } from './lib/theme';
@@ -91,6 +91,8 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [copiedUpgradeCmd, setCopiedUpgradeCmd] = useState(false);
   const [liveUpdateInfo, setLiveUpdateInfo] = useState<UpdateStatus | null>(null);
+  const [shortcutStatus, setShortcutStatus] = useState<DesktopShortcutStatus | null>(null);
+  const [shortcutBusy, setShortcutBusy] = useState(false);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'error' } | null>(null);
   const [navOpen, setNavOpen] = useState(false);
   const [navCollapsed, setNavCollapsed] = useState(() => {
@@ -306,6 +308,50 @@ export default function App() {
       notify(err instanceof Error ? err.message : tx('Update check failed', '检查更新失败'), 'error');
     } finally {
       setCheckingUpdate(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!updateModalOpen) return;
+    void apiRequest<DesktopShortcutStatus>('/api/desktop/shortcut')
+      .then((res) => setShortcutStatus(res))
+      .catch(() => setShortcutStatus(null));
+  }, [updateModalOpen]);
+
+  const handleCreateShortcut = async () => {
+    if (shortcutBusy) return;
+    setShortcutBusy(true);
+    try {
+      const res = await apiRequest<DesktopShortcutStatus>('/api/desktop/shortcut', {
+        body: { desktop: true, start_menu: true },
+      });
+      setShortcutStatus(res);
+      notify(
+        tx(
+          'Desktop & Start Menu shortcuts created',
+          '已创建桌面与开始菜单快捷方式',
+        ),
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : tx('Failed to create shortcut', '创建快捷方式失败'), 'error');
+    } finally {
+      setShortcutBusy(false);
+    }
+  };
+
+  const handleRemoveShortcut = async () => {
+    if (shortcutBusy) return;
+    setShortcutBusy(true);
+    try {
+      const res = await apiRequest<DesktopShortcutStatus>('/api/desktop/shortcut', {
+        method: 'DELETE',
+      });
+      setShortcutStatus(res);
+      notify(tx('Desktop shortcuts removed', '已移除桌面与开始菜单快捷方式'));
+    } catch (err) {
+      notify(err instanceof Error ? err.message : tx('Failed to remove shortcut', '移除快捷方式失败'), 'error');
+    } finally {
+      setShortcutBusy(false);
     }
   };
 
@@ -839,6 +885,40 @@ export default function App() {
                 <span className="text-ink-3">{tx('Install mode', '安装方式')}</span>
                 <span className="text-ink-2">{installModeLabel(updateInfo?.install_mode)}</span>
               </div>
+              {shortcutStatus?.supported && (
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5">
+                  <div>
+                    <span className="text-ink-3">{tx('Desktop Shortcut', '桌面快捷方式')}</span>
+                    <span className="ml-2 text-[11.5px] text-ink-4">
+                      {shortcutStatus.exists ? tx('Created', '已创建') : tx('Not created', '未创建')}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={shortcutBusy}
+                      onClick={() => void handleCreateShortcut()}
+                      className="rounded-md border border-line-2 bg-surface px-2.5 py-1 text-[12px] font-medium text-ink hover:border-ink disabled:opacity-40"
+                    >
+                      {shortcutBusy
+                        ? tx('Working…', '处理中…')
+                        : shortcutStatus.exists
+                          ? tx('Recreate', '重建快捷方式')
+                          : tx('Create Shortcut', '一键创建')}
+                    </button>
+                    {shortcutStatus.exists && (
+                      <button
+                        type="button"
+                        disabled={shortcutBusy}
+                        onClick={() => void handleRemoveShortcut()}
+                        className="rounded-md border border-err-line bg-err-soft px-2 py-1 text-[12px] font-medium text-err hover:opacity-90 disabled:opacity-40"
+                      >
+                        {tx('Remove', '移除')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             {updateInfo?.error && !updateInfo?.latest_version && (
