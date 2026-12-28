@@ -25,6 +25,7 @@ import {
 import type {
   AppState,
   DeployedService,
+  DesktopRuntimeStatus,
   DesktopShortcutStatus,
   PlatformStatus,
   UpdateApplyResponse,
@@ -115,6 +116,8 @@ export default function App() {
   const [updateApplyError, setUpdateApplyError] = useState('');
   const [shortcutStatus, setShortcutStatus] = useState<DesktopShortcutStatus | null>(null);
   const [shortcutBusy, setShortcutBusy] = useState(false);
+  const [desktopRuntime, setDesktopRuntime] = useState<DesktopRuntimeStatus | null>(null);
+  const [switchingMode, setSwitchingMode] = useState(false);
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'error' } | null>(null);
   const initialAppVersionRef = useRef<string>('');
   const restartingForUpdateRef = useRef(false);
@@ -446,7 +449,52 @@ export default function App() {
     void apiRequest<DesktopShortcutStatus>('/api/desktop/shortcut')
       .then((res) => setShortcutStatus(res))
       .catch(() => setShortcutStatus(null));
+    void apiRequest<DesktopRuntimeStatus>('/api/desktop/runtime')
+      .then((res) => setDesktopRuntime(res))
+      .catch(() => setDesktopRuntime(null));
   }, [updateModalOpen]);
+
+  const handleSwitchDesktopMode = async (mode: 'native' | 'tray_browser', restart = true) => {
+    if (switchingMode) return;
+    setSwitchingMode(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; desktop_mode: string; will_restart?: boolean }>('/api/desktop/mode', {
+        body: { mode, restart },
+      });
+      setDesktopRuntime((prev) => (prev ? { ...prev, desktop_mode: res.desktop_mode } : prev));
+      if (res.will_restart) {
+        notify(
+          mode === 'tray_browser'
+            ? tx('Switching to Ultra-Light Tray mode (~45MB RAM) and restarting…', '正在切换为极简托盘模式（~45MB 内存）并重启…')
+            : tx('Switching to Native Desktop window and restarting…', '正在切换回独立桌面窗口并重启…'),
+        );
+      } else {
+        notify(tx('Desktop mode preference saved (applies on next launch).', '运行模式偏好已保存，下次启动生效。'));
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        // Active GPUs running: save preference without restarting!
+        try {
+          const saved = await apiRequest<{ ok: boolean; desktop_mode: string }>('/api/desktop/mode', {
+            body: { mode, restart: false },
+          });
+          setDesktopRuntime((prev) => (prev ? { ...prev, desktop_mode: saved.desktop_mode } : prev));
+          notify(
+            tx(
+              'Active GPUs running: mode preference saved and will apply cleanly on next restart.',
+              '检测到显卡任务运行中，已保存模式偏好（不中断当前任务，下次重启生效）。',
+            ),
+          );
+          return;
+        } catch {
+          // fall through
+        }
+      }
+      notify(err instanceof Error ? err.message : tx('Failed to switch desktop mode', '切换运行模式失败'), 'error');
+    } finally {
+      setSwitchingMode(false);
+    }
+  };
 
   const handleCreateShortcut = async () => {
     if (shortcutBusy) return;
@@ -1082,6 +1130,56 @@ export default function App() {
                       {shortcutStatus.desktop_path}
                     </p>
                   )}
+                </div>
+              )}
+              {desktopRuntime?.supported && (
+                <div className="mt-2.5 space-y-1.5 border-t border-line pt-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-ink-3">{tx('Desktop Shell & RAM', '运行模式与内存')}</span>
+                      {desktopRuntime.memory_mb?.total_mb != null && (
+                        <span className="ml-2 font-mono text-[11px] text-ink-4">
+                          {desktopRuntime.memory_mb.total_mb.toFixed(0)} MB
+                          {desktopRuntime.memory_mb.webview_processes > 0
+                            ? tx(` (${desktopRuntime.memory_mb.webview_mb.toFixed(0)}M WebView)`, `（含 ${desktopRuntime.memory_mb.webview_mb.toFixed(0)}M WebView）`)
+                            : tx(' (zero WebView)', '（零 WebView）')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="inline-flex rounded-md border border-line-2 bg-surface p-0.5 text-[11.5px]">
+                      <button
+                        type="button"
+                        disabled={switchingMode}
+                        onClick={() => void handleSwitchDesktopMode('native', desktopRuntime.desktop_mode !== 'native')}
+                        className={`rounded px-2 py-0.5 font-medium transition ${
+                          desktopRuntime.desktop_mode !== 'tray_browser' ? 'solid' : 'text-ink-3 hover:text-ink'
+                        }`}
+                      >
+                        {tx('Native Window', '独立窗口')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={switchingMode}
+                        onClick={() => void handleSwitchDesktopMode('tray_browser', desktopRuntime.desktop_mode !== 'tray_browser')}
+                        className={`rounded px-2 py-0.5 font-medium transition ${
+                          desktopRuntime.desktop_mode === 'tray_browser' ? 'solid' : 'text-ink-3 hover:text-ink'
+                        }`}
+                      >
+                        {tx('Lite Tray (~45MB)', '极简托盘 (~45MB)')}
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-ink-4">
+                    {desktopRuntime.desktop_mode === 'tray_browser'
+                      ? tx(
+                          'Ultra-light tray mode runs with zero WebView2 processes (~45MB RAM) and opens in your default browser.',
+                          '极简托盘模式不加载任何 WebView2 / .NET 进程（常驻 ~45MB），点击托盘图标用系统浏览器打开。',
+                        )
+                      : tx(
+                          `Closing the window suspends WebView2 after ${Math.round(desktopRuntime.tray_suspend_sec)}s in tray to free RAM. Switch to Lite Tray to save ~250MB more.`,
+                          `关窗缩到托盘 ${Math.round(desktopRuntime.tray_suspend_sec)} 秒后自动挂起 WebView 释放内存；切极简托盘可常驻 ~45MB。`,
+                        )}
+                  </p>
                 </div>
               )}
             </div>

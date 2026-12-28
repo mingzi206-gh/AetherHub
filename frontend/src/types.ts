@@ -407,6 +407,20 @@ export interface DesktopShortcutStatus {
   error?: string;
 }
 
+export interface DesktopRuntimeStatus {
+  ok?: boolean;
+  supported: boolean;
+  desktop_mode: 'native' | 'tray_browser' | string;
+  active_mode: string;
+  tray_suspend_sec: number;
+  memory_mb?: {
+    python_mb: number | null;
+    webview_mb: number;
+    total_mb: number | null;
+    webview_processes: number;
+  };
+}
+
 export interface HandoverPolicy {
   alias: string;
   enabled: boolean;

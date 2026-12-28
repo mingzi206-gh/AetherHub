@@ -1060,12 +1060,74 @@ def create_app(config=None, jobs=None):
             http_status = 500
         return web.json_response(res, status=http_status)
 
+    async def desktop_runtime_get(request):
+        if not _is_strict_loopback_request(request, config):
+            return web.json_response({'ok': False, 'supported': False}, status=403)
+        import desktop as _desktop
+        snap = await asyncio.to_thread(_desktop.collect_desktop_memory_snapshot, manager.root, config)
+        return web.json_response({'ok': True, 'supported': True, **snap})
+
+    async def desktop_mode_set(request):
+        if not _is_strict_loopback_request(request, config):
+            return web.json_response(
+                {'ok': False, 'error': '安全限制：仅允许本机回环桌面环境切换运行模式。'},
+                status=403,
+            )
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            return web.json_response({'ok': False, 'error': '请求体不是有效的 JSON 对象。'}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({'ok': False, 'error': '请求体必须为 JSON 对象。'}, status=400)
+        mode = str(body.get('mode') or '').strip().lower()
+        if mode not in {'native', 'tray_browser'}:
+            return web.json_response({'ok': False, 'error': 'mode 必须为 native 或 tray_browser。'}, status=400)
+        suspend_sec = None
+        if 'tray_suspend_sec' in body and body['tray_suspend_sec'] is not None:
+            if isinstance(body['tray_suspend_sec'], bool) or not isinstance(body['tray_suspend_sec'], (int, float)):
+                return web.json_response({'ok': False, 'error': 'tray_suspend_sec 必须为数字。'}, status=400)
+            suspend_sec = float(body['tray_suspend_sec'])
+        restart = bool(body.get('restart', False))
+        if 'restart' in body and not isinstance(body['restart'], bool):
+            return web.json_response({'ok': False, 'error': 'restart 必须为布尔值。'}, status=400)
+        if restart:
+            active_work = await asyncio.to_thread(_collect_live_active_workloads)
+            if active_work and not bool(body.get('force', False)):
+                return web.json_response(
+                    {
+                        'ok': False,
+                        'status': 'busy',
+                        'active_work': active_work,
+                        'error': '当前有正在运行的模型或云卡任务，已保存模式偏好；下次重启生效或先停止服务后再切换重启。',
+                    },
+                    status=409,
+                )
+        import desktop as _desktop
+        saved = await asyncio.to_thread(
+            _desktop.save_desktop_mode_preference,
+            manager.root,
+            config,
+            mode,
+            tray_suspend_sec=suspend_sec,
+        )
+        if restart:
+            await asyncio.to_thread(_desktop.spawn_mode_relaunch, manager.root, config, mode, parent_pid=os.getpid())
+            loop = asyncio.get_running_loop()
+            hook = app.get(SHUTDOWN_HOOK_KEY)
+            if callable(hook):
+                loop.call_later(0.35, hook)
+            else:
+                loop.call_later(0.35, _signal_self_graceful_shutdown, manager.root)
+        return web.json_response({'ok': True, 'will_restart': restart, **saved})
+
     app.router.add_get('/api/auth/status', auth_status)
     app.router.add_post('/api/auth/login', auth_login)
     app.router.add_post('/api/internal/shutdown', internal_shutdown)
     app.router.add_get('/api/state', state)
     app.router.add_get('/api/update/status', update_status)
     app.router.add_post('/api/update/apply', update_apply)
+    app.router.add_get('/api/desktop/runtime', desktop_runtime_get)
+    app.router.add_post('/api/desktop/mode', desktop_mode_set)
     app.router.add_get('/api/events', events)
 
     ctx = AppContext(

@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import ctypes
+import gc
 import hashlib
 import json
 import logging
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -874,7 +876,268 @@ def _wait_until_stopped(stop_requested: threading.Event, stop_event=None) -> Non
                 pass
 
 
-def run_desktop(config, *, headless=False, browser_mode=False, data_root=None, explicit_port=False):
+def _trim_process_memory(logger=None) -> bool:
+    """Force Python GC and ask Windows to trim idle process working set back to the OS."""
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    if os.name != 'nt':
+        return False
+    try:
+        k32 = _win32_kernel32()
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+        k32.SetProcessWorkingSetSize.restype = ctypes.c_int
+        handle = k32.GetCurrentProcess()
+        return bool(k32.SetProcessWorkingSetSize(handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1)))
+    except Exception as exc:
+        if logger is not None:
+            logger.debug('Working set trim skipped: %s', exc)
+        return False
+
+
+def _try_suspend_edge_webview(window, logger=None) -> bool:
+    """Invoke Edge WebView2 CoreWebView2.TrySuspendAsync() on hidden windows to reclaim renderer/GPU RAM."""
+    if os.name != 'nt' or window is None:
+        return False
+    try:
+        native = getattr(window, 'native', None)
+        wv = getattr(native, 'webview', None) if native is not None else None
+        core = getattr(wv, 'CoreWebView2', None) if wv is not None else None
+        if core is None or not hasattr(core, 'TrySuspendAsync'):
+            return False
+
+        def _invoke_suspend():
+            try:
+                core.TrySuspendAsync()
+            except Exception:
+                pass
+
+        if getattr(native, 'InvokeRequired', False) and hasattr(native, 'BeginInvoke'):
+            try:
+                import System
+                native.BeginInvoke(System.Action(_invoke_suspend))
+                return True
+            except Exception:
+                pass
+        _invoke_suspend()
+        return True
+    except Exception as exc:
+        if logger is not None:
+            logger.debug('CoreWebView2.TrySuspendAsync skipped: %s', exc)
+        return False
+
+
+def _resolve_tray_suspend_sec(config: dict | None = None, *, env: dict | None = None) -> float:
+    """Resolve idle delay (seconds) before parking a hidden WebView2 window (0 disables)."""
+    env_map = os.environ if env is None else env
+    raw = env_map.get('AETHERHUB_TRAY_SUSPEND_SEC')
+    if raw is None and isinstance(config, dict):
+        raw = config.get('desktop_tray_suspend_sec', 12.0)
+    if raw is None:
+        return 12.0
+    try:
+        val = float(raw)
+        return max(0.0, min(val, 3600.0))
+    except (TypeError, ValueError):
+        return 12.0
+
+
+def _resolve_desktop_mode(
+    config: dict | None = None,
+    *,
+    tray_browser_flag: bool = False,
+    native_flag: bool = False,
+    env: dict | None = None,
+) -> str:
+    """Resolve desktop shell mode: `tray_browser` (ultra-light ~45MB) or `native` (pywebview window)."""
+    if native_flag:
+        return 'native'
+    if tray_browser_flag:
+        return 'tray_browser'
+    env_map = os.environ if env is None else env
+    env_mode = str(env_map.get('AETHERHUB_DESKTOP_MODE', '')).strip().lower()
+    if env_mode in {'tray', 'tray_browser', 'lite', 'light'}:
+        return 'tray_browser'
+    if env_mode in {'native', 'window', 'desktop'}:
+        return 'native'
+    cfg_mode = str((config or {}).get('desktop_mode') or '').strip().lower()
+    if cfg_mode in {'tray', 'tray_browser', 'lite', 'light'}:
+        return 'tray_browser'
+    return 'native'
+
+
+def save_desktop_mode_preference(
+    data_dir: Path | str,
+    config: dict,
+    mode: str,
+    *,
+    tray_suspend_sec: float | None = None,
+) -> dict:
+    """Persist `desktop_mode` (`native` | `tray_browser`) and optional `desktop_tray_suspend_sec` into config.json."""
+    norm = 'tray_browser' if str(mode or '').strip().lower() in {'tray', 'tray_browser', 'lite', 'light'} else 'native'
+    config['desktop_mode'] = norm
+    if tray_suspend_sec is not None:
+        config['desktop_tray_suspend_sec'] = max(0.0, min(float(tray_suspend_sec), 3600.0))
+    root = Path(data_dir)
+    cfg_path = root / 'config.json'
+    existing: dict = {}
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding='utf8'))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
+    existing['desktop_mode'] = norm
+    if tray_suspend_sec is not None:
+        existing['desktop_tray_suspend_sec'] = config['desktop_tray_suspend_sec']
+    from gateway import atomic_json
+    atomic_json(cfg_path, existing)
+    return {
+        'desktop_mode': norm,
+        'tray_suspend_sec': _resolve_tray_suspend_sec(config),
+    }
+
+
+def collect_desktop_memory_snapshot(data_dir: Path | str, config: dict | None = None) -> dict:
+    """Measure live Python host + child WebView2 RSS/private memory via psutil (zero shell calls)."""
+    active_meta = _read_server_meta(Path(data_dir))
+    active_mode = str(active_meta.get('mode') or ('tray_browser' if _resolve_desktop_mode(config) == 'tray_browser' else 'desktop'))
+    result: dict = {
+        'desktop_mode': _resolve_desktop_mode(config),
+        'active_mode': active_mode,
+        'tray_suspend_sec': _resolve_tray_suspend_sec(config),
+        'memory_mb': {
+            'python_mb': None,
+            'webview_mb': 0.0,
+            'total_mb': None,
+            'webview_processes': 0,
+        },
+    }
+    try:
+        import psutil
+        proc = psutil.Process(os.getpid())
+        mem_info = proc.memory_info()
+        py_bytes = getattr(mem_info, 'private', None) or getattr(mem_info, 'uss', None) or mem_info.rss
+        py_mb = round(py_bytes / (1024 * 1024), 1)
+        wv_bytes = 0
+        wv_count = 0
+        for child in proc.children(recursive=True):
+            try:
+                cname = (child.name() or '').lower()
+                if 'webview' in cname or 'msedge' in cname or 'webkit' in cname:
+                    cm = child.memory_info()
+                    wv_bytes += getattr(cm, 'private', None) or getattr(cm, 'uss', None) or cm.rss
+                    wv_count += 1
+            except Exception:
+                continue
+        wv_mb = round(wv_bytes / (1024 * 1024), 1)
+        result['memory_mb'] = {
+            'python_mb': py_mb,
+            'webview_mb': wv_mb,
+            'total_mb': round(py_mb + wv_mb, 1),
+            'webview_processes': wv_count,
+        }
+    except Exception:
+        pass
+    return result
+
+
+def spawn_mode_relaunch(
+    data_dir: Path | str,
+    config: dict,
+    target_mode: str,
+    *,
+    parent_pid: int | None = None,
+    spawn_fn=None,
+) -> Path:
+    """Spawn a tiny detached self-deleting helper that waits for parent exit and relaunches in target_mode."""
+    from compute import update_check as _uc
+
+    root = Path(data_dir).resolve()
+    log_dir = root / 'logs'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid() if parent_pid is None else int(parent_pid)
+    mode = 'tray_browser' if target_mode == 'tray_browser' else 'native'
+    mode_flag = '--tray-browser' if mode == 'tray_browser' else '--native'
+    install_mode = _uc.detect_install_mode(code_root=ROOT)
+    relaunch_argv, relaunch_cwd, _ = _uc._build_relaunch_spec(
+        install_mode,
+        data_dir=root,
+        code_root=ROOT,
+        executable=sys.executable,
+        config=config,
+        which_fn=__import__('shutil').which,
+        headless=False,
+    )
+    relaunch_argv = [*relaunch_argv, mode_flag]
+    script_path = log_dir / f'aetherhub_relaunch_{pid}_{int(time.time() * 1000)}.py'
+    cfg_json = json.dumps({
+        'parent_pid': pid,
+        'relaunch_argv': relaunch_argv,
+        'relaunch_cwd': relaunch_cwd,
+        'data_dir': str(root),
+    }, ensure_ascii=False)
+    script_path.write_text(
+        'import ctypes, json, os, subprocess, time\n'
+        f'CFG = json.loads({cfg_json!r})\n'
+        'pid = int(CFG.get("parent_pid") or 0)\n'
+        'if pid > 0 and pid != os.getpid():\n'
+        '    if os.name == "nt":\n'
+        '        try:\n'
+        '            k32 = ctypes.windll.kernel32\n'
+        '            h = k32.OpenProcess(0x00100000, False, pid)\n'
+        '            if h:\n'
+        '                try: k32.WaitForSingleObject(h, 15000)\n'
+        '                finally: k32.CloseHandle(h)\n'
+        '        except Exception:\n'
+        '            time.sleep(1.2)\n'
+        '    else:\n'
+        '        end = time.time() + 15.0\n'
+        '        while time.time() < end:\n'
+        '            try: os.kill(pid, 0)\n'
+        '            except OSError: break\n'
+        '            time.sleep(0.2)\n'
+        'time.sleep(0.35)\n'
+        'env = os.environ.copy()\n'
+        'env["AETHERHUB_HOME"] = CFG["data_dir"]\n'
+        'kw = {"cwd": CFG["relaunch_cwd"], "env": env, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}\n'
+        'if os.name == "nt":\n'
+        '    kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)\n'
+        'else:\n'
+        '    kw["start_new_session"] = True\n'
+        'try:\n'
+        '    subprocess.Popen(CFG["relaunch_argv"], **kw)\n'
+        'finally:\n'
+        '    try: os.unlink(__file__)\n'
+        '    except OSError: pass\n',
+        encoding='utf-8',
+    )
+    cmd = [_uc._console_python_exe(sys.executable), '-B', '-X', 'utf8', str(script_path)]
+    if spawn_fn is not None:
+        spawn_fn(cmd)
+    else:
+        kw: dict = {
+            'cwd': str(root),
+            'stdin': subprocess.DEVNULL,
+            'stdout': subprocess.DEVNULL,
+            'stderr': subprocess.DEVNULL,
+        }
+        if os.name == 'nt':
+            kw['creationflags'] = (
+                getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+                | getattr(subprocess, 'DETACHED_PROCESS', 0)
+                | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            )
+        else:
+            kw['start_new_session'] = True
+        subprocess.Popen(cmd, **kw)
+    return script_path
+
+
+def run_desktop(config, *, headless=False, browser_mode=False, tray_browser=False, data_root=None, explicit_port=False):
     data_dir = Path(data_root or config.get('workbench_root') or ROOT)
     logger = _configure_desktop_log(data_dir)
     if os.name == 'nt':
@@ -1000,7 +1263,11 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None, e
             server = BackendServer(config)
             server.start()
             owns_server = True
-            run_mode = 'headless' if headless else ('browser' if browser_mode else 'desktop')
+            run_mode = (
+                'headless'
+                if headless
+                else ('browser' if browser_mode else ('tray_browser' if tray_browser else 'desktop'))
+            )
             _write_server_pid(data_dir)
             _write_server_meta(data_dir, config, run_mode)
             stop_event = _create_stop_event(data_dir)
@@ -1016,6 +1283,110 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None, e
             webbrowser.open(base_url)
             if owns_server and server:
                 _wait_until_stopped(threading.Event(), stop_event)
+            return 0
+
+        if tray_browser:
+            # Ultra-Light Tray Mode: ZERO pywebview / pythonnet / .NET CLR / WebView2 processes (~45 MB total RAM).
+            try:
+                import pystray
+            except ImportError:
+                print(
+                    f'AetherHub v{aetherhub_paths.APP_VERSION} running in browser mode at {base_url} '
+                    '(tip: pip install pystray for ultra-light system tray icon)',
+                    flush=True,
+                )
+                webbrowser.open(base_url)
+                if owns_server and server:
+                    _wait_until_stopped(threading.Event(), stop_event)
+                return 0
+
+            quitting = threading.Event()
+            tray_holder = {'icon': None}
+
+            def open_in_browser(*_):
+                webbrowser.open(base_url)
+
+            def copy_gw_lite(*_):
+                gw = f'{base_url}/v1'
+                if os.name == 'nt':
+                    subprocess.run(
+                        ['clip'],
+                        input=gw.encode('utf-16le'),
+                        check=False,
+                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                    )
+
+            def quit_lite(*_):
+                if quitting.is_set():
+                    return
+                quitting.set()
+                if os.name == 'nt':
+                    k32 = _win32_kernel32()
+                    for ev_h in (show_event, stop_event):
+                        if ev_h:
+                            try:
+                                k32.SetEvent(ev_h)
+                            except Exception:
+                                pass
+                ic = tray_holder.get('icon')
+                if ic is not None:
+                    try:
+                        ic.stop()
+                    except Exception:
+                        pass
+
+            def switch_to_native(*_):
+                try:
+                    save_desktop_mode_preference(data_dir, config, 'native')
+                    spawn_mode_relaunch(data_dir, config, 'native')
+                except Exception as exc:
+                    logger.warning('Switch to native desktop mode failed: %s', exc)
+                quit_lite()
+
+            def run_show_ipc_lite():
+                if not show_event or os.name != 'nt':
+                    return
+                k32 = _win32_kernel32()
+                while not quitting.is_set():
+                    if k32.WaitForSingleObject(show_event, 500) == 0:
+                        if not quitting.is_set():
+                            open_in_browser()
+
+            def run_stop_ipc_lite():
+                if not stop_event or os.name != 'nt':
+                    return
+                k32 = _win32_kernel32()
+                while not quitting.is_set():
+                    if k32.WaitForSingleObject(stop_event, 500) == 0:
+                        quit_lite()
+                        return
+
+            show_t = threading.Thread(target=run_show_ipc_lite, name='aetherhub-lite-show-ipc', daemon=True) if show_event else None
+            stop_t = threading.Thread(target=run_stop_ipc_lite, name='aetherhub-lite-stop-ipc', daemon=True) if stop_event else None
+            if show_t:
+                show_t.start()
+            if stop_t:
+                stop_t.start()
+            webbrowser.open(base_url)
+            _trim_process_memory(logger)
+
+            quit_label = '退出 AetherHub' if owns_server else '关闭托盘图标（保留后台服务）'
+            menu = pystray.Menu(
+                pystray.MenuItem('打开 AetherHub（浏览器）', open_in_browser, default=True),
+                pystray.MenuItem(f'复制网关地址 ({base_url}/v1)', copy_gw_lite),
+                pystray.MenuItem('切换为独立桌面窗口', switch_to_native),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem(quit_label, quit_lite),
+            )
+            icon = pystray.Icon('AetherHub', _make_tray_icon(64), 'AetherHub · 极简托盘模式 (~45MB)', menu)
+            tray_holder['icon'] = icon
+            try:
+                icon.run()
+            finally:
+                quit_lite()
+                for t in (show_t, stop_t):
+                    if t is not None and t.is_alive():
+                        t.join(timeout=2)
             return 0
 
         try:
@@ -1053,6 +1424,10 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None, e
             def has_window(self, key):
                 with self._lock:
                     return key in self._windows
+
+            def has_any_window(self):
+                with self._lock:
+                    return bool(self._windows)
 
             def open_window(self, key, url, title, *, width=1320, height=840, seed_cookies=None):
                 with self._lock:
@@ -1177,12 +1552,45 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None, e
                         pass
 
         subwindow_host = _BuiltinWebviewHost()
+        tray_suspend_sec = _resolve_tray_suspend_sec(config)
+        park_lock = threading.Lock()
+        park_state: dict = {'hidden': False, 'parked': False, 'timer': None}
+
+        def _cancel_park_timer():
+            with park_lock:
+                t = park_state.get('timer')
+                park_state['timer'] = None
+            if t is not None:
+                try:
+                    t.cancel()
+                except Exception:
+                    pass
+
+        def _park_hidden_webview():
+            """Unload React DOM/SSE and suspend Edge WebView2 renderer when hidden in tray to save RAM."""
+            with park_lock:
+                park_state['timer'] = None
+                if quitting.is_set() or not park_state['hidden'] or park_state['parked']:
+                    return
+                if subwindow_host.has_any_window():
+                    return
+                park_state['parked'] = True
+            win = window_holder.get('win')
+            if win is not None:
+                try:
+                    win.load_url('about:blank')
+                except Exception as exc:
+                    logger.debug('park load_url(about:blank) skipped: %s', exc)
+                _try_suspend_edge_webview(win, logger)
+            _trim_process_memory(logger)
+            logger.info('Hidden desktop WebView parked to reclaim idle memory.')
 
         def do_quit(*_):
             """Signal UI shutdown and destroy windows; all server/GPU teardown runs on the main thread."""
             if quitting.is_set():
                 return
             quitting.set()
+            _cancel_park_timer()
             try:
                 from compute import builtin_browser
                 builtin_browser.unregister_host()
@@ -1211,9 +1619,16 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None, e
                     pass
 
         def show_window(*_):
+            _cancel_park_timer()
+            with park_lock:
+                was_parked = bool(park_state['parked'])
+                park_state['hidden'] = False
+                park_state['parked'] = False
             win = window_holder.get('win')
             if win is not None:
                 try:
+                    if was_parked:
+                        win.load_url(f'{base_url}/?desktop=1')
                     win.show()
                     hwnd = hwnd_holder.get('hwnd')
                     if not hwnd and os.name == 'nt':
@@ -1230,10 +1645,20 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None, e
                 except Exception as exc:
                     logger.warning('show_window failed: %s', exc)
 
+        def open_in_external_browser(*_):
+            webbrowser.open(base_url)
+
+        def switch_to_tray_browser(*_):
+            try:
+                save_desktop_mode_preference(data_dir, config, 'tray_browser')
+                spawn_mode_relaunch(data_dir, config, 'tray_browser')
+            except Exception as exc:
+                logger.warning('Switch to ultra-light tray mode failed: %s', exc)
+            do_quit()
+
         def copy_gateway_url(*_):
             gateway = f'{base_url}/v1'
             if os.name == 'nt':
-                import subprocess
                 subprocess.run(
                     ['clip'],
                     input=gateway.encode('utf-16le'),
@@ -1261,10 +1686,20 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None, e
                     window.hide()
                 except Exception as exc:
                     logger.warning('window.hide failed: %s', exc)
+                if tray_suspend_sec > 0:
+                    _cancel_park_timer()
+                    t = threading.Timer(tray_suspend_sec, _park_hidden_webview)
+                    t.daemon = True
+                    with park_lock:
+                        if not quitting.is_set() and park_state['hidden']:
+                            park_state['timer'] = t
+                            t.start()
 
         def on_closing():
             if quitting.is_set():
                 return True
+            with park_lock:
+                park_state['hidden'] = True
             threading.Timer(0.05, _deferred_hide).start()
             return False
 
@@ -1292,8 +1727,10 @@ def run_desktop(config, *, headless=False, browser_mode=False, data_root=None, e
             )
             menu = pystray.Menu(
                 pystray.MenuItem('打开 AetherHub', show_window, default=True),
+                pystray.MenuItem('在系统浏览器中打开', open_in_external_browser),
                 pystray.MenuItem(f'复制网关地址 ({base_url}/v1)', copy_gateway_url),
                 pystray.Menu.SEPARATOR,
+                pystray.MenuItem('切换到极简托盘模式（省 ~250MB 内存）', switch_to_tray_browser),
                 pystray.MenuItem(quit_label, do_quit),
             )
             icon = pystray.Icon('AetherHub', _make_tray_icon(64), tooltip, menu)
@@ -2654,9 +3091,9 @@ def main(argv=None):
     parser.add_argument(
         'command',
         nargs='?',
-        choices=['up', 'desktop', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import', 'agent', 'run', 'colab', 'task', 'acquire', 'upgrade', 'shortcut'],
+        choices=['up', 'desktop', 'tray', 'serve', 'open', 'status', 'stop', 'login', 'doctor', 'auth', 'pair', 'sync-export', 'sync-import', 'agent', 'run', 'colab', 'task', 'acquire', 'upgrade', 'shortcut'],
         default='up',
-        help='Subcommand: up/desktop, serve, open, doctor, auth, pair, sync-export/sync-import, agent, run, colab, task, acquire, upgrade, shortcut, status, stop',
+        help='Subcommand: up/desktop, tray, serve, open, doctor, auth, pair, sync-export/sync-import, agent, run, colab, task, acquire, upgrade, shortcut, status, stop',
     )
     parser.add_argument('target', nargs='?', default='', help='Target (auth: modelscope/radeon/colab/kaggle; agent: install/uninstall/status; run: claude/codex; colab: list/adopt/lease/unassign; task: submit/status/list/cancel)')
     parser.add_argument('extra', nargs='*', help='Extra positional arguments (e.g. `agent install antigravity` or `run claude -- --help`)')
@@ -2664,6 +3101,8 @@ def main(argv=None):
     parser.add_argument('--headless', action='store_true', help='仅启动 API 与 /v1 网关，不打开窗口')
     parser.add_argument('--no-open', action='store_true', help='启动服务但不自动打开桌面窗口或浏览器')
     parser.add_argument('--browser', action='store_true', help='使用系统浏览器打开而非独立窗口')
+    parser.add_argument('--tray-browser', action='store_true', help='极简托盘模式：仅驻留系统托盘并用系统浏览器打开，零 WebView 进程（约 45MB 内存）')
+    parser.add_argument('--native', action='store_true', help='强制使用独立桌面窗口（覆盖已保存的极简托盘偏好）')
     parser.add_argument('--host', type=str, default=None, help='覆盖监听地址（默认 127.0.0.1；远端 Linux/Docker 可用 0.0.0.0）')
     parser.add_argument('--port', type=int, default=None, help='覆盖监听端口（默认 18090）')
     parser.add_argument('--admin-token', type=str, default=None, help='远端访问管理员口令（也支持环境变量 AETHERHUB_ADMIN_TOKEN）')
@@ -2951,8 +3390,14 @@ def main(argv=None):
         return 1 if is_err else 0
 
     no_linux_display = os.name != 'nt' and sys.platform != 'darwin' and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
-    headless = args.headless or args.no_open or args.command == 'serve' or (args.command in {'up', 'desktop'} and no_linux_display)
+    headless = args.headless or args.no_open or args.command == 'serve' or (args.command in {'up', 'desktop', 'tray'} and no_linux_display)
     browser_mode = args.browser or args.command == 'open'
+    resolved_mode = _resolve_desktop_mode(
+        config,
+        tray_browser_flag=bool(args.tray_browser or args.command == 'tray'),
+        native_flag=bool(args.native),
+    )
+    use_tray_browser = not headless and not browser_mode and resolved_mode == 'tray_browser'
 
     if args.daemon and headless:
         import subprocess
@@ -2986,6 +3431,7 @@ def main(argv=None):
         config,
         headless=headless,
         browser_mode=browser_mode,
+        tray_browser=use_tray_browser,
         data_root=data_dir,
         explicit_port=bool(args.port),
     )
