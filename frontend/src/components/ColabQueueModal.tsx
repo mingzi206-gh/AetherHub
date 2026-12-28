@@ -431,8 +431,8 @@ export function ColabQueueModal({
             </div>
             <p className="mt-0.5 text-[12.5px] text-ink-3">
               {tx(
-                'Safe rate-limited priority queue (≥30s interval), warm-reuse first, churn-guard protected, and auto-release on idle.',
-                '安全低频优先级抢卡（强制 ≥30 秒间隔）、优先热复用在线卡、遵守防抖冷却，抢到后自动托管空闲释卡。',
+                'Low-frequency GPU queue (≥30s interval) with auto-keepalive and auto-shutdown to prevent wasted CU.',
+                '低频自动排队抢显卡（间隔 ≥30 秒防风控），抢到后自动保活，没人用自动关机停扣费。',
               )}
             </p>
           </div>
@@ -591,10 +591,10 @@ export function ColabQueueModal({
           <section className="space-y-3 rounded-lg border border-line bg-surface-2/40 p-3.5">
             <div className="flex items-center justify-between">
               <h3 className="text-[13px] font-semibold text-ink">
-                {tx('1. Priority GPU Order (Fallback Top → Down)', '1. 目标卡型优先级（按顺序自动回退）')}
+                {tx('1. Preferred GPU Order (Top Tried First)', '1. 想抢的显卡顺序（排前面的优先）')}
               </h3>
               <span className="text-[11.5px] text-ink-4">
-                {tx('Click to toggle · arrows to reorder', '点击增删 · 箭头调序')}
+                {tx('Click to add/remove · arrows to reorder', '点击增删 · 箭头调顺序')}
               </span>
             </div>
 
@@ -730,7 +730,7 @@ export function ColabQueueModal({
 
               <div className="space-y-1">
                 <span className="block text-[12px] text-ink-3">
-                  {tx('Safe Poll Interval (min 30s)', '安全轮询间隔（最低 30s 防风控）')}
+                  {tx('Retry Interval (min 30s)', '每次尝试间隔（最低 30s 防风控）')}
                 </span>
                 <div className="inline-flex w-full rounded-md border border-line bg-surface p-0.5">
                   {INTERVAL_PRESETS.map((sec) => (
@@ -750,7 +750,7 @@ export function ColabQueueModal({
               </div>
 
               <div className="space-y-1">
-                <span className="block text-[12px] text-ink-3">{tx('Max Queue Duration', '最长排队时限')}</span>
+                <span className="block text-[12px] text-ink-3">{tx('Stop Trying After', '最多排队多久')}</span>
                 <div className="inline-flex w-full rounded-md border border-line bg-surface p-0.5">
                   {DURATION_PRESETS.map((m) => (
                     <button
@@ -767,10 +767,12 @@ export function ColabQueueModal({
                   ))}
                 </div>
               </div>
+            </div>
 
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-[12.5px]">
               <div className="space-y-1">
                 <span className="block text-[12px] text-ink-3">
-                  {tx('Auto-Release on Idle (min)', '抢到后空闲自动释卡（分钟）')}
+                  {tx('Idle Auto-Stop (min)', '无人使用自动关（分钟）')}
                 </span>
                 <input
                   type="number"
@@ -781,26 +783,14 @@ export function ColabQueueModal({
                   onChange={(e) => setSlidingIdleMin(Math.max(5, Math.min(240, Number(e.target.value) || 30)))}
                   className="w-full rounded-md border border-line-2 bg-surface px-2.5 py-1 font-mono text-[12.5px] text-ink outline-none focus:border-ink disabled:opacity-50"
                 />
-              </div>
-
-              <div className="space-y-1">
-                <span className="block text-[12px] text-ink-3">
-                  {tx('Min Verified VRAM GB (0 = any, e.g. 80 for A100-80G)', '实测显存下限 GB（0 不限，如填 80 过滤 A100 40G）')}
+                <span className="block text-[10.5px] text-ink-4">
+                  {tx('Closes if idle this long', '无推理/无任务满此时长自动关')}
                 </span>
-                <input
-                  type="number"
-                  min={0}
-                  max={256}
-                  disabled={isRunning}
-                  value={minVramGb}
-                  onChange={(e) => setMinVramGb(Math.max(0, Math.min(256, Number(e.target.value) || 0)))}
-                  className="w-full rounded-md border border-line-2 bg-surface px-2.5 py-1 font-mono text-[12.5px] text-ink outline-none focus:border-ink disabled:opacity-50"
-                />
               </div>
 
               <div className="space-y-1">
                 <span className="block text-[12px] text-ink-3">
-                  {tx('Hard TTL Dead-Man Switch (min)', '绝对硬上限自动释卡（分钟）')}
+                  {tx('Max Runtime Cap (min)', '单次最长开机（分钟）')}
                 </span>
                 <input
                   type="number"
@@ -811,6 +801,27 @@ export function ColabQueueModal({
                   onChange={(e) => setHardTtlMin(Math.max(15, Math.min(480, Number(e.target.value) || 120)))}
                   className="w-full rounded-md border border-line-2 bg-surface px-2.5 py-1 font-mono text-[12.5px] text-ink outline-none focus:border-ink disabled:opacity-50"
                 />
+                <span className="block text-[10.5px] text-ink-4">
+                  {tx('Force-stops even if stuck busy', '防卡死烧钱，到点必强制关')}
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <span className="block text-[12px] text-ink-3">
+                  {tx('Min VRAM (GB)', '最低显存要求（GB）')}
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={256}
+                  disabled={isRunning}
+                  value={minVramGb}
+                  onChange={(e) => setMinVramGb(Math.max(0, Math.min(256, Number(e.target.value) || 0)))}
+                  className="w-full rounded-md border border-line-2 bg-surface px-2.5 py-1 font-mono text-[12.5px] text-ink outline-none focus:border-ink disabled:opacity-50"
+                />
+                <span className="block text-[10.5px] text-ink-4">
+                  {tx('0 = any; 80 skips A100-40G', '0 不限；填 80 排除 40G A100')}
+                </span>
               </div>
             </div>
 
@@ -818,25 +829,25 @@ export function ColabQueueModal({
             <div className="space-y-2.5 border-t border-line/60 pt-2.5 text-[12.5px]">
               <div className="space-y-1">
                 <span className="block text-[12px] text-ink-3">
-                  {tx('Warm Runtime Reuse Policy', '已有热机复用策略（防误碰网页个人 Notebook）')}
+                  {tx('If This Account Already Has a Running GPU:', '账号里已经开着显卡时怎么办？')}
                 </span>
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
                   {(
                     [
                       {
                         id: 'managed_only',
-                        label: tx('Managed Only (Safe)', '仅复用托管热机（推荐）'),
-                        hint: tx('Never hijacks personal browser notebooks', '绝不自动强抢网页个人卡'),
+                        label: tx("Don't Touch Web Notebooks", '不碰网页自己开的卡（推荐）'),
+                        hint: tx('Only reuse GPUs already owned by AetherHub', '只复用本软件之前开好的空闲卡'),
                       },
                       {
                         id: 'adopt_external',
-                        label: tx('Adopt Web Grab', '自动接管网页卡'),
-                        hint: tx('Auto-adopt browser-grabbed matching GPUs', '适合配合网页手动抢卡'),
+                        label: tx('Auto-Adopt Browser GPU', '自动接管网页刚抢到的卡'),
+                        hint: tx('Grab in browser -> auto-keepalive here', '在浏览器连上显卡后自动接过来保活'),
                       },
                       {
                         id: 'disabled',
-                        label: tx('Always New', '强制申新卡'),
-                        hint: tx('Skip warm reuse and assign fresh', '跳过热机直接申请新实例'),
+                        label: tx('Always Request New GPU', '无视旧卡，直接新开一张'),
+                        hint: tx('Ignore existing GPUs and request fresh', '跳过已有显卡，向 Colab 新申请'),
                       },
                     ] as const
                   ).map((opt) => (
@@ -868,8 +879,8 @@ export function ColabQueueModal({
                 />
                 <span>
                   {tx(
-                    'Auto-release GPU when idle or Hard TTL expires (uncheck for keepalive-only monitoring)',
-                    '空闲超时或达硬上限时自动释卡停扣费（取消勾选则仅保活监控、不自动销毁）',
+                    'Auto-shutdown GPU on idle or max runtime (uncheck for keepalive-only)',
+                    '超时自动关机停扣费（取消勾选则只保活、绝不自动关）',
                   )}
                 </span>
               </label>
@@ -1009,16 +1020,16 @@ export function ColabQueueModal({
                             onClick={() => void handleAdoptRuntime(rt, true)}
                             className="rounded border border-line-2 bg-surface-2 px-2 py-1 text-[11.5px] font-medium text-ink hover:border-ink disabled:opacity-40"
                           >
-                            {tx('Adopt Lease', '纳管防空烧')}
+                            {tx('Adopt (Auto-Stop)', '接管防忘关')}
                           </button>
                           <button
                             type="button"
                             disabled={Boolean(busyAction)}
                             onClick={() => void handleAdoptRuntime(rt, false)}
                             className="rounded border border-line bg-surface px-2 py-1 text-[11.5px] text-ink-2 hover:border-ink hover:text-ink disabled:opacity-40"
-                            title={tx('Keepalive & monitor only without auto-unassign', '仅保活监控，不自动销毁')}
+                            title={tx('Keepalive & monitor only without auto-shutdown', '只保活监控，绝不自动关机')}
                           >
-                            {tx('Keepalive', '仅保活')}
+                            {tx('Keepalive Only', '只保活不关')}
                           </button>
                         </>
                       )}
@@ -1029,7 +1040,7 @@ export function ColabQueueModal({
                         className="inline-flex items-center gap-1 rounded border border-err-line bg-err-soft px-2 py-1 text-[11.5px] font-medium text-err hover:opacity-90 disabled:opacity-40"
                       >
                         <HugeiconsIcon icon={Delete02Icon} className="h-3 w-3" />
-                        {tx('Release', '释放停扣费')}
+                        {tx('Stop GPU', '立即关机')}
                       </button>
                     </div>
                   </div>
