@@ -142,10 +142,17 @@ def _read_disk_cache(data_dir: Path) -> dict | None:
         return None
 
 
-def _write_disk_cache(data_dir: Path, payload: dict) -> None:
+def _write_disk_cache(data_dir: Path, payload: dict, *, cancel_event: threading.Event | None = None) -> None:
     try:
-        path = _cache_file(data_dir)
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        root = Path(data_dir)
+        if not root.is_dir():
+            return
+        path = _cache_file(root)
         path.parent.mkdir(parents=True, exist_ok=True)
+        if cancel_event is not None and cancel_event.is_set():
+            return
         gateway.atomic_json(path, payload)
     except Exception:
         pass
@@ -289,6 +296,7 @@ def check_for_updates(
     current_version: str | None = None,
     now: float | None = None,
     env: dict | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict:
     """Check for a newer release (24h cached unless `force=True`); never raises on network failure."""
     data_path = Path(data_dir)
@@ -327,9 +335,11 @@ def check_for_updates(
             'checked_at': ts,
             'error': '',
         }
+        if cancel_event is not None and cancel_event.is_set():
+            return _format_status(current_version=cur, install_mode=mode)
         with _CACHE_LOCK:
             _MEM_CACHE[key] = record
-        _write_disk_cache(data_path, record)
+        _write_disk_cache(data_path, record, cancel_event=cancel_event)
         return _format_status(
             current_version=cur,
             latest_version=record['latest_version'],
@@ -360,9 +370,12 @@ def start_background_update_check(
     code_root: Path | None = None,
     executable: str | None = None,
     env: dict | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> threading.Thread | None:
     """Spawn a single daemon thread to refresh update cache if stale (>24h). Returns None if skipped."""
     if is_update_check_disabled(config, env=env):
+        return None
+    if cancel_event is not None and cancel_event.is_set():
         return None
     cached = cached_update_status(
         data_dir,
@@ -375,6 +388,8 @@ def start_background_update_check(
         return None
 
     def _worker():
+        if cancel_event is not None and cancel_event.is_set():
+            return
         res = check_for_updates(
             data_dir,
             config=config,
@@ -383,7 +398,10 @@ def start_background_update_check(
             code_root=code_root,
             executable=executable,
             env=env,
+            cancel_event=cancel_event,
         )
+        if cancel_event is not None and cancel_event.is_set():
+            return
         if on_complete is not None:
             try:
                 on_complete(res)

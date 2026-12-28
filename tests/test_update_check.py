@@ -138,6 +138,23 @@ class TestUpdateCheckCore(unittest.TestCase):
             self.assertTrue(opt_cfg['disabled'])
             self.assertFalse(opt_cfg['update_available'])
 
+            # Cancelled check must never write to disk (prevents tempdir cleanup race on app teardown)
+            import threading
+            cancel_dir = Path(tmp) / 'cancelled_app'
+            cancel_dir.mkdir(parents=True)
+            ev = threading.Event()
+            ev.set()
+            update_check.check_for_updates(
+                cancel_dir,
+                force=True,
+                fetch_fn=fake_fetch,
+                current_version='0.4.1',
+                now=t0 + 100000,
+                env={},
+                cancel_event=ev,
+            )
+            self.assertFalse((cancel_dir / 'private' / 'update-check.json').exists())
+
     def test_fetch_latest_version_pypi_primary_and_github_fallback(self):
         class _Resp:
             def __init__(self, status_code, payload):

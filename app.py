@@ -744,6 +744,7 @@ def create_app(config=None, jobs=None):
         await asyncio.to_thread(bridge_mgr.cleanup_stale_pid_files)
         bridge_mgr.start()
         set_active_bridge_manager(bridge_mgr)
+        update_cancel = threading.Event()
         if not probe_state['paused']:
             try:
                 await asyncio.to_thread(bridge_mgr.reconcile_bridges, delivery.services_snapshot())
@@ -753,9 +754,11 @@ def create_app(config=None, jobs=None):
                 manager.root,
                 config=config,
                 on_complete=lambda _res: broadcast('state'),
+                cancel_event=update_cancel,
             )
         task = asyncio.create_task(refresh_loop(app))
         yield
+        update_cancel.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await compute.close()
