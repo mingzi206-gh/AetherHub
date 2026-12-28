@@ -417,11 +417,26 @@ export interface UpdateStatus {
   install_mode: 'uv_tool' | 'uvx' | 'pip' | 'git_checkout' | 'portable_zip' | string;
   upgrade_command: string;
   can_auto_upgrade: boolean;
+  can_one_click_update?: boolean;
   upgrade_note: string;
   source: string;
   checked_at: number;
   disabled: boolean;
   error: string;
+}
+
+export interface UpdateApplyResponse {
+  ok: boolean;
+  status: string;
+  current_version?: string;
+  target_version?: string;
+  install_mode?: string;
+  will_restart?: boolean;
+  active_work?: string[];
+  added_dependencies?: string[];
+  release_url?: string;
+  message?: string;
+  error?: string;
 }
 
 export interface AppState {

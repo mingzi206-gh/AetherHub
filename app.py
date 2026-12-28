@@ -211,6 +211,16 @@ def _save_config_file(manager, config):
         atomic_json(target, {k: v for k, v in config.items() if k != 'workbench_root'})
 
 
+_PROXY_FORWARD_HEADERS = (
+    'X-Forwarded-For',
+    'X-Real-IP',
+    'Forwarded',
+    'CF-Connecting-IP',
+    'True-Client-IP',
+    'X-Forwarded-Host',
+)
+
+
 def _is_loopback_host(host: str) -> bool:
     h = str(host or '').strip().lower().strip('[]')
     if h in {'127.0.0.1', 'localhost', 'localhost.localdomain', '::1', ''}:
@@ -221,6 +231,31 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
         return False
+
+
+def _is_strict_loopback_request(request, config) -> bool:
+    """Return True only when server bind host, peer IP, and Host header are direct loopback with zero proxy headers."""
+    bind_host = str((config or {}).get('host') or '127.0.0.1').strip() or '127.0.0.1'
+    if not _is_loopback_host(bind_host):
+        return False
+    for hdr in _PROXY_FORWARD_HEADERS:
+        if request.headers.get(hdr):
+            return False
+    peer = str(request.remote or '').strip().strip('[]')
+    if not peer:
+        return False
+    try:
+        if not ipaddress.ip_address(peer).is_loopback:
+            return False
+    except ValueError:
+        return False
+    req_host = str(request.host or '').strip()
+    if not req_host:
+        return False
+    parsed_host = (urlsplit(f'http://{req_host}').hostname or '').strip().lower()
+    if not parsed_host:
+        return False
+    return _is_loopback_host(parsed_host)
 
 
 def _configure_keepalive_socket(sock):
@@ -922,11 +957,113 @@ def create_app(config=None, jobs=None):
             info = compute_update_check.cached_update_status(manager.root, config=config)
         return web.json_response(info)
 
+    def _collect_live_active_workloads() -> list[str]:
+        active: list[str] = []
+        try:
+            for sid, svc in (delivery.services_snapshot() or {}).items():
+                if isinstance(svc, dict) and svc.get('status') in {'ready', 'running', 'starting', 'reloading'}:
+                    label = svc.get('title') or sid or 'model'
+                    machine = svc.get('machine') or ''
+                    active.append(f'service:{label} ({machine})' if machine else f'service:{label}')
+        except Exception:
+            pass
+        try:
+            rel_snap = delivery.snapshot() or {}
+            for batch in (rel_snap.get('batches') or [])[:6]:
+                for row in (batch.get('rows') or []) if isinstance(batch, dict) else []:
+                    if isinstance(row, dict) and row.get('state') in {'queued', 'running', 'withdrawing'}:
+                        active.append(f"deployment:{row.get('title') or row.get('model') or 'pending'}")
+        except Exception:
+            pass
+        try:
+            for job in (manager.recent() or [])[:10]:
+                if isinstance(job, dict) and job.get('state') in {'queued', 'running'}:
+                    active.append(f"job:{job.get('action') or job.get('id') or 'running'}")
+        except Exception:
+            pass
+        try:
+            for task in (cloud_tasks.list_tasks(limit=15) or []):
+                if isinstance(task, dict) and task.get('stage') in CLOUD_TASK_ACTIVE_STAGES:
+                    active.append(f"cloud_task:{task.get('label') or task.get('task_id') or 'running'}")
+        except Exception:
+            pass
+        try:
+            q_snap = colab_queue.status() or {}
+            if q_snap.get('running'):
+                active.append('colab_queue:active')
+        except Exception:
+            pass
+        return list(dict.fromkeys(active))
+
+    async def update_apply(request):
+        if not _is_strict_loopback_request(request, config):
+            return web.json_response(
+                {
+                    'ok': False,
+                    'status': 'forbidden',
+                    'error': '安全限制：仅允许本机回环桌面环境执行一键更新与重启。',
+                },
+                status=403,
+            )
+        body: dict = {}
+        if request.can_read_body:
+            raw_text = (await request.text()).strip()
+            if raw_text:
+                try:
+                    parsed = json.loads(raw_text)
+                except Exception:
+                    return web.json_response(
+                        {'ok': False, 'status': 'invalid_argument', 'error': '请求体不是有效的 JSON 对象。'},
+                        status=400,
+                    )
+                if not isinstance(parsed, dict):
+                    return web.json_response(
+                        {'ok': False, 'status': 'invalid_argument', 'error': '请求体必须为 JSON 对象。'},
+                        status=400,
+                    )
+                body = parsed
+        if 'force' in body and not isinstance(body['force'], bool):
+            return web.json_response(
+                {'ok': False, 'status': 'invalid_argument', 'error': 'force 参数必须为布尔值（true/false）。'},
+                status=400,
+            )
+        force = bool(body.get('force', False))
+        active_work = [] if force else await asyncio.to_thread(_collect_live_active_workloads)
+        res = await asyncio.to_thread(
+            compute_update_check.start_in_app_update,
+            manager.root,
+            config=config,
+            force=force,
+            active_work=active_work,
+            parent_pid=os.getpid(),
+        )
+        if res.get('ok') and res.get('will_restart'):
+            loop = asyncio.get_running_loop()
+            hook = app.get(SHUTDOWN_HOOK_KEY)
+            if callable(hook):
+                loop.call_later(0.35, hook)
+            else:
+                loop.call_later(0.35, _signal_self_graceful_shutdown, manager.root)
+            return web.json_response(res, status=200)
+        if res.get('ok'):
+            return web.json_response(res, status=200)
+        st = str(res.get('status') or '')
+        if st in {'busy', 'dirty_git_worktree', 'deps_changed'}:
+            http_status = 409
+        elif st in {'disabled', 'missing_tool'}:
+            http_status = 400
+        elif st in {'check_failed', 'staging_failed'}:
+            http_status = 502
+        else:
+            http_status = 500
+        return web.json_response(res, status=http_status)
+
     app.router.add_get('/api/auth/status', auth_status)
     app.router.add_post('/api/auth/login', auth_login)
     app.router.add_post('/api/internal/shutdown', internal_shutdown)
     app.router.add_get('/api/state', state)
     app.router.add_get('/api/update/status', update_status)
+    app.router.add_post('/api/update/apply', update_apply)
     app.router.add_get('/api/events', events)
 
     ctx = AppContext(

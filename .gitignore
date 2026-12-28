@@ -6,6 +6,7 @@ __pycache__/
 
 # Machine-specific configuration and credentials
 /config.json
+/launch_aetherhub.pyw
 /.env
 /.env.*
 !/.env.example

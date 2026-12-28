@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
+import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -423,6 +427,426 @@ class TestUpdateCheckIntegration(unittest.TestCase):
             self.assertTrue(status_out['update']['update_available'])
             self.assertEqual(status_out['update']['latest_version'], '9.9.9')
             self.assertEqual(status_out['update']['upgrade_command'], 'uv tool upgrade aetherhub')
+
+
+class TestOneClickAutoUpdate(unittest.TestCase):
+    def setUp(self):
+        update_check.clear_memory_cache()
+
+    def tearDown(self):
+        update_check.clear_memory_cache()
+
+    def test_start_in_app_update_all_install_modes_and_git_dirty_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            data_dir = base / 'data'
+            data_dir.mkdir()
+            site_dir = base / 'venv' / 'lib' / 'python3.12' / 'site-packages' / 'aetherhub'
+            site_dir.mkdir(parents=True)
+            git_dir = base / 'repo'
+            (git_dir / '.git').mkdir(parents=True)
+
+            fetch_new = lambda: ('0.5.0', 'https://github.com/mingzi206-gh/AetherHub/releases/tag/v0.5.0', 'pypi')
+            spawned: list[list[str]] = []
+
+            def fake_spawn(argv):
+                spawned.append(list(argv))
+
+            def fake_which(name):
+                return f'/usr/local/bin/{name}' if name in {'uv', 'uvx', 'git'} else None
+
+            # 1. uv_tool mode
+            with mock.patch('agent_bridge._is_transient_uvx_env', return_value=False):
+                r_uv = update_check.start_in_app_update(
+                    data_dir,
+                    fetch_fn=fetch_new,
+                    which_fn=fake_which,
+                    spawn_fn=fake_spawn,
+                    code_root=site_dir,
+                    executable='/home/u/.local/share/uv/tools/aetherhub/bin/python',
+                    current_version='0.4.3',
+                    parent_pid=12345,
+                    headless=False,
+                    env={},
+                )
+            self.assertTrue(r_uv['ok'])
+            self.assertEqual(r_uv['status'], 'updating')
+            self.assertEqual(r_uv['install_mode'], 'uv_tool')
+            self.assertTrue(r_uv['will_restart'])
+            script_text = Path(r_uv['updater_script']).read_text(encoding='utf-8')
+            self.assertIn('/usr/local/bin/uv', script_text)
+            self.assertIn('tool', script_text)
+            self.assertIn('upgrade', script_text)
+
+            # 2. pip mode
+            with mock.patch('agent_bridge._is_transient_uvx_env', return_value=False):
+                r_pip = update_check.start_in_app_update(
+                    data_dir,
+                    fetch_fn=fetch_new,
+                    which_fn=fake_which,
+                    spawn_fn=fake_spawn,
+                    code_root=site_dir,
+                    executable='/opt/venv/bin/python',
+                    current_version='0.4.3',
+                    parent_pid=12345,
+                    headless=True,
+                    env={},
+                )
+            self.assertTrue(r_pip['ok'])
+            self.assertEqual(r_pip['install_mode'], 'pip')
+            pip_script = Path(r_pip['updater_script']).read_text(encoding='utf-8')
+            self.assertIn('pip', pip_script)
+            self.assertIn('serve', pip_script)
+
+            # 3. uvx mode
+            with mock.patch('agent_bridge._is_transient_uvx_env', return_value=True):
+                r_uvx = update_check.start_in_app_update(
+                    data_dir,
+                    fetch_fn=fetch_new,
+                    which_fn=fake_which,
+                    spawn_fn=fake_spawn,
+                    code_root=site_dir,
+                    executable='/home/u/.cache/uv/archive-v0/x/bin/python',
+                    current_version='0.4.3',
+                    parent_pid=12345,
+                    headless=False,
+                    env={},
+                )
+            self.assertTrue(r_uvx['ok'])
+            self.assertEqual(r_uvx['install_mode'], 'uvx')
+            uvx_script = Path(r_uvx['updater_script']).read_text(encoding='utf-8')
+            self.assertIn('--refresh', uvx_script)
+
+            # 4. git_checkout dirty worktree refuses safely without spawning anything
+            spawn_before = len(spawned)
+            with mock.patch('agent_bridge._is_transient_uvx_env', return_value=False):
+                r_dirty = update_check.start_in_app_update(
+                    data_dir,
+                    fetch_fn=fetch_new,
+                    which_fn=fake_which,
+                    spawn_fn=fake_spawn,
+                    git_dirty_fn=lambda _p: (True, ' M app.py'),
+                    code_root=git_dir,
+                    executable='/usr/bin/python3',
+                    current_version='0.4.3',
+                    parent_pid=12345,
+                    env={},
+                )
+            self.assertFalse(r_dirty['ok'])
+            self.assertEqual(r_dirty['status'], 'dirty_git_worktree')
+            self.assertEqual(len(spawned), spawn_before)
+
+            # 5. git_checkout clean worktree runs `git pull --ff-only`
+            with mock.patch('agent_bridge._is_transient_uvx_env', return_value=False):
+                r_clean = update_check.start_in_app_update(
+                    data_dir,
+                    fetch_fn=fetch_new,
+                    which_fn=fake_which,
+                    spawn_fn=fake_spawn,
+                    git_dirty_fn=lambda _p: (False, ''),
+                    code_root=git_dir,
+                    executable='/usr/bin/python3',
+                    current_version='0.4.3',
+                    parent_pid=12345,
+                    headless=False,
+                    env={},
+                )
+            self.assertTrue(r_clean['ok'])
+            self.assertEqual(r_clean['install_mode'], 'git_checkout')
+            git_script = Path(r_clean['updater_script']).read_text(encoding='utf-8')
+            self.assertIn('--ff-only', git_script)
+
+    def test_portable_zip_sha256_zipslip_deps_and_live_overlay_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            portable = base / 'portable'
+            portable.mkdir()
+            (portable / 'app.py').write_text('# old app 0.4.3\n', encoding='utf-8')
+            (portable / 'web').mkdir()
+            (portable / 'web' / 'index.html').write_text('<h1>old</h1>', encoding='utf-8')
+            (portable / 'pyproject.toml').write_text(
+                '[project]\nname = "aetherhub"\nversion = "0.4.3"\ndependencies = ["aiohttp>=3.11", "requests>=2.32"]\n',
+                encoding='utf-8',
+            )
+            (portable / 'private').mkdir()
+            (portable / 'private' / 'user-state.json').write_text('{"keep": true}', encoding='utf-8')
+            (portable / 'config.json').write_text('{"port": 18090}', encoding='utf-8')
+            (portable / 'runtime').mkdir()
+            (portable / 'runtime' / 'sentinel.txt').write_text('embedded-runtime-v1', encoding='utf-8')
+
+            def _make_zip(dest: Path, entries: dict[str, bytes], *, symlink_name: str | None = None) -> str:
+                with zipfile.ZipFile(dest, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                    for rel, content in entries.items():
+                        zf.writestr(rel, content)
+                    if symlink_name:
+                        zi = zipfile.ZipInfo(symlink_name)
+                        zi.external_attr = (0o120777 << 16)
+                        zf.writestr(zi, b'/etc/passwd')
+                return hashlib.sha256(dest.read_bytes()).hexdigest()
+
+            # A. Reject SHA256 mismatch fail-closed
+            good_src = base / 'good.zip'
+            good_sha = _make_zip(
+                good_src,
+                {
+                    'AetherHub-v0.5.0-Windows-Lite/app.py': b'# new app 0.5.0\n',
+                    'AetherHub-v0.5.0-Windows-Lite/web/index.html': b'<h1>v0.5.0</h1>',
+                    'AetherHub-v0.5.0-Windows-Lite/pyproject.toml': (
+                        b'[project]\nname = "aetherhub"\nversion = "0.5.0"\ndependencies = ["aiohttp>=3.11", "requests>=2.32"]\n'
+                    ),
+                    # Attempt to overwrite preserved user files (updater MUST skip these!)
+                    'AetherHub-v0.5.0-Windows-Lite/private/user-state.json': b'{"keep": false}',
+                    'AetherHub-v0.5.0-Windows-Lite/config.json': b'{"port": 9999}',
+                    'AetherHub-v0.5.0-Windows-Lite/runtime/sentinel.txt': b'clobbered',
+                },
+            )
+
+            def dl_bad_sha(url: str, dest: Path) -> None:
+                if url.endswith('SHA256SUMS.txt'):
+                    dest.write_text(('0' * 64) + '  AetherHub-v0.5.0-Windows-Lite.zip\n', encoding='utf-8')
+                else:
+                    dest.write_bytes(good_src.read_bytes())
+
+            with self.assertRaisesRegex(RuntimeError, 'SHA256_MISMATCH'):
+                update_check._stage_portable_archive(
+                    portable,
+                    '0.5.0',
+                    code_root=portable,
+                    platform_name='win32',
+                    download_fn=dl_bad_sha,
+                )
+
+            # B. Reject ZipSlip traversal
+            slip_src = base / 'slip.zip'
+            slip_sha = _make_zip(slip_src, {'../outside.txt': b'evil'})
+
+            def dl_slip(url: str, dest: Path) -> None:
+                if url.endswith('SHA256SUMS.txt'):
+                    dest.write_text(f'{slip_sha}  AetherHub-v0.5.0-Windows-Lite.zip\n', encoding='utf-8')
+                else:
+                    dest.write_bytes(slip_src.read_bytes())
+
+            with self.assertRaisesRegex(RuntimeError, 'UNSAFE_ARCHIVE_ENTRY'):
+                update_check._stage_portable_archive(
+                    portable,
+                    '0.5.0',
+                    code_root=portable,
+                    platform_name='win32',
+                    download_fn=dl_slip,
+                )
+
+            # C. Reject symlink entries
+            sym_src = base / 'sym.zip'
+            sym_sha = _make_zip(sym_src, {'app.py': b'x'}, symlink_name='evil_link')
+
+            def dl_sym(url: str, dest: Path) -> None:
+                if url.endswith('SHA256SUMS.txt'):
+                    dest.write_text(f'{sym_sha}  AetherHub-v0.5.0-Windows-Lite.zip\n', encoding='utf-8')
+                else:
+                    dest.write_bytes(sym_src.read_bytes())
+
+            with self.assertRaisesRegex(RuntimeError, 'UNSAFE_ARCHIVE_ENTRY'):
+                update_check._stage_portable_archive(
+                    portable,
+                    '0.5.0',
+                    code_root=portable,
+                    platform_name='win32',
+                    download_fn=dl_sym,
+                )
+
+            # D. Reject new required dependencies in pyproject.toml
+            dep_src = base / 'dep.zip'
+            dep_sha = _make_zip(
+                dep_src,
+                {
+                    'AetherHub-v0.5.0-Windows-Lite/app.py': b'# 0.5.0\n',
+                    'AetherHub-v0.5.0-Windows-Lite/pyproject.toml': (
+                        b'[project]\nname = "aetherhub"\nversion = "0.5.0"\n'
+                        b'dependencies = ["aiohttp>=3.11", "requests>=2.32", "new_magic_pkg>=1.0"]\n'
+                    ),
+                },
+            )
+
+            def dl_new_dep(url: str, dest: Path) -> None:
+                if url.endswith('SHA256SUMS.txt'):
+                    dest.write_text(f'{dep_sha}  AetherHub-v0.5.0-Windows-Lite.zip\n', encoding='utf-8')
+                else:
+                    dest.write_bytes(dep_src.read_bytes())
+
+            with mock.patch('agent_bridge._is_transient_uvx_env', return_value=False):
+                r_dep = update_check.start_in_app_update(
+                    portable,
+                    fetch_fn=lambda: ('0.5.0', 'https://github.com/mingzi206-gh/AetherHub/releases/tag/v0.5.0', 'pypi'),
+                    stage_portable_fn=lambda d, v, c: update_check._stage_portable_archive(
+                        d, v, code_root=c, platform_name='win32', download_fn=dl_new_dep
+                    ),
+                    code_root=portable,
+                    executable=sys.executable,
+                    current_version='0.4.3',
+                    platform_name='win32',
+                    env={},
+                )
+            self.assertFalse(r_dep['ok'])
+            self.assertEqual(r_dep['status'], 'deps_changed')
+            self.assertIn('new-magic-pkg', r_dep['added_dependencies'])
+
+            # E. Valid SHA256 staging + REAL execution of generated detached updater script!
+            def dl_good(url: str, dest: Path) -> None:
+                if url.endswith('SHA256SUMS.txt'):
+                    dest.write_text(f'{good_sha}  AetherHub-v0.5.0-Windows-Lite.zip\n', encoding='utf-8')
+                else:
+                    dest.write_bytes(good_src.read_bytes())
+
+            staged_arc, staged_kind, strip_pref = update_check._stage_portable_archive(
+                portable,
+                '0.5.0',
+                code_root=portable,
+                platform_name='win32',
+                download_fn=dl_good,
+            )
+            self.assertEqual(staged_kind, 'zip')
+            self.assertEqual(strip_pref, 'AetherHub-v0.5.0-Windows-Lite')
+
+            script_path = update_check._write_detached_updater_script(
+                portable,
+                {
+                    'parent_pid': 0,
+                    'install_mode': 'portable_zip',
+                    'target_version': '0.5.0',
+                    'data_dir': str(portable),
+                    'code_root': str(portable),
+                    'upgrade_argv': [],
+                    'upgrade_cwd': str(portable),
+                    'portable_archive': str(staged_arc),
+                    'portable_kind': staged_kind,
+                    'portable_strip_prefix': strip_pref,
+                    'preserve_top_names': sorted(update_check.PORTABLE_PRESERVE_TOP_NAMES),
+                    'relaunch_argv': [],
+                    'fallback_relaunch_argv': [],
+                    'relaunch_cwd': str(portable),
+                    'relaunch_fallback_bin': '',
+                    'headless': True,
+                    'log_path': str(portable / 'logs' / 'updater.log'),
+                    'staging_dir': str(staged_arc.parent),
+                },
+            )
+            env_child = os.environ.copy()
+            env_child['AETHERHUB_UPDATER_NO_DIALOG'] = '1'
+            proc = subprocess.run([sys.executable, str(script_path)], capture_output=True, text=True, env=env_child, timeout=20)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            # Updated code & web files
+            self.assertEqual((portable / 'app.py').read_text(encoding='utf-8'), '# new app 0.5.0\n')
+            self.assertEqual((portable / 'web' / 'index.html').read_text(encoding='utf-8'), '<h1>v0.5.0</h1>')
+            # Preserved private/, config.json, runtime/ untouched
+            self.assertEqual((portable / 'private' / 'user-state.json').read_text(encoding='utf-8'), '{"keep": true}')
+            self.assertEqual((portable / 'config.json').read_text(encoding='utf-8'), '{"port": 18090}')
+            self.assertEqual((portable / 'runtime' / 'sentinel.txt').read_text(encoding='utf-8'), 'embedded-runtime-v1')
+            # Staging cleaned up & script self-deleted & log written
+            self.assertFalse(staged_arc.parent.exists())
+            self.assertFalse(script_path.exists())
+            self.assertIn('Upgrade step succeeded.', (portable / 'logs' / 'updater.log').read_text(encoding='utf-8'))
+
+    def test_update_apply_http_endpoint_security_busy_guard_and_shutdown_hook(self):
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp)
+                cfg = configuration(data_dir)
+                shutdown_called = {'count': 0}
+
+                def on_shutdown():
+                    shutdown_called['count'] += 1
+
+                with mock.patch.dict('os.environ', {'AETHERHUB_PAUSE_STATUS_PROBES': '1'}, clear=False):
+                    app = backend_app.create_app(cfg)
+                    app[backend_app.SHUTDOWN_HOOK_KEY] = on_shutdown
+                    host_hdr = f"127.0.0.1:{cfg['port']}"
+                    async with TestClient(TestServer(app)) as client:
+                        state_resp = await client.get('/api/state', headers={'Host': host_hdr})
+                        self.assertEqual(state_resp.status, 200)
+                        csrf = (await state_resp.json())['csrf']
+                        auth_headers = {
+                            'Host': host_hdr,
+                            'Origin': f'http://{host_hdr}',
+                            'X-Workbench-Token': csrf,
+                        }
+
+                        # 1. Proxy-forwarded request rejected with 403
+                        r_proxy = await client.post(
+                            '/api/update/apply',
+                            headers={**auth_headers, 'X-Forwarded-For': '203.0.113.10'},
+                            json={'force': False},
+                        )
+                        self.assertEqual(r_proxy.status, 403)
+                        self.assertEqual(shutdown_called['count'], 0)
+
+                        # 2. Non-boolean `force` rejected with 400
+                        r_bad = await client.post(
+                            '/api/update/apply',
+                            headers=auth_headers,
+                            json={'force': 'yes'},
+                        )
+                        self.assertEqual(r_bad.status, 400)
+
+                        # 3. Active Colab queue triggers 409 busy guardrail without triggering shutdown
+                        fake_fetch = lambda **_kw: ('9.9.9', 'https://github.com/mingzi206-gh/AetherHub/releases/tag/v9.9.9', 'pypi')
+                        with mock.patch.object(app[backend_app.COLAB_QUEUE_KEY], 'status', return_value={'running': True}), \
+                             mock.patch('compute.update_check.fetch_latest_version', side_effect=fake_fetch):
+                            r_busy = await client.post(
+                                '/api/update/apply',
+                                headers=auth_headers,
+                                json={'force': False},
+                            )
+                            self.assertEqual(r_busy.status, 409)
+                            busy_body = await r_busy.json()
+                            self.assertEqual(busy_body['status'], 'busy')
+                            self.assertIn('colab_queue:active', busy_body['active_work'])
+                            self.assertEqual(shutdown_called['count'], 0)
+
+                        # 4. Idle (or force=True) returns 200 updating and invokes graceful shutdown hook
+                        fake_ok = {
+                            'ok': True,
+                            'status': 'updating',
+                            'current_version': aetherhub_paths.APP_VERSION,
+                            'target_version': '9.9.9',
+                            'install_mode': 'uv_tool',
+                            'will_restart': True,
+                            'message': 'updating',
+                        }
+                        with mock.patch('compute.update_check.start_in_app_update', return_value=fake_ok) as m_start:
+                            r_ok = await client.post(
+                                '/api/update/apply',
+                                headers=auth_headers,
+                                json={'force': True},
+                            )
+                            self.assertEqual(r_ok.status, 200)
+                            ok_body = await r_ok.json()
+                            self.assertTrue(ok_body['ok'])
+                            self.assertTrue(ok_body['will_restart'])
+                            self.assertTrue(m_start.called)
+                            await asyncio.sleep(0.45)
+                            self.assertEqual(shutdown_called['count'], 1)
+
+                # 5. Non-loopback bind host (0.0.0.0) refuses /api/update/apply with 403 even for authenticated admin
+                cfg_lan = configuration(data_dir)
+                cfg_lan['host'] = '0.0.0.0'
+                lan_tok = 'test-lan-' + 'admin-pass'
+                cfg_lan['admin_token'] = lan_tok
+                with mock.patch.dict('os.environ', {'AETHERHUB_PAUSE_STATUS_PROBES': '1'}, clear=False):
+                    app_lan = backend_app.create_app(cfg_lan)
+                    host_hdr = f"127.0.0.1:{cfg_lan['port']}"
+                    lan_auth = {'Host': host_hdr, 'X-AetherHub-Admin-Token': lan_tok}
+                    async with TestClient(TestServer(app_lan)) as client:
+                        state_resp = await client.get('/api/state', headers=lan_auth)
+                        self.assertEqual(state_resp.status, 200)
+                        csrf = (await state_resp.json())['csrf']
+                        r_lan = await client.post(
+                            '/api/update/apply',
+                            headers={**lan_auth, 'Origin': f'http://{host_hdr}', 'X-Workbench-Token': csrf},
+                            json={'force': False},
+                        )
+                        self.assertEqual(r_lan.status, 403)
+
+        asyncio.run(_run())
 
 
 if __name__ == '__main__':

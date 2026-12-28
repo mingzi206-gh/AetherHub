@@ -1,5 +1,17 @@
 import { txGlobal } from './i18n';
 
+export class ApiError extends Error {
+  status: number;
+  data: unknown;
+
+  constructor(message: string, status: number, data: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.data = data;
+  }
+}
+
 let csrfToken = '';
 
 export function setCsrfToken(token: string) {
@@ -76,7 +88,7 @@ export async function apiRequest<T = unknown>(
       data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : txGlobal(`Request failed (HTTP ${resp.status}).`, `请求失败（HTTP ${resp.status}）。`);
-    throw new Error(errMsg);
+    throw new ApiError(errMsg, resp.status, data);
   }
   return data as T;
 }
