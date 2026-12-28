@@ -1627,8 +1627,8 @@ def run_desktop(config, *, headless=False, browser_mode=False, tray_browser=Fals
             win = window_holder.get('win')
             if win is not None:
                 try:
-                    if was_parked:
-                        win.load_url(f'{base_url}/?desktop=1')
+                    # Show & focus BEFORE reloading from about:blank so suspended Win11 Edge WebView2
+                    # resumes cleanly before processing the navigation.
                     win.show()
                     hwnd = hwnd_holder.get('hwnd')
                     if not hwnd and os.name == 'nt':
@@ -1642,6 +1642,8 @@ def run_desktop(config, *, headless=False, browser_mode=False, tray_browser=Fals
                         _bring_hwnd_to_front(hwnd)
                     else:
                         win.restore()
+                    if was_parked:
+                        win.load_url(f'{base_url}/?desktop=1')
                 except Exception as exc:
                     logger.warning('show_window failed: %s', exc)
 

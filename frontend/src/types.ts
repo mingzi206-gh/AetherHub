@@ -452,6 +452,7 @@ export interface PlatformStatus {
   checked_at?: string;
   stale?: boolean;
   source_confirmed?: boolean;
+  configured?: boolean;
   accounts?: ColabAccountStatus[];
   eligible_gpus?: string[];
   max_vram_gib?: number;

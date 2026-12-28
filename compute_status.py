@@ -74,9 +74,17 @@ def modelscope(config):
                 core = providers.load_image_core(config)
                 rows = core.ModelScopeClient(root).notebooks()
             except Exception as retry_err:
-                return {key: snapshot(error_login(retry_err), quota_state='unavailable') for key in GROUPS['modelscope']}
+                login_err = error_login(retry_err)
+                return {
+                    key: dict(snapshot(login_err, quota_state='unavailable'), configured=True)
+                    for key in GROUPS['modelscope']
+                }
         else:
-            return {key: snapshot(error_login(error), quota_state='unavailable') for key in GROUPS['modelscope']}
+            login_err = error_login(error)
+            return {
+                key: dict(snapshot(login_err, quota_state='unavailable'), configured=True)
+                for key in GROUPS['modelscope']
+            }
 
     selected = config.get('modelscope_instances') or {}
     values = {}
@@ -145,7 +153,10 @@ def radeon(config):
                             if k in qinfo
                         }
                 return res
-        return snapshot(login_state, quota_state='unavailable')
+        res = snapshot(login_state, quota_state='unavailable')
+        if login_state != 'unconfigured' or has_rcc or bool(cookies):
+            res['configured'] = True
+        return res
     if data.get('ready') is True:
         runtime = 'running'
     else:
@@ -181,8 +192,8 @@ def kaggle(config):
         if not auth_st.get('configured'):
             return snapshot('unconfigured', quota_state='unavailable')
         if auth_st.get('expired') or '尚未登录' in str(error):
-            return snapshot('expired', quota_state='unavailable')
-        return snapshot('unknown', quota_state='unavailable')
+            return dict(snapshot('expired', quota_state='unavailable'), configured=True)
+        return dict(snapshot('unknown', quota_state='unavailable'), configured=True)
 
     quota = None
     quota_state = 'unknown'

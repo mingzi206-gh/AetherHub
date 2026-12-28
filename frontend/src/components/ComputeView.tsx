@@ -927,7 +927,7 @@ export function ComputeView({
     p.id === 'colab-a100' ? platforms['colab-a100'] || platforms['colab-t4'] : platforms[p.id];
   const cloudConnected = (p: (typeof cloudProviders)[number]) => {
     const snap = cloudSnap(p);
-    return snap?.login === 'ready' || snap?.login === 'expired';
+    return snap?.login === 'ready' || snap?.login === 'expired' || Boolean(snap?.configured && snap?.login === 'unknown');
   };
   const connectedClouds = cloudProviders.filter(cloudConnected);
   const nodeCount = (localNodeReady ? 1 : 0) + state.release.machines.length + connectedClouds.length;
@@ -1720,7 +1720,7 @@ export function ComputeView({
         {(() => {
           const isCloudReady = (p: (typeof cloudProviders)[number]) => {
             const snap = p.id === 'colab-a100' ? platforms['colab-a100'] || platforms['colab-t4'] : platforms[p.id];
-            return snap?.login === 'ready' || snap?.login === 'expired';
+            return snap?.login === 'ready' || snap?.login === 'expired' || Boolean(snap?.configured && snap?.login === 'unknown');
           };
           const readyClouds = cloudProviders.filter(isCloudReady);
           const unconfiguredClouds = cloudProviders.filter((p) => !isCloudReady(p));
@@ -1778,9 +1778,12 @@ export function ComputeView({
                 accounts.some((a) => a.running));
             const effectiveRuntime = anyColabRunning ? 'running' : snap?.runtime;
             const loginEntry = LOGIN_LABELS[snap?.login || ''];
-            const loginInfo = loginEntry
-              ? { text: isZh ? loginEntry.zh : loginEntry.en, tone: loginEntry.tone }
-              : { text: tx('Unknown', '状态未知'), tone: 'muted' as const };
+            const loginInfo =
+              snap?.configured && snap?.login === 'unknown'
+                ? { text: tx('Timeout · Retry', '探测超时'), tone: 'warn' as const }
+                : loginEntry
+                  ? { text: isZh ? loginEntry.zh : loginEntry.en, tone: loginEntry.tone }
+                  : { text: tx('Unknown', '状态未知'), tone: 'muted' as const };
             const runtimeEntry = RUNTIME_LABELS[effectiveRuntime || ''];
             const runtimeText = runtimeEntry
               ? isZh

@@ -130,10 +130,25 @@ class TestDesktopMemorySlimming(unittest.TestCase):
                 self.assertTrue(suspended_calls)
                 self.assertTrue(trimmed_calls)
 
-                # 2. User double-clicks tray icon -> wakes parked WebView and reloads app URL
+                # 2. User double-clicks tray icon -> shows window BEFORE reloading app URL
+                events_order: list[str] = []
+                orig_show = win.show
+                orig_load = win.load_url
+
+                def _track_show():
+                    events_order.append('show')
+                    orig_show()
+
+                def _track_load(u):
+                    events_order.append(f'load:{u}')
+                    orig_load(u)
+
+                win.show = _track_show
+                win.load_url = _track_load
                 tray_actions['打开 AetherHub']()
                 self.assertTrue(shown_calls)
                 self.assertEqual(loaded_urls[-1], 'http://127.0.0.1:18995/?desktop=1')
+                self.assertEqual(events_order[:2], ['show', 'load:http://127.0.0.1:18995/?desktop=1'])
 
                 # 3. Quit cleanly
                 for lbl, fn in tray_actions.items():
