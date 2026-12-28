@@ -380,7 +380,7 @@ def _probe_status_once(cookies, session_factory=session):
     try:
         client.headers.update({'Referer': RADEON_HOME_URL, 'User-Agent': 'Mozilla/5.0'})
         _apply_cookies(client, cookies, drop_expired=True)
-        response = client.get(RADEON_STATUS_URL, timeout=(5, 12), allow_redirects=False)
+        response = client.get(RADEON_STATUS_URL, timeout=(4, 8), allow_redirects=False)
         updated = _extract_portal_cookies(client) if getattr(response, 'cookies', None) else []
         if response.status_code != 200:
             return response.status_code, None, updated

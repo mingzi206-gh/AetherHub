@@ -515,6 +515,35 @@ async def probe_child(group, config):
             await child.wait()
 
 
+def _has_local_credentials(platform, config):
+    """Zero-network disk check for saved credentials so transient probe timeouts never hide a configured node."""
+    cfg = config if isinstance(config, dict) else {}
+    wb_root = Path(cfg.get('workbench_root') or ROOT)
+    try:
+        if platform == 'radeon':
+            if (wb_root / 'private/radeon-login.dpapi.json').is_file():
+                return True
+            from compute import radeon_rcc
+            return bool(radeon_rcc.has_rcc_credential(cfg, root=wb_root))
+        if platform in {'modelscope-nvidia', 'modelscope-amd'}:
+            img_root = cfg.get('image_root')
+            if img_root and (Path(img_root) / 'private/modelscope-login.dpapi.json').is_file():
+                return True
+            from compute import modelscope as compute_modelscope
+            return bool(compute_modelscope.has_modelscope_access_token(cfg, root=wb_root))
+        if platform == 'kaggle':
+            from compute import kaggle as compute_kaggle
+            return bool((compute_kaggle.kaggle_auth_status(cfg) or {}).get('configured'))
+        if platform in {'colab-a100', 'colab-t4'}:
+            replica = Path(cfg.get('colab_replica_root') or (wb_root.parent / 'colab-replica'))
+            for d in (wb_root / 'private/colab', replica / 'private/colab', replica):
+                if d.is_dir() and any(d.glob('token.*.json')):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 class ComputeStatus:
     def __init__(self, config):
         self.config = config
@@ -541,6 +570,9 @@ class ComputeStatus:
         checked = datetime.now(timezone.utc).isoformat()
         for platform in GROUPS[group]:
             value = values.get(platform) or snapshot(quota_state='unavailable' if group in {'modelscope', 'radeon'} else 'unknown')
+            if value.get('login') == 'unknown' and not value.get('configured'):
+                if _has_local_credentials(platform, self.config):
+                    value = dict(value, configured=True)
             prior = self.platforms.get(platform)
             failed = value['login'] == 'unknown' and value['runtime'] == 'unknown' and value['quota'] is None
             if failed and prior and prior['source_confirmed']:

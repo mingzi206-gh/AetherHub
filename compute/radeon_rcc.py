@@ -659,7 +659,7 @@ def rcc_probe_account_and_instance(config, *, root=ROOT, session_factory=session
     hdr = _rcc_headers(cred['access_token'])
     client = session_factory()
     try:
-        r_acc = client.get(f'{base}/api/cli/account', headers=hdr, timeout=15)
+        r_acc = client.get(f'{base}/api/cli/account', headers=hdr, timeout=(4, 8))
         if r_acc.status_code in {401, 403}:
             if cred.get('source') == 'aetherhub_rcc':
                 _mark_local_rcc_expired(config, cred['access_token'], root=root, reason=f'http_{r_acc.status_code}')
@@ -673,7 +673,7 @@ def rcc_probe_account_and_instance(config, *, root=ROOT, session_factory=session
         unlimited = bool(acc.get('unlimited_credits') or (isinstance(acc.get('account'), dict) and acc['account'].get('unlimited_credits')))
 
         inst = {}
-        r_inst = client.get(f'{base}/api/cli/instances/current', headers=hdr, timeout=15)
+        r_inst = client.get(f'{base}/api/cli/instances/current', headers=hdr, timeout=(4, 8))
         if r_inst.ok and r_inst.content:
             inst = r_inst.json()
         elif r_inst.status_code == 404:
@@ -681,7 +681,7 @@ def rcc_probe_account_and_instance(config, *, root=ROOT, session_factory=session
 
         caps = {}
         try:
-            r_cap = client.get(f'{base}/api/cli/capabilities', headers=hdr, timeout=10)
+            r_cap = client.get(f'{base}/api/cli/capabilities', headers=hdr, timeout=(3, 5))
             if r_cap.ok and r_cap.content:
                 caps = r_cap.json()
         except requests.RequestException:

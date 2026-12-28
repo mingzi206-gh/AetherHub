@@ -1018,6 +1018,30 @@ class KaggleHardeningTests(unittest.TestCase):
             self.assertEqual(snap_ready['login'], 'ready')
             self.assertEqual(snap_ready['quota_state'], 'unavailable')
 
+    def test_refresh_group_preserves_configured_flag_when_probe_child_times_out(self):
+        import asyncio
+        import compute_status
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = {'workbench_root': str(root)}
+            cs = compute_status.ComputeStatus(cfg)
+
+            # 1) Unconfigured radeon timeout -> login='unknown', configured not set
+            with patch.object(compute_status, 'probe_child', side_effect=asyncio.TimeoutError()):
+                asyncio.run(cs.refresh_group('radeon'))
+            self.assertEqual(cs.platforms['radeon']['login'], 'unknown')
+            self.assertFalse(cs.platforms['radeon'].get('configured'))
+
+            # 2) Configured radeon (DPAPI store exists) hits 22s PROBE_TIMEOUT -> stays configured=True
+            (root / 'private').mkdir(parents=True, exist_ok=True)
+            (root / 'private/radeon-login.dpapi.json').write_text('{}', encoding='utf8')
+            cs2 = compute_status.ComputeStatus(cfg)
+            with patch.object(compute_status, 'probe_child', side_effect=asyncio.TimeoutError()):
+                asyncio.run(cs2.refresh_group('radeon'))
+            self.assertEqual(cs2.platforms['radeon']['login'], 'unknown')
+            self.assertTrue(cs2.platforms['radeon'].get('configured'))
+
 
 if __name__ == '__main__':
     unittest.main()
