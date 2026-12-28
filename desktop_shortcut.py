@@ -37,6 +37,8 @@ def _windows_shell_folders() -> tuple[Path, Path]:
             ],
             capture_output=True,
             text=True,
+            encoding='utf-8',
+            errors='replace',
             timeout=10,
             creationflags=_FLAGS,
         )
@@ -169,6 +171,7 @@ def create_shortcuts(
 
         ps_lines = [
             '$ErrorActionPreference = "Stop"',
+            '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
             '$wsh = New-Object -ComObject WScript.Shell',
         ]
         for lnk in targets:
@@ -187,6 +190,8 @@ def create_shortcuts(
                 ['powershell', '-NoProfile', '-NonInteractive', '-Command', '\n'.join(ps_lines)],
                 capture_output=True,
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 timeout=15,
                 creationflags=_FLAGS,
             )

@@ -25,6 +25,24 @@ class _FakeClock:
         return self.now
 
 
+def _default_fake_probe(account: str, endpoint: str, accel: str, **kwargs) -> dict:
+    specs = {
+        'G4': ('NVIDIA RTX PRO 6000 Blackwell', 96),
+        'H100': ('NVIDIA H100 80GB HBM3', 80),
+        'A100': ('NVIDIA A100-SXM4-80GB', 80),
+        'L4': ('NVIDIA L4', 24),
+        'T4': ('Tesla T4', 15),
+    }
+    name, vram = specs.get(str(accel).upper(), ('NVIDIA GPU', 16))
+    return {
+        'ok': True,
+        'accelerator': str(accel).upper(),
+        'gpu_name': name,
+        'vram_gb': vram,
+        'vram_verified': True,
+    }
+
+
 class ColabAcquireQueueTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -65,14 +83,23 @@ class ColabAcquireQueueTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def _make_queue(self, *, assign_fn=None, probe_fn=_default_fake_probe) -> ColabAcquireQueue:
+        return ColabAcquireQueue(
+            self.config,
+            root=self.root,
+            registry=self.registry,
+            assign_fn=assign_fn,
+            probe_fn=probe_fn,
+            clock_fn=self.clock,
+            adopt_retry_delay_sec=0.0,
+        )
+
     def test_normalize_gpu_order_deduplicates_and_filters(self) -> None:
         self.assertEqual(normalize_gpu_order(['g4', 'INVALID', 'a100', 'G4', 't4']), ['G4', 'A100', 'T4'])
         self.assertEqual(normalize_gpu_order('h100, l4'), ['H100', 'L4'])
 
     def test_paid_gpu_requires_explicit_literal_bool_allow_paid(self) -> None:
-        q = ColabAcquireQueue(
-            self.config, root=self.root, registry=self.registry, clock_fn=self.clock, adopt_retry_delay_sec=0.0,
-        )
+        q = self._make_queue()
         with self.assertRaises(Attention):
             q.start(gpu_order=['G4', 'A100'], allow_paid=False)
         with self.assertRaises(Attention):
@@ -94,10 +121,7 @@ class ColabAcquireQueueTests(unittest.TestCase):
             done.set()
             return {'ok': True, 'account': account, 'endpoint': 'm-s-t4-clamp', 'accelerator': accel}
 
-        q = ColabAcquireQueue(
-            self.config, root=self.root, registry=self.registry, assign_fn=fake_assign,
-            clock_fn=self.clock, adopt_retry_delay_sec=0.0,
-        )
+        q = self._make_queue(assign_fn=fake_assign)
         try:
             st = q.start(gpu_order=['T4'], interval_sec=1, allow_paid=False)
             self.assertEqual(st['interval_sec'], MIN_INTERVAL_SEC)
@@ -106,7 +130,6 @@ class ColabAcquireQueueTests(unittest.TestCase):
             q.shutdown(wait=True)
 
     def test_warm_reuse_preferred_and_skips_occupied_runtimes(self) -> None:
-        # Occupied/leased runtime on account1 must NOT be stolen by warm reuse
         self._live_runtimes = [{
             'account': 'token.account1.json',
             'endpoint': 'm-s-occupied-a100',
@@ -121,7 +144,6 @@ class ColabAcquireQueueTests(unittest.TestCase):
             sliding_idle_minutes=60.0,
             hard_ttl_minutes=180.0,
         )
-        # Second unoccupied runtime should be reused instead
         self._live_runtimes.append({
             'account': 'token.account1.json',
             'endpoint': 'm-s-free-a100',
@@ -135,10 +157,7 @@ class ColabAcquireQueueTests(unittest.TestCase):
             assign_calls.append((account, accel))
             return {'ok': False, 'code': 'unavailable'}
 
-        q = ColabAcquireQueue(
-            self.config, root=self.root, registry=self.registry, assign_fn=fake_assign,
-            clock_fn=self.clock, adopt_retry_delay_sec=0.0,
-        )
+        q = self._make_queue(assign_fn=fake_assign)
         try:
             q.start(gpu_order=['G4', 'A100'], allow_paid=True, prefer_warm=True)
             deadline = time.monotonic() + 3.0
@@ -148,80 +167,88 @@ class ColabAcquireQueueTests(unittest.TestCase):
             self.assertEqual(st['state'], 'acquired')
             self.assertEqual(st['acquired_runtime']['mode'], 'warm_reused')
             self.assertEqual(st['acquired_runtime']['endpoint'], 'm-s-free-a100')
-            self.assertIsNone(st['acquired_runtime']['vram_gb'])
-            self.assertFalse(st['acquired_runtime']['vram_verified'])
+            self.assertEqual(st['acquired_runtime']['vram_gb'], 80)
+            self.assertTrue(st['acquired_runtime']['vram_verified'])
             self.assertEqual(assign_calls, [])
-            # Original occupied lease owner must remain intact
             leases_by_ep = {x['endpoint']: x for x in self.registry.leases_snapshot()}
             self.assertEqual(leases_by_ep['m-s-occupied-a100']['owner_project'], 'other-service')
             self.assertEqual(leases_by_ep['m-s-free-a100']['owner_project'], 'aetherhub-colab-queue')
         finally:
             q.shutdown(wait=True)
 
-    def test_priority_fallback_assign_and_auto_lease(self) -> None:
-        tried: list[tuple[str, float, bool]] = []
+    def test_cancelled_warm_adoption_reverts_local_lease_without_unassigning(self) -> None:
+        self._live_runtimes = [{
+            'account': 'token.account1.json',
+            'endpoint': 'm-s-preexisting-a100',
+            'runtime_id': 'rid-pre',
+            'accelerator': 'A100',
+            'ccu_balance': 500.0,
+        }]
+        adopt_entered = threading.Event()
+        allow_adopt_return = threading.Event()
+        orig_adopt = self.registry.adopt_runtime
+
+        def slow_adopt(*args, **kwargs):
+            res = orig_adopt(*args, **kwargs)
+            adopt_entered.set()
+            allow_adopt_return.wait(timeout=3.0)
+            return res
+
+        q = self._make_queue()
+        try:
+            with mock.patch.object(self.registry, 'adopt_runtime', side_effect=slow_adopt):
+                q.start(gpu_order=['A100'], allow_paid=True, prefer_warm=True)
+                self.assertTrue(adopt_entered.wait(timeout=3.0))
+                q.stop()
+                allow_adopt_return.set()
+                time.sleep(0.15)
+            # Pre-existing runtime must NOT be unassigned, and local queue lease must be reverted
+            self.assertEqual(self._unassign_calls, [])
+            self.assertEqual(self.registry.leases_snapshot(), [])
+        finally:
+            allow_adopt_return.set()
+            q.shutdown(wait=True)
+
+    def test_priority_order_spans_all_accounts_before_falling_back(self) -> None:
+        self._accounts = ['token.account1.json', 'token.account2.json']
+        calls: list[tuple[str, str]] = []
 
         def fake_assign(account: str, accel: str, shape: str, **kwargs) -> dict:
-            tried.append((accel, float(kwargs.get('ccu_floor', -1)), bool(kwargs.get('is_paid', False))))
-            if accel == 'G4':
-                return {'ok': False, 'code': 'unavailable', 'error': 'no G4 capacity'}
-            if accel == 'A100':
+            calls.append((account, accel))
+            if account == 'token.account2.json' and accel == 'G4':
                 self._live_runtimes = [{
                     'account': account,
-                    'endpoint': 'm-s-new-a100',
-                    'runtime_id': 'rid2',
-                    'accelerator': 'A100',
-                    'ccu_balance': 990.0,
+                    'endpoint': 'm-s-acc2-g4',
+                    'runtime_id': 'rid-g4',
+                    'accelerator': 'G4',
+                    'ccu_balance': 800.0,
                 }]
-                return {
-                    'ok': True,
-                    'account': account,
-                    'endpoint': 'm-s-new-a100',
-                    'accelerator': 'A100',
-                    'ccu_balance': 990.0,
-                }
+                return {'ok': True, 'account': account, 'endpoint': 'm-s-acc2-g4', 'accelerator': 'G4'}
             return {'ok': False, 'code': 'unavailable'}
 
-        q = ColabAcquireQueue(
-            self.config, root=self.root, registry=self.registry, assign_fn=fake_assign,
-            clock_fn=self.clock, adopt_retry_delay_sec=0.0,
-        )
+        q = self._make_queue(assign_fn=fake_assign)
         try:
-            q.start(gpu_order=['G4', 'A100', 'L4'], allow_paid=True, prefer_warm=False)
+            q.start(gpu_order=['G4', 'T4'], allow_paid=True, prefer_warm=False)
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline and q.status()['running']:
                 time.sleep(0.02)
+            # Must try G4 on account1, then G4 on account2 — NOT T4 on account1 first!
+            self.assertEqual(calls, [('token.account1.json', 'G4'), ('token.account2.json', 'G4')])
             st = q.status()
-            self.assertEqual(tried, [('G4', 2.0, True), ('A100', 2.0, True)])
             self.assertEqual(st['state'], 'acquired')
-            self.assertEqual(st['acquired_runtime']['mode'], 'assigned')
-            self.assertEqual(st['acquired_runtime']['accelerator'], 'A100')
-            self.assertEqual(st['acquired_runtime']['endpoint'], 'm-s-new-a100')
-            self.assertIsNone(st['acquired_runtime']['vram_gb'])
-            self.assertFalse(st['acquired_runtime']['vram_verified'])
-            leases = self.registry.leases_snapshot()
-            self.assertEqual(len(leases), 1)
-            self.assertTrue(leases[0]['auto_unassign'])
+            self.assertEqual(st['acquired_runtime']['accelerator'], 'G4')
+            self.assertEqual(st['acquired_runtime']['vram_gb'], 96)
         finally:
             q.shutdown(wait=True)
 
-    def test_adopt_failure_rolls_back_assigned_gpu_and_never_claims_success(self) -> None:
-        # assign() returns an endpoint that never becomes visible in list_runtimes() -> adopt fails -> must unassign!
+    def test_mismatched_downgrade_accelerator_is_rolled_back(self) -> None:
         def fake_assign(account: str, accel: str, shape: str, **kwargs) -> dict:
-            return {
-                'ok': True,
-                'account': account,
-                'endpoint': 'm-s-ghost-a100',
-                'accelerator': accel,
-                'ccu_balance': 500.0,
-            }
+            # Requested G4, Colab silently delivered T4 outside requested gpu_order
+            return {'ok': True, 'account': account, 'endpoint': 'm-s-downgraded-t4', 'accelerator': 'T4'}
 
-        q = ColabAcquireQueue(
-            self.config, root=self.root, registry=self.registry, assign_fn=fake_assign,
-            clock_fn=self.clock, adopt_retry_delay_sec=0.0,
-        )
+        q = self._make_queue(assign_fn=fake_assign)
         try:
-            q.start(gpu_order=['A100'], allow_paid=True, prefer_warm=False, interval_sec=30)
+            q.start(gpu_order=['G4'], allow_paid=True, prefer_warm=False, interval_sec=30)
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline and q.status()['attempt'] < 1:
                 time.sleep(0.02)
@@ -230,16 +257,76 @@ class ColabAcquireQueueTests(unittest.TestCase):
                 time.sleep(0.02)
             st = q.stop()
             self.assertNotEqual(st['state'], 'acquired')
-            self.assertIn(('token.account1.json', 'm-s-ghost-a100'), self._unassign_calls)
+            self.assertIn(('token.account1.json', 'm-s-downgraded-t4'), self._unassign_calls)
+            self.assertTrue(any(h['status'] == 'accelerator_mismatch' for h in st['history']))
+        finally:
+            q.shutdown(wait=True)
+
+    def test_timeout_reconciles_new_runtime_instead_of_double_assigning(self) -> None:
+        calls: list[str] = []
+
+        def fake_assign(account: str, accel: str, shape: str, **kwargs) -> dict:
+            calls.append(accel)
+            # Simulate Colab accepting G4 right as our client timed out
+            self._live_runtimes = [{
+                'account': account,
+                'endpoint': 'm-s-timeout-g4',
+                'runtime_id': 'rid-to',
+                'accelerator': 'G4',
+                'ccu_balance': 900.0,
+            }]
+            return {'ok': False, 'code': 'timeout', 'error': 'Colab assign timed out'}
+
+        q = self._make_queue(assign_fn=fake_assign)
+        try:
+            q.start(gpu_order=['G4', 'A100'], allow_paid=True, prefer_warm=False)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and q.status()['running']:
+                time.sleep(0.02)
+            st = q.status()
+            self.assertEqual(calls, ['G4'])
+            self.assertEqual(st['state'], 'acquired')
+            self.assertEqual(st['acquired_runtime']['endpoint'], 'm-s-timeout-g4')
+            self.assertEqual(len(self.registry.leases_snapshot()), 1)
+        finally:
+            q.shutdown(wait=True)
+
+    def test_adopt_failure_rolls_back_and_rechecks_churn_cooldown_before_next_gpu(self) -> None:
+        # Pre-seed 1 churn event; assign (+1) + rollback unassign (+1) hits CHURN_COOLDOWN_COUNT (3)
+        self.registry.record_churn_event('token.account1.json', 'unassign', 'G4')
+        calls: list[str] = []
+
+        def fake_assign(account: str, accel: str, shape: str, **kwargs) -> dict:
+            calls.append(accel)
+            # Endpoint never appears in list_runtimes -> adopt fails -> rollback records 3rd churn event
+            return {
+                'ok': True,
+                'account': account,
+                'endpoint': 'm-s-ghost-g4',
+                'accelerator': accel,
+                'ccu_balance': 500.0,
+            }
+
+        q = self._make_queue(assign_fn=fake_assign)
+        try:
+            q.start(gpu_order=['G4', 'A100'], allow_paid=True, prefer_warm=False, interval_sec=30)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and q.status()['attempt'] < 1:
+                time.sleep(0.02)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and q.status()['state'] == 'checking':
+                time.sleep(0.02)
+            st = q.stop()
+            # Must stop before trying A100 because rollback pushed account1 into cooldown!
+            self.assertEqual(calls, ['G4'])
+            self.assertIn(('token.account1.json', 'm-s-ghost-g4'), self._unassign_calls)
             self.assertTrue(any(h['status'] == 'adopt_failed_rolled_back' for h in st['history']))
         finally:
             q.shutdown(wait=True)
 
     def test_disabled_account_explicitly_selected_is_rejected(self) -> None:
         self.config['colab_settings']['disabled_accounts'] = ['token.account1.json']
-        q = ColabAcquireQueue(
-            self.config, root=self.root, registry=self.registry, clock_fn=self.clock, adopt_retry_delay_sec=0.0,
-        )
+        q = self._make_queue()
         with self.assertRaises(Attention):
             q.start(gpu_order=['T4'], account='account1', allow_paid=False)
 
@@ -252,7 +339,6 @@ class ColabAcquireQueueTests(unittest.TestCase):
             if accel == 'G4':
                 first_entered.set()
                 release_first.wait(timeout=3.0)
-                # Returns late after queue was stopped and restarted with T4
                 return {'ok': True, 'account': account, 'endpoint': 'm-s-stale-g4', 'accelerator': 'G4'}
             self._live_runtimes = [{
                 'account': account,
@@ -264,10 +350,7 @@ class ColabAcquireQueueTests(unittest.TestCase):
             second_done.set()
             return {'ok': True, 'account': account, 'endpoint': 'm-s-fresh-t4', 'accelerator': 'T4'}
 
-        q = ColabAcquireQueue(
-            self.config, root=self.root, registry=self.registry, assign_fn=fake_assign,
-            clock_fn=self.clock, adopt_retry_delay_sec=0.0,
-        )
+        q = self._make_queue(assign_fn=fake_assign)
         try:
             q.start(gpu_order=['G4'], allow_paid=True, prefer_warm=False)
             self.assertTrue(first_entered.wait(timeout=3.0))
@@ -277,13 +360,11 @@ class ColabAcquireQueueTests(unittest.TestCase):
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline and q.status()['running']:
                 time.sleep(0.02)
-            # Now unblock stale worker #1
             release_first.set()
             time.sleep(0.15)
             st = q.status()
             self.assertEqual(st['state'], 'acquired')
             self.assertEqual(st['acquired_runtime']['endpoint'], 'm-s-fresh-t4')
-            # Stale late G4 must be rolled back via unassign
             self.assertIn(('token.account1.json', 'm-s-stale-g4'), self._unassign_calls)
         finally:
             release_first.set()
@@ -294,14 +375,10 @@ class ColabAcquireQueueTests(unittest.TestCase):
 
         def fake_assign(account: str, accel: str, shape: str, **kwargs) -> dict:
             tried.append(accel)
-            # Advance fake clock past 5-minute deadline during first attempt
             self.clock.now += 600.0
             return {'ok': False, 'code': 'unavailable'}
 
-        q = ColabAcquireQueue(
-            self.config, root=self.root, registry=self.registry, assign_fn=fake_assign,
-            clock_fn=self.clock, adopt_retry_delay_sec=0.0,
-        )
+        q = self._make_queue(assign_fn=fake_assign)
         try:
             q.start(gpu_order=['G4', 'A100', 'L4'], allow_paid=True, prefer_warm=False, max_minutes=5)
             deadline = time.monotonic() + 3.0
@@ -322,10 +399,7 @@ class ColabAcquireQueueTests(unittest.TestCase):
             assign_calls.append(accel)
             return {'ok': True, 'account': account, 'endpoint': 'm-s-should-not-run', 'accelerator': accel}
 
-        q = ColabAcquireQueue(
-            self.config, root=self.root, registry=self.registry, assign_fn=fake_assign,
-            clock_fn=self.clock, adopt_retry_delay_sec=0.0,
-        )
+        q = self._make_queue(assign_fn=fake_assign)
         try:
             q.start(gpu_order=['A100'], allow_paid=True, prefer_warm=False, interval_sec=30)
             deadline = time.monotonic() + 3.0
@@ -362,10 +436,7 @@ class ColabAcquireQueueTests(unittest.TestCase):
             })
             return {'ok': True, 'account': account, 'endpoint': 'm-s-t4-fallback', 'accelerator': accel}
 
-        q = ColabAcquireQueue(
-            self.config, root=self.root, registry=self.registry, assign_fn=fake_assign,
-            clock_fn=self.clock, adopt_retry_delay_sec=0.0,
-        )
+        q = self._make_queue(assign_fn=fake_assign)
         try:
             q.start(gpu_order=['A100', 'T4'], allow_paid=True, prefer_warm=False)
             deadline = time.monotonic() + 3.0
@@ -469,7 +540,6 @@ class ColabQueueAndShortcutRoutesTests(AioHTTPTestCase):
         q_data = await q_resp.json()
         self.assertFalse(q_data['queue']['running'])
 
-        # Literal false and string "false" must both be rejected with 409
         for bad_val in (False, 'false', '0', 1):
             deny_resp = await self.client.post(
                 '/api/colab/queue/start',

@@ -310,10 +310,34 @@ export function ColabQueueModal({
     const key = `unassign:${rt.endpoint}`;
     setBusyAction(key);
     try {
-      await apiRequest('/api/colab/runtimes/unassign', {
+      const res = await apiRequest<{
+        ok?: boolean;
+        released?: boolean;
+        gone?: boolean;
+        reason?: string;
+        error?: string;
+      }>('/api/colab/runtimes/unassign', {
         body: { account: rt.account, endpoint: rt.endpoint, reason: 'manual_panel' },
       });
-      onNotify(tx(`Released ${rt.accelerator}`, `已释放 ${rt.accelerator}`));
+      if (res?.released) {
+        onNotify(tx(`Released ${rt.accelerator}`, `已释放 ${rt.accelerator}`));
+      } else if (res?.gone) {
+        onNotify(
+          tx(
+            `${rt.accelerator} was already gone remotely; cleaned local lease`,
+            `${rt.accelerator} 远端已不存在，已清理本地租约`,
+          ),
+        );
+      } else {
+        const detail = res?.error || res?.reason || tx('remote release did not confirm', '远端未确认释放');
+        onNotify(
+          tx(
+            `Failed to release ${rt.accelerator}: ${detail} — GPU may still be billing!`,
+            `释放 ${rt.accelerator} 失败（${detail}）— 请立即检查是否仍在扣费！`,
+          ),
+          'error',
+        );
+      }
       await fetchRuntimes(true);
       await onRefreshAll();
     } catch (err) {
@@ -405,6 +429,7 @@ export function ColabQueueModal({
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="rounded bg-ok-soft px-1.5 py-0.5 font-semibold text-ok">
                       {queue.acquired_runtime.accelerator}
+                      {queue.acquired_runtime.vram_gb ? ` ${queue.acquired_runtime.vram_gb}G` : ''}
                     </span>
                     <span className="text-ink-2">
                       {queue.acquired_runtime.account_label || queue.acquired_runtime.account}

@@ -266,6 +266,7 @@ export interface ColabQueueAcquiredRuntime {
   account_label?: string;
   endpoint: string;
   accelerator: string;
+  gpu_name?: string;
   shape?: string;
   vram_gb?: number | null;
   vram_verified?: boolean;
