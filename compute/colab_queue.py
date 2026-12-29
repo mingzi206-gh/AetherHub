@@ -47,16 +47,16 @@ MIN_INTERVAL_SEC = 30
 MAX_INTERVAL_SEC = 600
 DEFAULT_INTERVAL_SEC = 45
 MIN_DURATION_MINUTES = 5
-MAX_DURATION_MINUTES = 120
-DEFAULT_DURATION_MINUTES = 30
+MAX_DURATION_MINUTES = 480
+DEFAULT_DURATION_MINUTES = 120
 
 DEFAULT_SLIDING_IDLE_MINUTES = 30.0
-DEFAULT_HARD_TTL_MINUTES = 120.0
+DEFAULT_HARD_TTL_MINUTES = 240.0
 DEFAULT_ASSIGN_TIMEOUT_SEC = 60.0
 DEFAULT_PROBE_TIMEOUT_SEC = 30.0
 ADOPT_CONFIRM_RETRIES = 3
 ADOPT_RETRY_DELAY_SEC = 1.0
-DEFAULT_MAX_ATTEMPTS_PER_ACCOUNT = 30
+DEFAULT_MAX_ATTEMPTS_PER_ACCOUNT = 0
 DEFAULT_INTRA_ACCOUNT_PACING_SEC = 3.0
 DEFAULT_JITTER_RATIO = 0.15
 RATE_LIMIT_BACKOFF_SCHEDULE: tuple[float, ...] = (300.0, 900.0)
@@ -448,7 +448,7 @@ class ColabAcquireQueue:
         self._adopt_retry_delay_sec = max(0.0, float(adopt_retry_delay_sec))
         self._pacing_sec = max(0.0, float(pacing_sec))
         self._jitter_ratio = max(0.0, min(0.5, float(jitter_ratio)))
-        self._max_attempts_per_account = max(1, int(max_attempts_per_account))
+        self._max_attempts_per_account = max(0, int(max_attempts_per_account))
         self._lock = threading.RLock()
         self._generation: int = 0
         self._active_cancel: threading.Event | None = None
@@ -1496,8 +1496,8 @@ class ColabAcquireQueue:
                     blocked_accounts_this_round.add(acc)
                     continue
 
-                # Per-account total assign budget cap for this queue session
-                if int(attempts_by_account.get(acc, 0)) >= self._max_attempts_per_account:
+                # Per-account total assign budget cap for this queue session (0 = unbounded, paced by interval/backoff/cooldown)
+                if self._max_attempts_per_account > 0 and int(attempts_by_account.get(acc, 0)) >= self._max_attempts_per_account:
                     disqualified_accounts.add(acc)
                     round_notes.append(f'{_account_label(acc)}: 已达防风控请求上限({self._max_attempts_per_account})')
                     continue

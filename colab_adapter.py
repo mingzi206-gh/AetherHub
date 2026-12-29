@@ -670,7 +670,10 @@ def main(control_file):
     rel_remote = remote.removeprefix('/content/').strip('/')
     last_status_sig = None
     consecutive_net_err = 0
-    for _ in range(420):
+    stall_timeout_sec = max(300.0, float(control.get('stall_timeout', 1800) or 1800))
+    hard_deadline = time.monotonic() + max(stall_timeout_sec * 4.0, 14400.0)
+    last_progress_at = time.monotonic()
+    while (time.monotonic() - last_progress_at) < stall_timeout_sec and time.monotonic() < hard_deadline:
         try:
             raw_status = _read_contents_text(client_session, proxy, f'{rel_remote}/status.json', timeout=20)
             raw_url = _read_contents_text(client_session, proxy, f'{rel_remote}/cf_url.txt', timeout=15)
@@ -707,7 +710,10 @@ def main(control_file):
         sig = (state['stage'], state['completed'], state['total'], state['fallback_note'])
         if state['stage'] and sig != last_status_sig:
             last_status_sig = sig
+            last_progress_at = time.monotonic()
             print('WORKBENCH_STATUS=' + json.dumps(state, ensure_ascii=False), flush=True)
+        elif isinstance(state.get('bytes_per_second'), (int, float)) and state['bytes_per_second'] > 0:
+            last_progress_at = time.monotonic()
         if state['url']:
             actual_ctx = state.get('actual_context')
             effective_ctx = actual_ctx if isinstance(actual_ctx, int) and actual_ctx >= 4096 else control['context']

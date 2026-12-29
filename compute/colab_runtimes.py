@@ -530,7 +530,15 @@ class ColabRuntimeRegistry:
             timeout = 30 if (exec_flag == '1' or probe_flag == '1') else 25
         else:
             raise ValueError(f'Unknown Colab helper mode: {mode}')
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=_FLAGS)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=timeout,
+            creationflags=_FLAGS,
+        )
         lines = [ln.strip() for ln in (proc.stdout or '').splitlines() if ln.strip()]
         if not lines:
             err = (proc.stderr or '').strip()[:240]
@@ -539,6 +547,18 @@ class ColabRuntimeRegistry:
             return json.loads(lines[-1])
         except ValueError as exc:
             raise Attention(f'Colab 运行时返回格式异常：{lines[-1][:180]}') from exc
+
+    def get_lease(self, endpoint: str) -> dict | None:
+        """Return a snapshot of a single lease by endpoint, or None if not leased."""
+        clean_ep = str(endpoint or '').strip()
+        if not clean_ep:
+            return None
+        now = float(self._clock())
+        with self._lock:
+            lease = self._leases.get(clean_ep)
+            if not lease:
+                return None
+            return self._format_lease(lease, now)
 
     def _managed_endpoint_map(self) -> tuple[dict[str, str], dict[str, str]]:
         ep_to_sid: dict[str, str] = {}
@@ -1072,8 +1092,63 @@ class ColabRuntimeRegistry:
             auto_unassign = bool(lease.get('auto_unassign', True))
             hard_ttl_at = float(lease.get('hard_ttl_at') or 0.0)
 
-            # Absolute dead-man's switch: hard TTL enforces teardown only when auto_unassign is enabled
+            # Absolute dead-man's switch: hard TTL enforces teardown only when auto_unassign is enabled.
+            # Never pull the plug mid-deployment or while live GPU/worker/kernel execution is confirmed active;
+            # truly idle or hung tasks (no active GPU/worker/kernel) are still safely reaped to protect CU balance.
             if auto_unassign and hard_ttl_at > 0 and now >= hard_ttl_at:
+                if ep in active_deploy_endpoints or acc in active_deploy_acc_set:
+                    self.touch_activity(ep, extend_hard_minutes=RESERVATION_AUTO_EXTEND_SEC / 60.0)
+                    with self._lock:
+                        self._record_alert_locked(
+                            'colab_hard_ttl_deferred',
+                            f'Colab {accel}（{ep}）已达硬上限但正在执行部署，已自动宽限 30 分钟；如需长期保留请点击锁卡。',
+                            account=acc,
+                            endpoint=ep,
+                            accelerator=accel,
+                            reason='active_deploy',
+                        )
+                    actions.append({'endpoint': ep, 'action': 'hard_ttl_deferred_deploy', 'active_reason': 'active_deploy'})
+                    continue
+                try:
+                    probe_ka = self._run_helper(
+                        'keepalive',
+                        {'account': acc, 'endpoint': ep, 'exec_kernel': False, 'probe_workload': True},
+                    )
+                    if isinstance(probe_ka, dict) and probe_ka.get('gone'):
+                        self._prune_dead_lease(ep, acc, accel)
+                        actions.append({'endpoint': ep, 'action': 'pruned_gone', **probe_ka})
+                        continue
+                    live_exec = bool(
+                        isinstance(probe_ka, dict)
+                        and (
+                            probe_ka.get('kernel_busy') is True
+                            or probe_ka.get('gpu_busy') is True
+                            or probe_ka.get('worker_busy') is True
+                            or probe_ka.get('workload_busy') is True
+                        )
+                    )
+                    if live_exec:
+                        wl_reason = 'kernel_busy' if probe_ka.get('kernel_busy') is True else 'gpu_or_worker_active'
+                        self._last_keepalive_ts[ep] = now
+                        self.touch_activity(ep, extend_hard_minutes=RESERVATION_AUTO_EXTEND_SEC / 60.0)
+                        with self._lock:
+                            self._record_alert_locked(
+                                'colab_hard_ttl_deferred',
+                                f'Colab {accel}（{ep}）已达硬上限但检测到实时算力负载（{wl_reason}），已自动宽限 30 分钟避免中断；如确认不用请手动释放。',
+                                account=acc,
+                                endpoint=ep,
+                                accelerator=accel,
+                                reason=wl_reason,
+                            )
+                        actions.append({
+                            'endpoint': ep,
+                            'action': 'hard_ttl_deferred_active',
+                            'active_reason': wl_reason,
+                            **probe_ka,
+                        })
+                        continue
+                except Exception:
+                    pass
                 actions.append(
                     self._safe_auto_unassign(
                         account=acc,

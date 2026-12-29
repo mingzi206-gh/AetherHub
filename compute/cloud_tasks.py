@@ -305,17 +305,27 @@ def _run_downloads(downloads, workdir, use_drive_cache):
     dl_states = []
     for raw in downloads:
         url = str(raw.get('url') or '').strip()
-        filename = str(raw.get('filename') or '').strip()
+        raw_url_name = Path(url.split('?', 1)[0]).name
+        url_name = raw_url_name if raw_url_name not in {'', '.', '..'} else 'download.bin'
+        explicit_name = str(raw.get('filename') or '').strip()
         dest_raw = str(raw.get('dest') or '').strip()
         if dest_raw:
+            ends_with_sep = dest_raw.endswith('/') or dest_raw.endswith('\\')
             dest_path = Path(dest_raw)
             if not dest_path.is_absolute():
                 dest_path = workdir / dest_path
-            if not filename:
-                filename = dest_path.name
+            is_dir_target = bool(
+                ends_with_sep
+                or dest_path.is_dir()
+                or (explicit_name and dest_path.name != explicit_name)
+            )
+            if is_dir_target:
+                filename = explicit_name or url_name
+                dest_path = dest_path / filename
+            else:
+                filename = explicit_name or dest_path.name or url_name
         else:
-            if not filename:
-                filename = Path(url.split('?', 1)[0]).name or 'download.bin'
+            filename = explicit_name or url_name
             dest_path = workdir / filename
         dl_states.append({
             'filename': filename,
@@ -581,7 +591,8 @@ if __name__ == '__main__':
 
 _COLAB_IO_SNIPPET = r"""
 import base64, json, sys
-replica_root, wb_root, op, account, endpoint, req_b64 = sys.argv[1:7]
+replica_root, wb_root, op, account, endpoint = sys.argv[1:6]
+req_b64 = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] != '-' else sys.stdin.read().strip()
 req = json.loads(base64.b64decode(req_b64.encode('ascii')).decode('utf8'))
 sys.path.insert(0, wb_root)
 from compute.colab_runtime import resolve_colab_helpers
@@ -1115,10 +1126,13 @@ class CloudTaskManager:
                 [
                     str(venv_py), '-B', '-X', 'utf8', '-c', _COLAB_IO_SNIPPET,
                     str(replica_root), str(ROOT.resolve()),
-                    op, account, endpoint, req_b64,
+                    op, account, endpoint, '-',
                 ],
+                input=req_b64,
                 capture_output=True,
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 timeout=op_timeout,
                 creationflags=_FLAGS,
             )

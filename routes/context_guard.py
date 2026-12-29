@@ -60,8 +60,11 @@ def normalize_gateway_settings(raw: dict | None) -> dict:
     raw_qtimeout = raw.get('radeon_queue_timeout_sec')
     if isinstance(raw_qtimeout, (int, float)) and not isinstance(raw_qtimeout, bool):
         fval = float(raw_qtimeout)
-        if math.isfinite(fval) and fval > 0:
-            out['radeon_queue_timeout_sec'] = int(round(max(60.0, min(fval, 86400.0))))
+        if math.isfinite(fval):
+            if fval <= 0:
+                out['radeon_queue_timeout_sec'] = 0
+            else:
+                out['radeon_queue_timeout_sec'] = int(round(max(60.0, min(fval, 86400.0))))
     return out
 
 

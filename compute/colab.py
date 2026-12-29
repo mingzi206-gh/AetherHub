@@ -237,6 +237,8 @@ def start_colab_oauth(
             input=json.dumps(start_req),
             capture_output=True,
             text=True,
+            encoding='utf-8',
+            errors='replace',
             timeout=20,
             creationflags=_FLAGS,
         )
@@ -297,6 +299,8 @@ def complete_colab_oauth(config, flow_id: str, auth_code: str, *, root=ROOT) -> 
             input=json.dumps(req_payload),
             capture_output=True,
             text=True,
+            encoding='utf-8',
+            errors='replace',
             timeout=30,
             creationflags=_FLAGS,
         )
@@ -325,6 +329,8 @@ def delete_colab_account(config, account_file: str, *, root=ROOT) -> dict:
         [venv_py, '-B', '-X', 'utf8', '-c', _DELETE_ACCOUNT_SNIPPET, str(replica_root), str(Path(root).resolve()), clean],
         capture_output=True,
         text=True,
+        encoding='utf-8',
+        errors='replace',
         timeout=15,
         creationflags=_FLAGS,
     )
@@ -369,6 +375,64 @@ if mode == 'unassign':
     if not found_in_assignments and (endpoint or runtime_id):
         print(json.dumps({'ok': True, 'released': True, 'gone': True, 'reason': 'already_gone', 'endpoint': target_ep}))
         raise SystemExit(0)
+    # Workload-aware guard: never blindly tear down a runtime with an active kernel, GPU compute app,
+    # ComfyUI/vLLM/download worker, or recent terminal activity.
+    if target_proxy and getattr(target_proxy, 'url', None):
+        p_url = target_proxy.url.rstrip('/')
+        p_tok = target_proxy.token
+        hdrs = {'X-Colab-Runtime-Proxy-Token': p_tok}
+        params = {'colab-runtime-proxy-token': p_tok}
+        active_reason = ''
+        try:
+            kr = sess.get(p_url + '/api/kernels', params=params, headers=hdrs, timeout=8)
+            if kr.ok:
+                for k in (kr.json() or []):
+                    if isinstance(k, dict) and str(k.get('execution_state') or '').lower() == 'busy':
+                        active_reason = 'kernel_busy'
+                        break
+        except Exception:
+            pass
+        if not active_reason and callable(execute_script):
+            try:
+                wl_code = (
+                    "import json, pathlib, subprocess\n"
+                    "gpu_busy = False\n"
+                    "worker_busy = False\n"
+                    "try:\n"
+                    "  g = subprocess.check_output(['nvidia-smi','--query-compute-apps=pid,process_name,used_memory','--format=csv,noheader'], text=True, timeout=5)\n"
+                    "  gpu_busy = any(ln.strip() for ln in g.splitlines())\n"
+                    "except Exception:\n"
+                    "  pass\n"
+                    "try:\n"
+                    "  hints = ('comfyui', 'main.py', 'aria2c', 'wget', 'curl', 'huggingface-cli', 'hf_transfer', 'setup_worker.py', 'runner.py', 'vllm')\n"
+                    "  for p in pathlib.Path('/proc').iterdir():\n"
+                    "    if not p.name.isdigit(): continue\n"
+                    "    try: raw = (p / 'cmdline').read_bytes().decode('utf-8', 'ignore').lower()\n"
+                    "    except Exception: continue\n"
+                    "    if any(h in raw for h in hints):\n"
+                    "      worker_busy = True; break\n"
+                    "except Exception:\n"
+                    "  pass\n"
+                    "print('WL_CHECK=' + json.dumps({'gpu_busy': gpu_busy, 'worker_busy': worker_busy}))\n"
+                )
+                wl_out = execute_script(sess, p_url, p_tok, wl_code, timeout=12, filename='<aetherhub-ka-wl>')
+                for ln in reversed((wl_out or '').splitlines()):
+                    if ln.strip().startswith('WL_CHECK='):
+                        wdata = json.loads(ln.strip()[len('WL_CHECK='):])
+                        if wdata.get('gpu_busy') or wdata.get('worker_busy'):
+                            active_reason = 'gpu_or_worker_active'
+                        break
+            except Exception:
+                pass
+        if active_reason:
+            print(json.dumps({
+                'ok': True,
+                'released': False,
+                'deferred': True,
+                'reason': active_reason,
+                'endpoint': target_ep,
+            }))
+            raise SystemExit(0)
     try:
         cli.unassign(target_ep)
         print(json.dumps({'ok': True, 'released': True, 'endpoint': target_ep}))
@@ -497,9 +561,12 @@ def ping_paid_colab_keepalive(
     metrics_snapshot=None,
     health_services=None,
     delivery=None,
+    colab_registry=None,
+    active_deploy_endpoints=frozenset(),
+    active_deploy_accounts=frozenset(),
     root=ROOT,
 ):
-    """Dual-layer keep-alive, 530 tunnel URL recovery, and idle/CCU safety-valve release for Colab runtimes."""
+    """Dual-layer keep-alive, 530 tunnel URL recovery, and workload/lock-aware idle/CCU safety-valve release."""
     if not isinstance(services, dict) or not services:
         return []
     opts = colab_settings(config)
@@ -509,6 +576,18 @@ def ping_paid_colab_keepalive(
     now_wall = time.time()
     metrics_map = (metrics_snapshot or {}).get('services') if isinstance(metrics_snapshot, dict) else {}
     health_map = health_services if isinstance(health_services, dict) else {}
+    deploy_ep_set = {str(e).strip() for e in (active_deploy_endpoints or ()) if str(e).strip()}
+    deploy_acc_set: set[str] = set()
+    for a in (active_deploy_accounts or ()):
+        raw_a = str(a or '').strip()
+        if not raw_a:
+            continue
+        deploy_acc_set.add(raw_a)
+        try:
+            acc_file, _ = normalize_colab_account(raw_a)
+            deploy_acc_set.add(acc_file)
+        except Exception:
+            pass
 
     targets = []
     for sid, svc in list(services.items()):
@@ -517,12 +596,43 @@ def ping_paid_colab_keepalive(
         if svc.get('machine') not in {'colab-a100', 'colab-t4'}:
             continue
         is_paid = svc.get('machine') == 'colab-a100'
+        account, endpoint, runtime_id, remote_root = _resolve_colab_service_meta(config, svc)
+        svc_kind = str(svc.get('kind') or '').strip().lower()
         m_info = metrics_map.get(sid) if isinstance(metrics_map, dict) else None
         inflight = int((m_info or {}).get('inflight') or 0)
         last_used = (m_info or {}).get('last_used_at')
         started_at = svc.get('started_at') or now_wall
         idle_base = float(last_used) if isinstance(last_used, (int, float)) and last_used > 0 else float(started_at)
+
+        lease_locked = False
+        if colab_registry is not None and endpoint:
+            lease_info = None
+            if hasattr(colab_registry, 'get_lease'):
+                try:
+                    lease_info = colab_registry.get_lease(endpoint)
+                except Exception:
+                    lease_info = None
+            elif hasattr(colab_registry, 'leases_snapshot'):
+                try:
+                    for item in colab_registry.leases_snapshot():
+                        if isinstance(item, dict) and item.get('endpoint') == endpoint:
+                            lease_info = item
+                            break
+                except Exception:
+                    lease_info = None
+            if isinstance(lease_info, dict):
+                if lease_info.get('auto_unassign') is False:
+                    lease_locked = True
+                lease_act = lease_info.get('last_activity_at')
+                if isinstance(lease_act, (int, float)) and lease_act > idle_base:
+                    idle_base = float(lease_act)
+
         idle_sec = max(0.0, now_wall - idle_base)
+        is_non_v1_app = svc_kind in {'image', 'webapp'}
+        is_deploying = bool(
+            (endpoint and endpoint in deploy_ep_set)
+            or (account and account in deploy_acc_set)
+        )
 
         h_info = health_map.get(sid) if isinstance(health_map, dict) else None
         needs_tunnel_heal = bool(
@@ -536,6 +646,9 @@ def ping_paid_colab_keepalive(
         )
         should_idle_release = bool(
             is_paid
+            and not lease_locked
+            and not is_non_v1_app
+            and not is_deploying
             and opts['idle_release_sec'] > 0
             and inflight == 0
             and idle_sec >= opts['idle_release_sec']
@@ -592,6 +705,8 @@ def ping_paid_colab_keepalive(
                 ],
                 capture_output=True,
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 timeout=38,
                 creationflags=_FLAGS,
             )

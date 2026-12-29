@@ -176,8 +176,12 @@ def poll_detached_worker(
     max_consecutive_errors=0,
 ):
     """Poll remote status.json until ready/failed, detecting worker crash or progress stall."""
-    deadline = time.monotonic() + timeout
-    last_change = time.monotonic()
+    now_start = time.monotonic()
+    timeout_f = max(0.1, float(timeout))
+    extend_window = max(float(stall_timeout), timeout_f) if (stall_timeout and stall_timeout > 0) else timeout_f
+    deadline = now_start + timeout_f
+    hard_deadline = now_start + (max(timeout_f * 4.0, 14400.0) if timeout_f >= 600.0 else timeout_f * 4.0)
+    last_change = now_start
     last_state_key = None
     previous_msg = None
     polls_without_change = 0
@@ -213,6 +217,8 @@ def poll_detached_worker(
             last_state_key = state_key
             last_change = time.monotonic()
             polls_without_change = 0
+            # Progress-aware extension: never kill an actively downloading/building worker at an arbitrary wall clock.
+            deadline = min(hard_deadline, max(deadline, last_change + extend_window))
         else:
             polls_without_change += 1
 
@@ -271,8 +277,9 @@ def poll_detached_worker(
                 hint = f' 日志末尾：{tail.splitlines()[-1]}' if tail else ''
                 raise Attention(f'{error_prefix}：云端后台进程已意外退出（PID {probe.get("pid")}）。{hint}')
             elif stage in LONG_COMPUTE_STAGES:
-                # Worker confirmed alive during a heavy compile/build phase; refresh stall timer.
+                # Worker confirmed alive during a heavy compile/build phase; refresh stall & outer timers.
                 last_change = time.monotonic()
+                deadline = min(hard_deadline, max(deadline, last_change + extend_window))
 
         effective_stall = max(stall_timeout, 2100) if (stall_timeout > 0 and stage in LONG_COMPUTE_STAGES) else stall_timeout
         if effective_stall > 0 and (time.monotonic() - last_change) >= effective_stall:

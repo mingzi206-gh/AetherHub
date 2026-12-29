@@ -593,7 +593,10 @@ def prepare_kaggle(
             atomic_json(target, value)
     else:
         emit('复用工作台任务，当前状态：' + status + '。')
-    deadline = time.monotonic() + 1800
+    stall_timeout = 1800.0
+    now_start = time.monotonic()
+    deadline = now_start + stall_timeout
+    hard_deadline = now_start + 10800.0
     running_since = None
     last_heartbeat = 0.0
     previous = None
@@ -626,6 +629,7 @@ def prepare_kaggle(
         if status != previous:
             emit('Kaggle：' + status + '；排队不等于模型就绪。')
             previous = status
+            deadline = min(hard_deadline, time.monotonic() + stall_timeout)
             if status == 'RUNNING':
                 running_since = time.monotonic()
                 last_heartbeat = running_since
@@ -663,6 +667,7 @@ def prepare_kaggle(
                             stripped = line.strip()
                             if stripped and (not recent_log_lines or recent_log_lines[-1] != stripped):
                                 recent_log_lines.append(stripped[:180])
+                                deadline = min(hard_deadline, time.monotonic() + stall_timeout)
                                 if len(recent_log_lines) > 12:
                                     recent_log_lines.pop(0)
                             for tag_prefix in log_tags:

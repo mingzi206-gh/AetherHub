@@ -762,9 +762,15 @@ TOOL_DEFINITIONS = [
                     'items': {
                         'type': 'object',
                         'properties': {
-                            'url': {'type': 'string'},
-                            'filename': {'type': 'string'},
-                            'dest': {'type': 'string'},
+                            'url': {'type': 'string', 'description': 'Direct http/https download URL.'},
+                            'filename': {
+                                'type': 'string',
+                                'description': 'Target filename. Combined with dest when dest is a directory (or used under workdir if dest is omitted).',
+                            },
+                            'dest': {
+                                'type': 'string',
+                                'description': 'Target directory OR full file path. If dest ends with "/", is an existing directory, or a distinct filename is provided, saves to <dest>/<filename>.',
+                            },
                         },
                         'required': ['url'],
                     },

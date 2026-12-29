@@ -732,7 +732,11 @@ def _spawn_llama_server(
             'alias': alias,
             'context': plan_ctx,
         })
-        deadline = time.monotonic() + 180
+        stall_timeout = 180.0
+        now_start = time.monotonic()
+        deadline = now_start + stall_timeout
+        hard_deadline = now_start + 900.0
+        last_log_size = log_path.stat().st_size if log_path.exists() else 0
         exited_oom = False
         with session() as client:
             while time.monotonic() < deadline:
@@ -751,6 +755,13 @@ def _spawn_llama_server(
                         exited_oom = True
                         break
                     raise Attention(f'本机 llama-server 启动退出（退出码 {child.returncode}），请查看 {log_path.name}。')
+                try:
+                    cur_log_size = log_path.stat().st_size if log_path.exists() else last_log_size
+                    if cur_log_size > last_log_size:
+                        last_log_size = cur_log_size
+                        deadline = min(hard_deadline, time.monotonic() + stall_timeout)
+                except OSError:
+                    pass
                 try:
                     r = client.get(f'http://127.0.0.1:{port}/health', timeout=2)
                     if r.status_code == 200 and r.json().get('status') == 'ok':

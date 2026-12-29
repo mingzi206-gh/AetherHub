@@ -181,18 +181,25 @@ def stream_remote_file(
         except Exception:
             pass
 
-    def _on_timeout():
-        timed_out.set()
-        try:
-            proc.kill()
-        except OSError:
-            pass
+    stall_timeout_sec = max(1.0, float(timeout or 600))
+    last_progress_mono = time.monotonic()
+    transfer_done = threading.Event()
+
+    def _stall_watchdog():
+        poll_step = min(1.0, max(0.05, stall_timeout_sec / 4.0))
+        while not transfer_done.wait(poll_step):
+            if (time.monotonic() - last_progress_mono) >= stall_timeout_sec:
+                timed_out.set()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                return
 
     stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
     stderr_thread.start()
-    timer = threading.Timer(max(1.0, float(timeout or 600)), _on_timeout)
-    timer.daemon = True
-    timer.start()
+    watchdog_thread = threading.Thread(target=_stall_watchdog, daemon=True)
+    watchdog_thread.start()
 
     written = 0
     try:
@@ -208,12 +215,13 @@ def stream_remote_file(
                 chunk = proc.stdout.read(read_size)
                 if not chunk:
                     break
+                last_progress_mono = time.monotonic()
                 out_fh.write(chunk)
                 written += len(chunk)
         rc = proc.wait(timeout=15)
         stderr_thread.join(timeout=5)
         if timed_out.is_set():
-            raise Attention(f"SSH 产物拉取超时（>{timeout}s）：{remote_path_str}")
+            raise Attention(f"SSH 产物拉取无进展超时（>{timeout}s）：{remote_path_str}")
         if rc != 0:
             err_text = stderr_buf.decode("utf8", errors="replace").strip()
             if rc == 255:
@@ -241,7 +249,8 @@ def stream_remote_file(
             pass
         raise
     finally:
-        timer.cancel()
+        transfer_done.set()
+        watchdog_thread.join(timeout=1.5)
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
                 try:

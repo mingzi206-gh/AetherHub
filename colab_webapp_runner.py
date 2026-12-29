@@ -245,16 +245,25 @@ else:
     )
     execute_script(sess, proxy.url, proxy.token, launch_code, 'launch_h3_comfy.py', timeout=90)
 
-    # Poll status.json via Contents API
+    # Poll status.json via Contents API (progress-aware stall timeout instead of blind wall-clock)
     last_msg = None
-    deadline = time.monotonic() + int(control.get('timeout', 2400))
-    while time.monotonic() < deadline:
+    last_sig = None
+    stall_timeout = max(300.0, float(control.get('timeout', 2400) or 2400))
+    hard_deadline = time.monotonic() + max(stall_timeout * 3.0, 14400.0)
+    last_progress = time.monotonic()
+    while (time.monotonic() - last_progress) < stall_timeout and time.monotonic() < hard_deadline:
         st = _read_remote_json(sess, chosen, f'{remote_rel}/status.json')
         stage = st.get('stage')
         detail = st.get('detail') or ''
         bps = st.get('bytes_per_second')
         speed_txt = f' · {bps / (1024*1024):.1f} MB/s' if isinstance(bps, int) and bps > 0 else ''
         msg = f'[{stage}] {detail}{speed_txt}'
+        sig = (stage, detail, st.get('completed'), st.get('completed_bytes'), st.get('updated_at'))
+        if sig != last_sig and stage:
+            last_sig = sig
+            last_progress = time.monotonic()
+        elif isinstance(bps, (int, float)) and bps > 0:
+            last_progress = time.monotonic()
         if msg != last_msg and stage:
             print('PROGRESS:', msg, flush=True)
             last_msg = msg

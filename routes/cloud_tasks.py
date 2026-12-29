@@ -133,7 +133,7 @@ def register(app, ctx):
         min_vram_gb = max(0, _parse_num('min_vram_gb', 16, int))
         min_ram_gb = max(0, _parse_num('min_ram_gb', 0, int))
         sliding_idle_minutes = max(0.0, _parse_num('sliding_idle_minutes', 20.0, float))
-        hard_ttl_minutes = max(0.0, _parse_num('hard_ttl_minutes', 120.0, float))
+        hard_ttl_minutes = max(0.0, _parse_num('hard_ttl_minutes', 240.0, float))
 
         platforms = {}
         if ctx.compute is not None and isinstance(getattr(ctx.compute, 'platforms', None), dict):

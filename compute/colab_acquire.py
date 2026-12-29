@@ -295,7 +295,7 @@ def acquire_compute(
     exclude_accelerators: list[str] | tuple[str, ...] | None = None,
     ladder: list[str] | tuple[str, ...] | None = None,
     sliding_idle_minutes: float = 20,
-    hard_ttl_minutes: float = 120,
+    hard_ttl_minutes: float = 240,
     owner_project: str = '',
     account: str = '',
     cdp_url: str = '',
@@ -317,7 +317,7 @@ def acquire_compute(
     req_vram = max(0.0, _safe_float(min_vram_gb, 16.0))
     req_ram = max(0.0, _safe_float(min_ram_gb, 0.0))
     sliding_min = max(0.0, min(_safe_float(sliding_idle_minutes, 20.0), 720.0))
-    hard_ttl_min = max(0.0, min(_safe_float(hard_ttl_minutes, 120.0), 720.0))
+    hard_ttl_min = max(0.0, min(_safe_float(hard_ttl_minutes, 240.0), 720.0))
     clean_project = str(owner_project or '').strip()[:80]
     req_account_id = _normalize_account_id(account)
     excluded_norm = {item.upper() for item in _normalize_str_list(exclude_accelerators)}

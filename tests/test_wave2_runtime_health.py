@@ -1048,9 +1048,9 @@ class RadeonQueueTimeoutAndHeartbeatTests(unittest.TestCase):
             'radeon_queue_timeout_sec',
             context_guard.normalize_gateway_settings({'radeon_queue_timeout_sec': True}),
         )
-        self.assertNotIn(
-            'radeon_queue_timeout_sec',
-            context_guard.normalize_gateway_settings({'radeon_queue_timeout_sec': 0}),
+        self.assertEqual(
+            context_guard.normalize_gateway_settings({'radeon_queue_timeout_sec': 0})['radeon_queue_timeout_sec'],
+            0,
         )
         delivery_gw, manager_gw = self._make_fake_delivery_and_manager(job_id='job-rad-gw')
         delivery_gw.data['gateway_settings'] = context_guard.normalize_gateway_settings({'radeon_queue_timeout_sec': 720})

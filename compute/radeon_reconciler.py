@@ -32,7 +32,7 @@ _POST_ALLOCATION_STAGE_HINTS = (
 
 DEFAULT_RECONCILE_INTERVAL_SEC = 60.0
 DEFAULT_KEEPALIVE_INTERVAL_SEC = 240.0
-DEFAULT_QUEUE_TIMEOUT_SEC = 1800.0
+DEFAULT_QUEUE_TIMEOUT_SEC = 0.0
 DEFAULT_QUEUE_HEARTBEAT_SEC = 60.0
 DEFAULT_QUEUE_PROBE_INTERVAL_SEC = 30.0
 MAX_NET_BACKOFF_SEC = 300.0
@@ -273,11 +273,10 @@ class RadeonReconciler:
                 num = float(raw)
             except (TypeError, ValueError):
                 continue
-            if num < 0:
+            if num <= 0:
                 return None
-            if num > 0:
-                return num
-        return DEFAULT_QUEUE_TIMEOUT_SEC
+            return num
+        return DEFAULT_QUEUE_TIMEOUT_SEC if DEFAULT_QUEUE_TIMEOUT_SEC > 0 else None
 
     def _resolve_queue_heartbeat_sec(self) -> float:
         if self._explicit_queue_heartbeat_sec is not None:
@@ -590,10 +589,13 @@ class RadeonReconciler:
                         'title': item['title'],
                         'queued_at_wall': round(now_wall, 2),
                         '_queued_at_mono': now_mono,
+                        '_last_progress_mono': now_mono,
                         '_last_heartbeat_mono': None,
                         '_last_probe_mono': None,
                         'poll_count': 0,
                         'heartbeat_count': 0,
+                        'progress_advances': 0,
+                        'best_queue_position': None,
                         'status': 'waiting',
                         'pool_status': 'waiting',
                         'pool_status_label': '等待空位',
@@ -610,15 +612,17 @@ class RadeonReconciler:
 
                 st['poll_count'] = int(st['poll_count']) + 1
                 elapsed_sec = max(0.0, now_mono - float(st['_queued_at_mono']))
+                stall_sec = max(0.0, now_mono - float(st.get('_last_progress_mono', st['_queued_at_mono'])))
                 st['elapsed_sec'] = round(elapsed_sec, 1)
+                st['stall_sec'] = round(stall_sec, 1)
                 st['timeout_sec'] = round(timeout_sec, 1) if timeout_sec is not None else None
                 st['remaining_sec'] = (
-                    round(max(0.0, timeout_sec - elapsed_sec), 1)
+                    round(max(0.0, timeout_sec - stall_sec), 1)
                     if timeout_sec is not None
                     else None
                 )
                 last_probe = st.get('_last_probe_mono')
-                will_timeout = timeout_sec is not None and elapsed_sec >= timeout_sec
+                will_timeout = timeout_sec is not None and stall_sec >= timeout_sec
                 will_heartbeat = (
                     st.get('_last_heartbeat_mono') is None
                     or (now_mono - float(st['_last_heartbeat_mono'])) >= heartbeat_sec
@@ -640,6 +644,8 @@ class RadeonReconciler:
                         }
                 cap = self._extract_pool_capacity(rcc_probe_cache)
                 with self.lock:
+                    prev_pool_status = str(st.get('pool_status') or '')
+                    prev_best = st.get('best_queue_position')
                     st['_last_probe_mono'] = now_mono
                     st['pool_status'] = cap['pool_status']
                     st['pool_status_label'] = cap['pool_status_label']
@@ -650,6 +656,28 @@ class RadeonReconciler:
                     st['phase'] = cap['phase']
                     st['_remote_instance_status'] = cap['remote_instance_status']
                     st['gpu_allocated'] = cap['gpu_allocated']
+                    # Progress-aware reset: advancing queue position or entering official queue resets stall clock.
+                    qpos_now = cap.get('queue_position')
+                    progressed = False
+                    if isinstance(qpos_now, int) and qpos_now >= 1:
+                        if prev_best is None:
+                            st['best_queue_position'] = qpos_now
+                        elif qpos_now < int(prev_best):
+                            st['best_queue_position'] = qpos_now
+                            progressed = True
+                    if prev_pool_status == 'pool_full' and cap['pool_status'] in {'queued', 'allocating', 'starting'}:
+                        progressed = True
+                    if progressed:
+                        st['_last_progress_mono'] = now_mono
+                        st['progress_advances'] = int(st.get('progress_advances') or 0) + 1
+                    stall_sec = max(0.0, now_mono - float(st.get('_last_progress_mono', st['_queued_at_mono'])))
+                    st['stall_sec'] = round(stall_sec, 1)
+                    st['remaining_sec'] = (
+                        round(max(0.0, timeout_sec - stall_sec), 1)
+                        if timeout_sec is not None
+                        else None
+                    )
+                    will_timeout = timeout_sec is not None and stall_sec >= timeout_sec
             else:
                 with self.lock:
                     cap = {
@@ -739,7 +767,7 @@ class RadeonReconciler:
 
             if will_heartbeat:
                 rem_part = (
-                    f"，剩余超时 {self._format_duration_zh(max(0.0, timeout_sec - elapsed_sec))}"
+                    f"，无进展剩余超时 {self._format_duration_zh(max(0.0, timeout_sec - stall_sec))}"
                     if timeout_sec is not None
                     else ''
                 )

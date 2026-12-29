@@ -140,7 +140,7 @@ def _sanitize_command_line(line):
     return text[:240]
 
 
-def command(arguments, emit, cancel, timeout=300):
+def command(arguments, emit, cancel, timeout=300, *, reset_on_progress=True):
     path = ROOT / 'logs' / ('command-' + str(time.time_ns()) + '.log')
     path.parent.mkdir(exist_ok=True)
     with path.open('w', encoding='utf8') as log:
@@ -151,14 +151,17 @@ def command(arguments, emit, cancel, timeout=300):
             stdin=subprocess.DEVNULL,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
-    deadline = time.monotonic() + timeout
+    now_start = time.monotonic()
+    inactivity_timeout = max(1.0, float(timeout))
+    deadline = now_start + inactivity_timeout
+    hard_deadline = now_start + (max(inactivity_timeout * 4.0, 14400.0) if inactivity_timeout >= 300.0 else inactivity_timeout * 4.0)
     read_offset = 0
     tail_lines = []
     last_emitted = None
     skip_noisy_tb = False
 
     def _flush_log():
-        nonlocal read_offset, last_emitted, skip_noisy_tb
+        nonlocal read_offset, last_emitted, skip_noisy_tb, deadline
         try:
             with path.open('rb') as reader:
                 reader.seek(read_offset)
@@ -173,6 +176,7 @@ def command(arguments, emit, cancel, timeout=300):
                 read_offset += len(chunk)
         except OSError:
             return
+        saw_progress = False
         for raw in chunk.decode('utf8', errors='replace').splitlines():
             stripped = raw.strip()
             if not stripped:
@@ -199,8 +203,10 @@ def command(arguments, emit, cancel, timeout=300):
                 if update is not None and update.message and update.message != last_emitted:
                     emit(update)
                     last_emitted = update.message
+                    saw_progress = True
                 continue
             if stripped == 'WORKBENCH_SETUP_SUBMITTED':
+                saw_progress = True
                 continue
             clean = _sanitize_command_line(stripped)
             if not clean:
@@ -211,6 +217,9 @@ def command(arguments, emit, cancel, timeout=300):
             if clean != last_emitted:
                 emit(clean)
                 last_emitted = clean
+                saw_progress = True
+        if reset_on_progress and saw_progress:
+            deadline = min(hard_deadline, time.monotonic() + inactivity_timeout)
 
     while process.poll() is None:
         _flush_log()
@@ -229,7 +238,10 @@ def command(arguments, emit, cancel, timeout=300):
 
 
 def poll(gateway, checks, emit, cancel, timeout=2400):
-    deadline = time.monotonic() + timeout
+    now_start = time.monotonic()
+    stall_timeout = max(0.1, float(timeout))
+    deadline = now_start + stall_timeout
+    hard_deadline = now_start + (max(stall_timeout * 4.0, 14400.0) if stall_timeout >= 300.0 else stall_timeout * 4.0)
     previous = None
     while time.monotonic() < deadline:
         if cancel.is_set():
@@ -243,6 +255,7 @@ def poll(gateway, checks, emit, cancel, timeout=2400):
         if summary != previous:
             emit(summary)
             previous = summary
+            deadline = min(hard_deadline, time.monotonic() + stall_timeout)
         if any(s.get('phase', s.get('stage')) == 'failed' for s in state.values()):
             details = '；'.join(
                 name + '：' + str(s.get('error', '检查云端日志'))
