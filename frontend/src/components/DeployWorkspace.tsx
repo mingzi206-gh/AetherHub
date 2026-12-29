@@ -227,12 +227,27 @@ export function DeployWorkspace({
             : tx('48G long context', '48G 长上下文');
       const pstate = String(snap?.pool_status?.state || '').toLowerCase();
       const fit = typeof snap?.pool_status?.fit_count === 'number' ? snap.pool_status.fit_count : null;
+      const qpos = typeof snap?.pool_status?.queue_position === 'number' ? snap.pool_status.queue_position : null;
+      const qsize = typeof snap?.pool_status?.queue_size === 'number' ? snap.pool_status.queue_size : null;
+      const estWait = typeof snap?.pool_status?.estimated_wait_minutes === 'number' ? Math.round(snap.pool_status.estimated_wait_minutes) : null;
       if (snap?.runtime === 'running') {
         return { text: tx(`${creditPart} · running`, `${creditPart} · 实例运行中`), tone: 'ok' };
       }
+      if (qpos !== null) {
+        return {
+          text: tx(
+            `${creditPart} · queue #${qpos}${qsize ? `/${qsize}` : ''}${estWait ? ` (~${estWait}m)` : ''}`,
+            `${creditPart} · 排队 #${qpos}${qsize ? `/${qsize}` : ''}${estWait ? `（约 ${estWait} 分）` : ''}`,
+          ),
+          tone: 'warn',
+        };
+      }
       if (pstate === 'full') {
         return {
-          text: tx(`${creditPart} · pool full (auto-queues)`, `${creditPart} · 池已满（部署后自动持续排队）`),
+          text: tx(
+            `${creditPart} · pool full${estWait ? ` (~${estWait}m)` : ' (auto-queues)'}`,
+            `${creditPart} · 池已满${estWait ? `（预计约 ${estWait} 分）` : '（部署后自动排队）'}`,
+          ),
           tone: 'warn',
         };
       }
@@ -500,8 +515,15 @@ export function DeployWorkspace({
       const isManualBootPlatform = p.id === 'modelscope-nvidia' || p.id === 'modelscope-amd';
       const needsManualStart = isManualBootPlatform && loggedIn && !running && !isStarting;
       const radeonPoolState = p.id === 'radeon' ? String(snap?.pool_status?.state || '').toLowerCase() : '';
-      const radeonPoolFull = p.id === 'radeon' && loggedIn && !running && !isStarting && radeonPoolState === 'full';
-      const radeonPoolTight = p.id === 'radeon' && loggedIn && !running && !isStarting && radeonPoolState === 'tight';
+      const radeonQPos = p.id === 'radeon' && typeof snap?.pool_status?.queue_position === 'number' ? snap.pool_status.queue_position : null;
+      const radeonEstWait = p.id === 'radeon' && typeof snap?.pool_status?.estimated_wait_minutes === 'number' ? Math.round(snap.pool_status.estimated_wait_minutes) : null;
+      const radeonPoolFull =
+        p.id === 'radeon' &&
+        loggedIn &&
+        !running &&
+        !isStarting &&
+        (radeonPoolState === 'full' || radeonQPos !== null || String(snap?.pool_status?.phase || '').toLowerCase() === 'waiting_for_gpu');
+      const radeonPoolTight = p.id === 'radeon' && loggedIn && !running && !isStarting && !radeonPoolFull && radeonPoolState === 'tight';
       const rawEval = evalVram(effectiveVram);
       const hybridAllowed =
         !rawEval.fits &&
@@ -517,7 +539,9 @@ export function DeployWorkspace({
         : isStarting
           ? tx('Starting', '开机中')
           : radeonPoolFull
-            ? tx('Full · Queues', '池已满·可排队')
+            ? radeonEstWait
+              ? tx(`Full · ~${radeonEstWait}m`, `池满 · 约${radeonEstWait}分`)
+              : tx('Full · Queues', '池已满·需排队')
             : radeonPoolTight
               ? tx('Tight · Auto', '余量紧·自动开')
               : p.id === 'radeon' && loggedIn
@@ -569,7 +593,8 @@ export function DeployWorkspace({
               : undefined;
       const efficiencyBonus = fits ? Math.max(0, 12 - Math.floor(effectiveVram / 24)) : 0;
       const kagglePenalty = p.id === 'kaggle' ? -4 : 0;
-      const radeonPoolPenalty = radeonPoolFull ? -14 : radeonPoolTight ? -4 : 0;
+      const radeonDeepQueue = radeonQPos !== null && radeonQPos >= 15;
+      const radeonPoolPenalty = radeonDeepQueue ? -38 : radeonPoolFull ? -26 : radeonPoolTight ? -4 : 0;
       const score =
         (fits ? (tight ? 45 : 70) : 10) +
         (running ? 25 : loggedIn ? 18 : 0) +
@@ -1790,6 +1815,56 @@ export function DeployWorkspace({
               onOpenCompute={onOpenCompute}
               updateRow={updateRow}
             />
+
+            {(() => {
+              const radeonSnap = platforms['radeon'];
+              const rPs = radeonSnap?.pool_status;
+              const rCongested = Boolean(
+                row.machine === 'radeon' &&
+                  !row.raceEnabled &&
+                  radeonSnap?.login === 'ready' &&
+                  radeonSnap?.runtime !== 'running' &&
+                  (String(rPs?.state || '').toLowerCase() === 'full' || typeof rPs?.queue_position === 'number'),
+              );
+              const canRaceNow =
+                rows.length === 1 && !spec.isImage && !spec.isWebApp && !spec.isOllama && row.sourceMode !== 'local';
+              const altFit = rankedTargets.filter((t) => t.id !== 'radeon' && t.loggedIn && t.fitsVram);
+              if (!rCongested || !canRaceNow || altFit.length === 0) return null;
+              const waitMin = typeof rPs?.estimated_wait_minutes === 'number' ? Math.round(rPs.estimated_wait_minutes) : null;
+              const suggestedRaceIds = [altFit[0].id, 'radeon', ...(altFit[1] ? [altFit[1].id] : [])];
+              return (
+                <div className="flex items-center justify-between gap-2.5 rounded-lg border border-warn-line bg-warn-soft/55 px-3 py-2 text-[13px] text-warn">
+                  <div className="min-w-0 leading-snug">
+                    <div className="font-medium">
+                      {waitMin
+                        ? tx(
+                            `Radeon pool is full (~${waitMin} min wait). Race idle GPUs instead?`,
+                            `Radeon 当前满员排队（预计约 ${waitMin} 分钟），推荐开启多卡竞速`,
+                          )
+                        : tx(
+                            'Radeon pool is full. Race idle GPUs in parallel so you do not wait hours.',
+                            'Radeon 当前池已满，可开启多卡并发竞速，其他卡抢先开机后自动撤掉 Radeon 队列。',
+                          )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateRow(safeIdx, (r) => ({
+                        ...r,
+                        raceEnabled: true,
+                        raceMachines: suggestedRaceIds,
+                        raceWinOn: 'gpu_acquired',
+                        userTouched: true,
+                      }))
+                    }
+                    className="shrink-0 rounded-md bg-warn px-2.5 py-1 text-[12px] font-medium text-white hover:opacity-90"
+                  >
+                    {tx('Enable Race', '一键多卡竞速')}
+                  </button>
+                </div>
+              );
+            })()}
 
             {isColabSelected && colabMeta && (
               <div className="rounded-lg border border-line bg-surface-2 px-3 py-2.5 text-[14px] text-ink-2">

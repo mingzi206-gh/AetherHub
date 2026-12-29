@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import copy
+from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ import uuid
 import requests
 
 from compute import radeon_rcc
-from gateway import session
+from gateway import Attention, atomic_json, session
 
 log = logging.getLogger('aetherhub.radeon_reconciler')
 
@@ -35,6 +36,11 @@ DEFAULT_KEEPALIVE_INTERVAL_SEC = 240.0
 DEFAULT_QUEUE_TIMEOUT_SEC = 0.0
 DEFAULT_QUEUE_HEARTBEAT_SEC = 60.0
 DEFAULT_QUEUE_PROBE_INTERVAL_SEC = 30.0
+DEFAULT_IDLE_STOP_SEC = 3600.0
+DEFAULT_RADEON_MINUTES_PER_SLOT = 3.5
+DEFAULT_SCHEDULE_LEAD_MINUTES = 150
+MIN_SCHEDULE_LEAD_MINUTES = 15
+MAX_SCHEDULE_LEAD_MINUTES = 360
 MAX_NET_BACKOFF_SEC = 300.0
 RECENT_TRAFFIC_WINDOW_SEC = 3600.0
 REQUEUE_WINDOW_SEC = 6 * 3600.0
@@ -198,6 +204,11 @@ class RadeonReconciler:
         queue_timeout_sec: float | None = None,
         queue_heartbeat_interval_sec: float | None = None,
         queue_probe_interval_sec: float = DEFAULT_QUEUE_PROBE_INTERVAL_SEC,
+        idle_stop_sec: float | None = None,
+        radeon_destroy_fn=None,
+        radeon_workload_probe_fn=None,
+        radeon_launch_fn=None,
+        guard_store_path: Path | str | None = None,
     ):
         self.config = config
         self.delivery = delivery
@@ -207,16 +218,21 @@ class RadeonReconciler:
         self.broadcast = broadcast or (lambda *a, **kw: None)
         self.rcc_probe_fn = rcc_probe_fn or _lightweight_rcc_probe
         self.rcc_cancel_fn = rcc_cancel_fn if rcc_cancel_fn is not None else radeon_rcc.rcc_delete_instance
+        self.radeon_destroy_fn = radeon_destroy_fn
+        self.radeon_workload_probe_fn = radeon_workload_probe_fn
+        self.radeon_launch_fn = radeon_launch_fn
         self.clock_mono = clock_mono
         self.clock_wall = clock_wall
         self.reconcile_interval_sec = max(0.0, float(reconcile_interval_sec))
         self.keepalive_interval_sec = max(0.0, float(keepalive_interval_sec))
         self._explicit_queue_timeout_sec = queue_timeout_sec
         self._explicit_queue_heartbeat_sec = queue_heartbeat_interval_sec
+        self._explicit_idle_stop_sec = idle_stop_sec
         self.queue_probe_interval_sec = max(0.0, float(queue_probe_interval_sec))
         self._requeue_clock = (
             clock_wall if (clock_mono is time.monotonic and clock_wall is not time.time) else clock_mono
         )
+        self._explicit_guard_store_path = Path(guard_store_path) if guard_store_path else None
 
         self.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='radeon-reconcile')
         self.lock = threading.RLock()
@@ -227,6 +243,13 @@ class RadeonReconciler:
         self._requeue_ts: list[float] = []
         self._queue_state: dict[str, dict] = {}
         self._queue_timed_out: dict[str, dict] = {}
+        self._instance_locked: bool = False
+        self._idle_anchor_wall: float | None = None
+        self._idle_auto_stopped_at: float | None = None
+        self._last_workload_status: str = ''
+        self._bare_allocated_since_wall: float | None = None
+        self._schedule: dict | None = None
+        self._load_guard_state()
 
     def shutdown(self, wait: bool = False) -> None:
         try:
@@ -243,6 +266,230 @@ class RadeonReconciler:
             return
         with self.lock:
             self._alerts = [a for a in self._alerts if a.get('service_id') != service_id]
+
+    def _guard_store_path(self) -> Path | None:
+        if self._explicit_guard_store_path is not None:
+            return self._explicit_guard_store_path
+        wb = (self.config or {}).get('workbench_root') if isinstance(self.config, dict) else None
+        if not wb or str(wb).strip() == '.':
+            return None
+        try:
+            p = Path(str(wb))
+            if not p.is_absolute():
+                return None
+            return p / 'private' / 'radeon-guard.json'
+        except (OSError, ValueError):
+            return None
+
+    def _load_guard_state(self) -> None:
+        path = self._guard_store_path()
+        if path is None or not path.is_file():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding='utf8'))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        with self.lock:
+            self._instance_locked = bool(raw.get('locked', False))
+            sched = raw.get('schedule')
+            if isinstance(sched, dict) and sched.get('state') in {'scheduled', 'triggered', 'ready'}:
+                self._schedule = copy.deepcopy(sched)
+
+    def _save_guard_state_locked(self) -> None:
+        path = self._guard_store_path()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json(path, {
+                'version': 1,
+                'locked': bool(self._instance_locked),
+                'schedule': copy.deepcopy(self._schedule),
+            })
+        except OSError:
+            pass
+
+    def _resolve_idle_stop_sec(self) -> float | None:
+        if self._explicit_idle_stop_sec is not None:
+            val = float(self._explicit_idle_stop_sec)
+            return val if val > 0 else None
+        gw = self._gateway_settings()
+        for raw in (
+            gw.get('radeon_idle_stop_sec'),
+            (self.config or {}).get('radeon_idle_stop_sec') if isinstance(self.config, dict) else None,
+            os.environ.get('AETHERHUB_RADEON_IDLE_STOP_SEC'),
+        ):
+            if raw is False:
+                return None
+            if raw is None or raw == '':
+                continue
+            try:
+                num = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if num <= 0:
+                return None
+            return max(300.0, min(num, 86400.0))
+        return DEFAULT_IDLE_STOP_SEC if DEFAULT_IDLE_STOP_SEC > 0 else None
+
+    def set_instance_lock(self, locked: bool) -> dict:
+        """Toggle lock on the active Radeon instance (prevents 1h idle auto-stop when locked)."""
+        with self.lock:
+            self._instance_locked = bool(locked)
+            if not self._instance_locked and self._idle_anchor_wall is not None:
+                self._idle_anchor_wall = float(self.clock_wall())
+            self._save_guard_state_locked()
+            snap = self.guard_snapshot()
+        try:
+            self.broadcast('state')
+        except Exception:
+            pass
+        return {'ok': True, 'guard': snap}
+
+    @staticmethod
+    def _parse_schedule_ts(raw_val) -> float | None:
+        if raw_val is None or raw_val == '':
+            return None
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            val = float(raw_val)
+            return val if val > 0 else None
+        text = str(raw_val).strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            pass
+        try:
+            if text.endswith('Z'):
+                text = text[:-1] + '+00:00'
+            dt = datetime.fromisoformat(text)
+            if dt.tzinfo is None:
+                dt = dt.astimezone()
+            return dt.timestamp()
+        except ValueError:
+            return None
+
+    def set_schedule(self, payload: dict) -> dict:
+        """Create or update a scheduled 0-credit Radeon pre-warm or deploy queue entry."""
+        if not isinstance(payload, dict):
+            raise Attention('预约排队参数格式无效。')
+        now_wall = float(self.clock_wall())
+        try:
+            lead_min = int(round(float(payload.get('lead_minutes', DEFAULT_SCHEDULE_LEAD_MINUTES))))
+        except (TypeError, ValueError):
+            lead_min = DEFAULT_SCHEDULE_LEAD_MINUTES
+        lead_min = max(MIN_SCHEDULE_LEAD_MINUTES, min(lead_min, MAX_SCHEDULE_LEAD_MINUTES))
+
+        target_ready_at = self._parse_schedule_ts(payload.get('target_ready_at'))
+        start_at = self._parse_schedule_ts(payload.get('start_at'))
+        raw_delay = payload.get('delay_minutes')
+        if start_at is None:
+            if target_ready_at is not None:
+                if target_ready_at <= now_wall + 60.0:
+                    raise Attention('期望就绪时间必须晚于当前时间至少 1 分钟。')
+                start_at = max(now_wall, target_ready_at - lead_min * 60.0)
+            elif raw_delay is not None and raw_delay != '':
+                try:
+                    delay_min = max(0.0, min(float(raw_delay), 1440.0))
+                except (TypeError, ValueError) as exc:
+                    raise Attention('延迟分钟数格式无效。') from exc
+                start_at = now_wall + delay_min * 60.0
+                target_ready_at = start_at + lead_min * 60.0
+            else:
+                raise Attention('请提供期望就绪时间（target_ready_at）或开始排队时间（start_at / delay_minutes）。')
+        elif target_ready_at is None:
+            target_ready_at = start_at + lead_min * 60.0
+
+        if start_at > now_wall + 86400.0 * 7:
+            raise Attention('预约排队时间不能超过 7 天后。')
+
+        model_id = str(payload.get('model') or '').strip()[:160]
+        ctx_raw = payload.get('context')
+        context = None
+        if isinstance(ctx_raw, (int, float)) and not isinstance(ctx_raw, bool) and int(ctx_raw) >= 1024:
+            context = int(ctx_raw)
+
+        mode = 'deploy' if model_id else 'prewarm'
+        entry = {
+            'id': uuid.uuid4().hex[:12],
+            'state': 'scheduled',
+            'mode': mode,
+            'model': model_id,
+            'context': context,
+            'lead_minutes': lead_min,
+            'created_at': round(now_wall, 2),
+            'start_at': round(start_at, 2),
+            'target_ready_at': round(target_ready_at, 2),
+            'triggered_at': None,
+            'ready_at': None,
+            'message': (
+                f"已预约在 {self._format_duration_zh(max(0.0, start_at - now_wall))} 后自动零扣分排队"
+                if start_at > now_wall + 5.0
+                else '预约时间已到，将在下一次心跳自动发起零扣分排队'
+            ),
+        }
+        with self.lock:
+            self._schedule = entry
+            self._save_guard_state_locked()
+            snap = self.guard_snapshot()
+        try:
+            self.broadcast('state')
+        except Exception:
+            pass
+        return {'ok': True, 'schedule': copy.deepcopy(entry), 'guard': snap}
+
+    def cancel_schedule(self) -> dict:
+        """Cancel any pending or active scheduled Radeon pre-warm."""
+        with self.lock:
+            existed = self._schedule is not None
+            self._schedule = None
+            self._queue_state.pop('schedule:prewarm', None)
+            self._save_guard_state_locked()
+            snap = self.guard_snapshot()
+        try:
+            self.broadcast('state')
+        except Exception:
+            pass
+        return {'ok': True, 'cancelled': existed, 'guard': snap}
+
+    def schedule_snapshot(self) -> dict | None:
+        with self.lock:
+            if not isinstance(self._schedule, dict):
+                return None
+            out = copy.deepcopy(self._schedule)
+            now_wall = float(self.clock_wall())
+            if out.get('state') == 'scheduled' and isinstance(out.get('start_at'), (int, float)):
+                out['starts_in_sec'] = round(max(0.0, float(out['start_at']) - now_wall), 1)
+            else:
+                out['starts_in_sec'] = 0.0
+            return out
+
+    def guard_snapshot(self) -> dict:
+        """Return Radeon 1h idle credit guard status, lock toggle, and scheduled pre-warm state."""
+        now_wall = float(self.clock_wall())
+        idle_stop_sec = self._resolve_idle_stop_sec()
+        with self.lock:
+            anchor = self._idle_anchor_wall
+            idle_sec = round(max(0.0, now_wall - anchor), 1) if anchor is not None else None
+            idle_rem = (
+                round(max(0.0, idle_stop_sec - idle_sec), 1)
+                if (idle_stop_sec is not None and idle_sec is not None and not self._instance_locked)
+                else None
+            )
+            sched = self.schedule_snapshot()
+            return {
+                'locked': bool(self._instance_locked),
+                'idle_stop_sec': round(idle_stop_sec, 1) if idle_stop_sec is not None else 0,
+                'idle_sec': idle_sec,
+                'idle_remaining_sec': idle_rem,
+                'last_activity_at': round(anchor, 2) if anchor is not None else None,
+                'auto_stopped_at': self._idle_auto_stopped_at,
+                'last_workload_status': self._last_workload_status,
+                'schedule': sched,
+            }
 
     def queue_status_snapshot(self) -> dict[str, dict]:
         """Return active and recently timed-out Radeon deployment queue telemetry for UI/logs."""
@@ -305,6 +552,50 @@ class RadeonReconciler:
         if mins >= 1:
             return f'{mins} 分 {secs} 秒'
         return f'{secs} 秒'
+
+    @classmethod
+    def _format_eta_zh(cls, seconds: float) -> str:
+        total_min = max(1, int(round(seconds / 60.0)))
+        if total_min >= 60:
+            hrs, mins = divmod(total_min, 60)
+            return f'{hrs} 小时 {mins} 分' if mins else f'{hrs} 小时'
+        return f'{total_min} 分钟'
+
+    @classmethod
+    def _update_queue_eta_locked(cls, st: dict, qpos, now_mono: float) -> None:
+        if not isinstance(qpos, int) or qpos < 1:
+            return
+        first_pos = st.get('_first_pos')
+        first_mono = st.get('_first_pos_mono')
+        if first_pos is None:
+            st['_first_pos'] = qpos
+            st['_first_pos_mono'] = now_mono
+            first_pos = qpos
+            first_mono = now_mono
+
+        if isinstance(first_pos, int) and first_pos > qpos and isinstance(first_mono, (int, float)) and (now_mono - float(first_mono)) >= 30.0:
+            slots_done = first_pos - qpos
+            sec_per_slot = max(30.0, min(900.0, (now_mono - float(first_mono)) / float(slots_done)))
+            eta_source = 'observed'
+        else:
+            sec_per_slot = DEFAULT_RADEON_MINUTES_PER_SLOT * 60.0
+            eta_source = 'baseline'
+
+        remaining_slots = max(0, qpos - 1)
+        eta_sec = min(120.0, sec_per_slot) if remaining_slots == 0 else max(60.0, remaining_slots * sec_per_slot)
+        min_per_slot = round(sec_per_slot / 60.0, 1)
+        eta_minutes = round(eta_sec / 60.0, 1)
+        dur_txt = cls._format_eta_zh(eta_sec)
+        eta_label = (
+            f'约 {dur_txt}（实测 {min_per_slot} 分/位）'
+            if eta_source == 'observed'
+            else f'预估约 {dur_txt}（参考 {min_per_slot} 分/位）'
+        )
+        st['eta_sec'] = round(eta_sec, 1)
+        st['eta_minutes'] = eta_minutes
+        st['minutes_per_slot'] = min_per_slot
+        st['eta_source'] = eta_source
+        st['eta_label'] = eta_label
 
     @staticmethod
     def _extract_pool_capacity(probe: dict) -> dict:
@@ -561,7 +852,7 @@ class RadeonReconciler:
 
         with self.lock:
             for stale_key in list(self._queue_state.keys()):
-                if stale_key not in active_keys:
+                if stale_key not in active_keys and stale_key != 'schedule:prewarm':
                     self._queue_state.pop(stale_key, None)
             if len(self._queue_timed_out) > 20:
                 for old_key in list(self._queue_timed_out.keys())[:-20]:
@@ -596,6 +887,13 @@ class RadeonReconciler:
                         'heartbeat_count': 0,
                         'progress_advances': 0,
                         'best_queue_position': None,
+                        '_first_pos': None,
+                        '_first_pos_mono': None,
+                        'eta_sec': None,
+                        'eta_minutes': None,
+                        'minutes_per_slot': None,
+                        'eta_source': '',
+                        'eta_label': '',
                         'status': 'waiting',
                         'pool_status': 'waiting',
                         'pool_status_label': '等待空位',
@@ -670,6 +968,7 @@ class RadeonReconciler:
                     if progressed:
                         st['_last_progress_mono'] = now_mono
                         st['progress_advances'] = int(st.get('progress_advances') or 0) + 1
+                    self._update_queue_eta_locked(st, qpos_now, now_mono)
                     stall_sec = max(0.0, now_mono - float(st.get('_last_progress_mono', st['_queued_at_mono'])))
                     st['stall_sec'] = round(stall_sec, 1)
                     st['remaining_sec'] = (
@@ -771,9 +1070,10 @@ class RadeonReconciler:
                     if timeout_sec is not None
                     else ''
                 )
+                eta_part = f"，预计还需{st['eta_label']}" if st.get('eta_label') else ''
                 hb_msg = (
                     f"Radeon 排队心跳：已等待 {self._format_duration_zh(elapsed_sec)}"
-                    f"（轮询 {st['poll_count']} 次，当前池状态：{cap['pool_status_label']}{rem_part}）"
+                    f"（轮询 {st['poll_count']} 次，当前池状态：{cap['pool_status_label']}{eta_part}{rem_part}）"
                 )
                 with self.lock:
                     st['_last_heartbeat_mono'] = now_mono
@@ -1036,7 +1336,13 @@ class RadeonReconciler:
                         self._alerts = [a for a in self._alerts if a.get('service_id') != stale_sid]
             self._alerts = [
                 a for a in self._alerts
-                if a.get('kind') in {'radeon_requeued', 'radeon_queue_timeout'} or a.get('service_id') in ready_ids
+                if a.get('kind') in {
+                    'radeon_requeued',
+                    'radeon_queue_timeout',
+                    'radeon_idle_stopped',
+                    'radeon_schedule_triggered',
+                    'radeon_schedule_ready',
+                } or a.get('service_id') in ready_ids
             ]
 
         # Clear alerts and reset state for any service that recovered (ready is True)
@@ -1288,11 +1594,445 @@ class RadeonReconciler:
             rcc_probe_cache=rcc_probe_cache,
         )
 
+        # 6) Trigger scheduled 0-credit Radeon pre-warm / deploy queues & track bare pre-warm ETA
+        sched_event, rcc_probe_cache = self._reconcile_scheduled_prewarm(
+            now_mono,
+            now_wall,
+            active_radeon_services=active_radeon_services,
+            queue_deployments=queue_deployments,
+            rcc_probe_cache=rcc_probe_cache,
+        )
+
+        # 7) Workload-aware 1-hour idle auto-stop credit guard (default 3600s; skipped when locked or busy)
+        idle_guard_res = self._reconcile_idle_credit_guard(
+            active_radeon_services,
+            health,
+            now_wall,
+            any_radeon_ready=any_radeon_ready,
+            queued_rows_present=bool(queue_deployments),
+        )
+
         return {
             'bridges': bridge_reconcile,
             'keepalive': keepalive_results,
             'reconciled': reconciled_out,
             'queue_deployments': queue_deployments,
+            'radeon_guard': self.guard_snapshot(),
+            'schedule_event': sched_event,
+            'idle_guard_result': idle_guard_res,
             'alerts': self.alerts_snapshot(),
             'any_radeon_ready': any_radeon_ready,
         }
+
+    def _launch_radeon_prewarm(self) -> dict:
+        if callable(self.radeon_launch_fn):
+            return self.radeon_launch_fn(self.config) or {}
+        if radeon_rcc.has_rcc_credential(self.config):
+            return radeon_rcc.rcc_create_instance(self.config) or {}
+        from compute import radeon as compute_radeon
+        login_state, _, cookies = compute_radeon.radeon_status_with_refresh(
+            self.config,
+            allow_browser_fallback=False,
+        )
+        if login_state == 'ready' and cookies:
+            return compute_radeon.request_radeon_notebook_launch(cookies, config=self.config) or {}
+        return {'status': 'auth_required', 'message': 'Radeon 未登录或 RCC 令牌未授权'}
+
+    def _reconcile_scheduled_prewarm(
+        self,
+        now_mono: float,
+        now_wall: float,
+        *,
+        active_radeon_services: dict,
+        queue_deployments: dict,
+        rcc_probe_cache: dict | None = None,
+    ) -> tuple[dict | None, dict | None]:
+        with self.lock:
+            sched = copy.deepcopy(self._schedule) if isinstance(self._schedule, dict) else None
+        if not sched:
+            return None, rcc_probe_cache
+
+        state = str(sched.get('state') or '')
+        if state == 'scheduled':
+            start_at = float(sched.get('start_at') or 0.0)
+            if now_wall < start_at:
+                return None, rcc_probe_cache
+            # Already running or queued -> mark triggered without duplicating
+            if active_radeon_services or queue_deployments:
+                with self.lock:
+                    if isinstance(self._schedule, dict):
+                        self._schedule['state'] = 'ready' if active_radeon_services else 'triggered'
+                        self._schedule['triggered_at'] = round(now_wall, 2)
+                        self._schedule['message'] = '检测到 Radeon 实例已在运行或排队，已自动衔接本次预约。'
+                        self._save_guard_state_locked()
+                return {'action': 'adopted_existing'}, rcc_probe_cache
+
+            model_id = str(sched.get('model') or '').strip()
+            if model_id and self.delivery is not None:
+                row: dict = {'machine': 'radeon', 'model': model_id}
+                if isinstance(sched.get('context'), int):
+                    row['context'] = int(sched['context'])
+                try:
+                    self.delivery.submit({'rows': [row]})
+                    msg = f'预约时间已到，已自动发起 Radeon 48GB 零扣分排队并准备部署 {model_id}。'
+                    with self.lock:
+                        if isinstance(self._schedule, dict):
+                            self._schedule['state'] = 'triggered'
+                            self._schedule['triggered_at'] = round(now_wall, 2)
+                            self._schedule['message'] = msg
+                            self._save_guard_state_locked()
+                    self._emit_alert({
+                        'ts': round(now_wall, 2),
+                        'kind': 'radeon_schedule_triggered',
+                        'service_id': 'radeon:schedule',
+                        'machine': 'radeon',
+                        'title': 'Radeon 预约排队',
+                        'message': msg,
+                    })
+                    try:
+                        self.broadcast('release')
+                    except Exception:
+                        pass
+                    return {'action': 'triggered_deploy', 'model': model_id}, rcc_probe_cache
+                except Exception as exc:
+                    return {'action': 'trigger_error', 'error': str(exc)[:180]}, rcc_probe_cache
+
+            # Bare GPU 0-credit pre-warm
+            res = self._launch_radeon_prewarm()
+            rst = str(res.get('status') or res.get('outcome') or '').lower()
+            if rst in {'ready', 'queued', 'started', 'already_active', 'queue_full'}:
+                msg = '预约时间已到，已自动发起 Radeon 48GB 零扣分预热排队；排到开机后 1 小时无人使用会自动停机保积分。'
+                with self.lock:
+                    if isinstance(self._schedule, dict):
+                        self._schedule['state'] = 'ready' if rst == 'ready' else 'triggered'
+                        self._schedule['triggered_at'] = round(now_wall, 2)
+                        if rst == 'ready':
+                            self._schedule['ready_at'] = round(now_wall, 2)
+                            self._bare_allocated_since_wall = now_wall
+                        self._schedule['message'] = msg
+                        self._save_guard_state_locked()
+                self._emit_alert({
+                    'ts': round(now_wall, 2),
+                    'kind': 'radeon_schedule_triggered',
+                    'service_id': 'radeon:schedule',
+                    'machine': 'radeon',
+                    'title': 'Radeon 预约排队',
+                    'message': msg,
+                })
+                try:
+                    self.broadcast('state')
+                except Exception:
+                    pass
+                return {'action': 'triggered_prewarm', 'result': rst}, rcc_probe_cache
+            return {'action': 'prewarm_retry', 'result': rst}, rcc_probe_cache
+
+        if state == 'triggered' and sched.get('mode') == 'prewarm':
+            key = 'schedule:prewarm'
+            with self.lock:
+                st = self._queue_state.get(key)
+                if st is None:
+                    st = {
+                        'key': key,
+                        'batch_id': 'schedule',
+                        'row_index': 0,
+                        'job_id': '',
+                        'model': 'prewarm',
+                        'title': 'Radeon 48GB 预约预热',
+                        'queued_at_wall': round(now_wall, 2),
+                        '_queued_at_mono': now_mono,
+                        '_last_progress_mono': now_mono,
+                        '_last_heartbeat_mono': None,
+                        '_last_probe_mono': None,
+                        'poll_count': 0,
+                        'heartbeat_count': 0,
+                        'progress_advances': 0,
+                        'best_queue_position': None,
+                        '_first_pos': None,
+                        '_first_pos_mono': None,
+                        'eta_sec': None,
+                        'eta_minutes': None,
+                        'minutes_per_slot': None,
+                        'eta_source': '',
+                        'eta_label': '',
+                        'status': 'waiting',
+                        'pool_status': 'waiting',
+                        'pool_status_label': '预约排队中',
+                        'queue_position': None,
+                        'queue_size': None,
+                        'pool_available_slots': None,
+                        'credits_remaining': None,
+                        'phase': '',
+                        '_remote_instance_status': '',
+                        'gpu_allocated': False,
+                    }
+                    self._queue_state[key] = st
+                last_probe = st.get('_last_probe_mono')
+                need_probe = last_probe is None or (now_mono - float(last_probe)) >= self.queue_probe_interval_sec
+                st['poll_count'] = int(st['poll_count']) + 1
+                st['elapsed_sec'] = round(max(0.0, now_mono - float(st['_queued_at_mono'])), 1)
+            if need_probe:
+                if rcc_probe_cache is None:
+                    try:
+                        rcc_probe_cache = self.rcc_probe_fn(self.config) or {}
+                    except Exception as exc:
+                        rcc_probe_cache = {'authenticated': False, 'reason': f'network_error:{type(exc).__name__}'}
+                cap = self._extract_pool_capacity(rcc_probe_cache)
+                with self.lock:
+                    prev_best = st.get('best_queue_position')
+                    st['_last_probe_mono'] = now_mono
+                    st['pool_status'] = cap['pool_status']
+                    st['pool_status_label'] = cap['pool_status_label']
+                    st['queue_position'] = cap['queue_position']
+                    st['queue_size'] = cap['queue_size']
+                    st['pool_available_slots'] = cap['pool_available_slots']
+                    st['credits_remaining'] = cap['credits_remaining']
+                    st['phase'] = cap['phase']
+                    st['_remote_instance_status'] = cap['remote_instance_status']
+                    st['gpu_allocated'] = cap['gpu_allocated']
+                    qpos_now = cap.get('queue_position')
+                    if isinstance(qpos_now, int) and qpos_now >= 1:
+                        if prev_best is None:
+                            st['best_queue_position'] = qpos_now
+                        elif qpos_now < int(prev_best):
+                            st['best_queue_position'] = qpos_now
+                            st['_last_progress_mono'] = now_mono
+                            st['progress_advances'] = int(st.get('progress_advances') or 0) + 1
+                    self._update_queue_eta_locked(st, qpos_now, now_mono)
+                if cap['gpu_allocated']:
+                    ready_msg = '预约的 Radeon 48GB GPU 已排到开机就绪！可直接一键部署模型（1 小时无人使用将自动关机保积分）。'
+                    with self.lock:
+                        self._bare_allocated_since_wall = now_wall
+                        self._idle_anchor_wall = now_wall
+                        self._queue_state.pop(key, None)
+                        if isinstance(self._schedule, dict):
+                            self._schedule['state'] = 'ready'
+                            self._schedule['ready_at'] = round(now_wall, 2)
+                            self._schedule['message'] = ready_msg
+                            self._save_guard_state_locked()
+                    self._emit_alert({
+                        'ts': round(now_wall, 2),
+                        'kind': 'radeon_schedule_ready',
+                        'service_id': 'radeon:schedule',
+                        'machine': 'radeon',
+                        'title': 'Radeon 预约就绪',
+                        'message': ready_msg,
+                    })
+                    try:
+                        self.broadcast('state')
+                    except Exception:
+                        pass
+                    return {'action': 'prewarm_ready'}, rcc_probe_cache
+            with self.lock:
+                if key in self._queue_state:
+                    queue_deployments[key] = {k: copy.deepcopy(v) for k, v in self._queue_state[key].items() if not k.startswith('_')}
+        return None, rcc_probe_cache
+
+    def _probe_live_radeon_workload(self, active_radeon_services: dict) -> tuple[bool, str]:
+        """Probe ComfyUI queue and/or live Radeon GPU/worker activity before idle auto-stop."""
+        if callable(self.radeon_workload_probe_fn):
+            try:
+                res = self.radeon_workload_probe_fn(self.config, active_radeon_services)
+                if isinstance(res, tuple) and len(res) == 2:
+                    return bool(res[0]), str(res[1] or '')
+                if isinstance(res, dict):
+                    return bool(res.get('busy')), str(res.get('reason') or '')
+            except Exception:
+                return False, ''
+
+        # 1) Check local bridge ComfyUI /queue for any ready image/webapp service on Radeon
+        for sid, svc in (active_radeon_services or {}).items():
+            kind = str(svc.get('kind') or '').strip().lower()
+            if kind not in {'image', 'webapp'}:
+                continue
+            port = _service_local_port(svc)
+            if not port:
+                continue
+            try:
+                with session() as client:
+                    r = client.get(f'http://127.0.0.1:{port}/queue', timeout=3)
+                    if r.ok:
+                        qdata = r.json()
+                        if isinstance(qdata, dict) and (qdata.get('queue_running') or qdata.get('queue_pending')):
+                            return True, 'comfyui_queue_busy'
+            except Exception:
+                pass
+
+        # 2) Probe remote Radeon Notebook for active GPU utilization, kernels, or download/setup workers
+        try:
+            from compute import radeon as compute_radeon
+            gw = compute_radeon.radeon_notebook(self.config, lambda _m: None)
+            try:
+                kr = gw.request('GET', 'api/kernels', timeout=6)
+                if kr.ok:
+                    for k in (kr.json() or []):
+                        if isinstance(k, dict) and str(k.get('execution_state') or '').lower() == 'busy':
+                            return True, 'kernel_busy'
+            except Exception:
+                pass
+            probe_code = (
+                "import pathlib\n"
+                "gpu_busy = False\n"
+                "worker_busy = False\n"
+                "for p in pathlib.Path('/sys/class/drm').glob('card*/device/gpu_busy_percent'):\n"
+                "  try:\n"
+                "    if int(p.read_text().strip()) >= 10: gpu_busy = True\n"
+                "  except Exception: pass\n"
+                "hints = ('aria2c', 'wget', 'curl', 'hf_transfer', 'huggingface-cli', 'radeon-amd-worker.py', 'setup_worker.py')\n"
+                "for proc in pathlib.Path('/proc').iterdir():\n"
+                "  if not proc.name.isdigit(): continue\n"
+                "  try: raw = (proc / 'cmdline').read_bytes().decode('utf-8', 'ignore').lower()\n"
+                "  except Exception: continue\n"
+                "  if any(h in raw for h in hints):\n"
+                "    worker_busy = True; break\n"
+                "result = {'gpu_busy': gpu_busy, 'worker_busy': worker_busy}\n"
+            )
+            res = gw.run(probe_code, timeout=12)
+            if isinstance(res, dict):
+                if res.get('gpu_busy'):
+                    return True, 'gpu_busy'
+                if res.get('worker_busy'):
+                    return True, 'worker_busy'
+        except Exception:
+            pass
+        return False, ''
+
+    def _destroy_idle_radeon_instance(self) -> dict:
+        if callable(self.radeon_destroy_fn):
+            return self.radeon_destroy_fn(self.config) or {}
+        try:
+            from compute import radeon as compute_radeon
+            return compute_radeon.destroy_radeon_notebook(self.config) or {}
+        except Exception:
+            if callable(self.rcc_cancel_fn):
+                return self.rcc_cancel_fn(self.config) or {}
+            raise
+
+    def _reconcile_idle_credit_guard(
+        self,
+        active_radeon_services: dict,
+        health: dict,
+        now_wall: float,
+        *,
+        any_radeon_ready: bool = False,
+        queued_rows_present: bool = False,
+    ) -> dict:
+        """Auto-stop an idle Radeon 48GB instance after radeon_idle_stop_sec (default 3600s = 1h)."""
+        idle_stop_sec = self._resolve_idle_stop_sec()
+        has_bare_prewarm = self._bare_allocated_since_wall is not None
+        has_healthy_svc = any(
+            isinstance(health.get(sid), dict) and health[sid].get('ready') is True
+            for sid in (active_radeon_services or {})
+        ) or any_radeon_ready
+
+        # If no active/healthy Radeon instance exists, reset idle anchor cleanly
+        if not has_healthy_svc and not has_bare_prewarm:
+            if not active_radeon_services:
+                with self.lock:
+                    self._idle_anchor_wall = None
+            return {'action': 'inactive'}
+
+        # Active deployment or queued work resets idle clock immediately
+        if queued_rows_present or self._has_active_stop_job():
+            with self.lock:
+                self._idle_anchor_wall = now_wall
+            return {'action': 'active_deployment'}
+
+        # Sync latest /v1 traffic & inflight counts onto idle anchor
+        inflight_any = False
+        latest_activity = self._idle_anchor_wall
+        if latest_activity is None:
+            latest_activity = self._bare_allocated_since_wall if has_bare_prewarm else now_wall
+
+        if self.metrics is not None and active_radeon_services:
+            try:
+                snap = self.metrics.snapshot() or {}
+                svcs_map = snap.get('services') if isinstance(snap.get('services'), dict) else snap
+                for sid in active_radeon_services:
+                    m_info = svcs_map.get(sid) if isinstance(svcs_map, dict) else None
+                    if not isinstance(m_info, dict):
+                        continue
+                    if int(m_info.get('inflight') or 0) > 0:
+                        inflight_any = True
+                    lu = m_info.get('last_used_at')
+                    if isinstance(lu, (int, float)) and not isinstance(lu, bool) and lu > 0:
+                        if float(lu) > float(latest_activity):
+                            latest_activity = min(now_wall, float(lu))
+            except Exception:
+                pass
+
+        if inflight_any:
+            with self.lock:
+                self._idle_anchor_wall = now_wall
+                self._last_workload_status = 'inflight_request'
+            return {'action': 'active_inflight'}
+
+        with self.lock:
+            self._idle_anchor_wall = float(latest_activity)
+            locked = bool(self._instance_locked)
+        if locked:
+            return {'action': 'locked'}
+        if idle_stop_sec is None:
+            return {'action': 'disabled'}
+
+        idle_sec = max(0.0, now_wall - float(latest_activity))
+        if idle_sec < idle_stop_sec:
+            return {'action': 'watching', 'idle_sec': round(idle_sec, 1), 'remaining_sec': round(idle_stop_sec - idle_sec, 1)}
+
+        # Probe live workload (ComfyUI queue, ROCm GPU busy %, downloader/worker, busy kernel) BEFORE teardown!
+        busy, busy_reason = self._probe_live_radeon_workload(active_radeon_services)
+        if busy:
+            with self.lock:
+                self._idle_anchor_wall = now_wall
+                self._last_workload_status = busy_reason or 'workload_busy'
+            return {'action': 'deferred_busy', 'reason': busy_reason}
+
+        # Confirmed idle >= idle_stop_sec: stop local bridges, destroy remote Radeon instance, dismiss services
+        for sid, svc in list((active_radeon_services or {}).items()):
+            local_port = _service_local_port(svc)
+            if self.bridge_manager is not None:
+                try:
+                    self.bridge_manager.stop_bridge(service_id=sid, local_port=local_port)
+                except Exception:
+                    pass
+        try:
+            destroy_res = self._destroy_idle_radeon_instance()
+        except Exception as exc:
+            log.warning('Radeon idle credit guard failed to stop remote instance: %s', exc)
+            return {'action': 'destroy_error', 'error': str(exc)[:180]}
+
+        for sid in list((active_radeon_services or {}).keys()):
+            if self.delivery is not None:
+                try:
+                    self.delivery.dismiss_service(sid, manual=False)
+                except TypeError:
+                    try:
+                        self.delivery.dismiss_service(sid)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
+        mins_label = max(1, int(round(idle_stop_sec / 60.0)))
+        msg = f'Radeon 48GB 空闲满 {mins_label} 分钟无人使用，已自动关机保住积分。'
+        with self.lock:
+            self._idle_anchor_wall = None
+            self._bare_allocated_since_wall = None
+            self._idle_auto_stopped_at = round(now_wall, 2)
+            self._last_workload_status = 'auto_stopped_idle'
+            if isinstance(self._schedule, dict) and self._schedule.get('state') == 'ready':
+                self._schedule = None
+                self._save_guard_state_locked()
+        self._emit_alert({
+            'ts': round(now_wall, 2),
+            'kind': 'radeon_idle_stopped',
+            'service_id': 'radeon:idle-guard',
+            'machine': 'radeon',
+            'title': 'Radeon 空闲保积分停机',
+            'message': msg,
+            'idle_sec': round(idle_sec, 1),
+        })
+        try:
+            self.broadcast('release')
+        except Exception:
+            pass
+        return {'action': 'auto_stopped_idle', 'idle_sec': round(idle_sec, 1), 'destroy': destroy_res}

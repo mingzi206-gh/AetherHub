@@ -439,9 +439,56 @@ export interface RadeonPoolStatus {
   resource_template?: string;
   gpu_count?: number;
   state?: 'available' | 'tight' | 'full' | 'unknown' | string;
+  status?: string;
+  phase?: string;
   fit_count?: number | null;
+  queue_position?: number | null;
+  queue_size?: number | null;
+  gpu_allocated?: boolean;
+  estimated_wait_minutes?: number | null;
   age_seconds?: number | null;
   stale?: boolean;
+}
+
+export interface RadeonQueueEntry {
+  key?: string;
+  status?: string;
+  pool_status?: string;
+  pool_status_label?: string;
+  queue_position?: number | null;
+  queue_size?: number | null;
+  elapsed_sec?: number;
+  stall_sec?: number;
+  eta_sec?: number | null;
+  eta_minutes?: number | null;
+  minutes_per_slot?: number | null;
+  eta_source?: string;
+  eta_label?: string;
+  message?: string;
+}
+
+export interface RadeonScheduleInfo {
+  id?: string;
+  state: 'scheduled' | 'triggered' | 'ready' | string;
+  mode: 'prewarm' | 'deploy' | string;
+  model?: string;
+  context?: number | null;
+  lead_minutes?: number;
+  start_at?: number;
+  target_ready_at?: number;
+  starts_in_sec?: number;
+  message?: string;
+}
+
+export interface RadeonGuardStatus {
+  locked: boolean;
+  idle_stop_sec: number;
+  idle_sec: number | null;
+  idle_remaining_sec: number | null;
+  last_activity_at: number | null;
+  auto_stopped_at: number | null;
+  last_workload_status?: string;
+  schedule: RadeonScheduleInfo | null;
 }
 
 export interface PlatformStatus {
@@ -469,6 +516,8 @@ export interface GatewaySettings {
   context_guard_mode: 'off' | 'clamp_only' | 'safe';
   compact_tools_on_pressure: boolean;
   loop_guard_enabled: boolean;
+  radeon_queue_timeout_sec?: number;
+  radeon_idle_stop_sec?: number;
 }
 
 export interface UpdateStatus {
@@ -556,6 +605,8 @@ export interface AppState {
   local: LocalSnapshot;
   colab_settings?: ColabSettings;
   colab_queue?: ColabQueueStatus;
+  radeon_queue?: Record<string, RadeonQueueEntry>;
+  radeon_guard?: RadeonGuardStatus;
   hub_tokens?: {
     hf_configured: boolean;
     hf_source: 'saved' | 'env' | 'none';

@@ -885,6 +885,7 @@ def create_app(config=None, jobs=None):
             'health': health,
             'alerts': (reconciler.alerts_snapshot() + colab_registry.alerts_snapshot())[:25],
             'radeon_queue': reconciler.queue_status_snapshot(),
+            'radeon_guard': reconciler.guard_snapshot(),
             'colab_queue': colab_queue.status(),
             'colab_leases': colab_registry.leases_snapshot(),
             'cloud_tasks': cloud_tasks.list_tasks(limit=15),
@@ -1190,6 +1191,7 @@ def create_app(config=None, jobs=None):
         colab_queue=colab_queue,
         cloud_tasks=cloud_tasks,
         auth_concierge=auth_concierge,
+        reconciler=reconciler,
     )
     ctx.http_client_for_url = http_client_for_url
     register_all_routes(app, ctx)

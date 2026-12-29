@@ -533,6 +533,8 @@ def plan_deployment(
             # Score: prioritize ready/logged-in nodes, full-GPU fit, right-sized VRAM efficiency, and quant quality.
             score = 0.0
             score += {'ideal': 65, 'good': 58, 'tight': 46, 'hybrid': 34}[fit_grade]
+            queue_congested = False
+            estimated_wait_minutes = None
             if node['kind'] == 'local' and node['running']:
                 score += 28
                 reasons.append('本机直连零延迟')
@@ -546,10 +548,26 @@ def plan_deployment(
                 score += 14
                 reasons.append('平台已登录')
                 if node['id'] == 'radeon':
-                    pstate = str((node.get('pool_status') or {}).get('state') or '').lower()
-                    if pstate == 'full':
-                        score -= 18.0
-                        reasons.append('资源池当前已满（部署后自动持续排队）')
+                    ps = node.get('pool_status') if isinstance(node.get('pool_status'), dict) else {}
+                    pstate = str(ps.get('state') or '').lower()
+                    qpos = ps.get('queue_position')
+                    qsize = ps.get('queue_size')
+                    raw_eta = ps.get('estimated_wait_minutes')
+                    if isinstance(raw_eta, (int, float)) and raw_eta > 0:
+                        estimated_wait_minutes = int(round(float(raw_eta)))
+                    elif isinstance(qpos, int) and qpos >= 1:
+                        estimated_wait_minutes = int(round(max(1.0, (qpos - 1) * 3.5)))
+                    depth = qpos if isinstance(qpos, int) and qpos >= 1 else (qsize if isinstance(qsize, int) and qsize >= 1 else 0)
+                    if pstate == 'full' or depth >= 10:
+                        queue_congested = True
+                        score -= 40.0 if depth >= 20 else 28.0
+                        eta_txt = f'，预计等待约 {estimated_wait_minutes} 分钟' if estimated_wait_minutes else ''
+                        pos_txt = (
+                            f'（排队 #{qpos}/{qsize}{eta_txt}）'
+                            if isinstance(qpos, int) and isinstance(qsize, int)
+                            else (f'（当前排队 {depth} 人{eta_txt}）' if depth >= 1 else f'（池满排队{eta_txt}）')
+                        )
+                        reasons.append(f'资源池当前已满{pos_txt} · 建议优先用空闲卡或开启多卡竞速')
                     elif pstate == 'tight':
                         score -= 5.0
                         reasons.append('资源池余量紧张（支持免手点自动开机）')
@@ -584,6 +602,8 @@ def plan_deployment(
                 'reasons': reasons,
                 'summary': f"{node['name']} · {art['quant']} · {ctx // 1024}K",
                 'score': round(score, 2),
+                'queue_congested': queue_congested,
+                'estimated_wait_minutes': estimated_wait_minutes,
             }
             if best_for_node is None or plan_item['score'] > best_for_node['score']:
                 best_for_node = plan_item
@@ -606,8 +626,13 @@ def plan_deployment(
                 p['reasons'].append('按 CU 计费')
 
     plans.sort(key=lambda x: x['score'], reverse=True)
+    logged_in_machines = [p['machine'] for p in plans if p.get('logged_in')]
+    any_congested = any(p.get('queue_congested') for p in plans[:3])
+    race_recommended = bool(any_congested and len(logged_in_machines) >= 2)
     return {
         'best': plans[0] if plans else None,
         'alternatives': plans[1:6],
         'arch': arch,
+        'race_recommended': race_recommended,
+        'race_candidates': logged_in_machines[:3] if race_recommended else [],
     }

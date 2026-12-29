@@ -311,7 +311,77 @@ export function ComputeView({
   const colabPollRef = useRef<number | null>(null);
   const [colabLeases, setColabLeases] = useState<ColabLeasesSnapshot | null>(null);
   const [colabQueueOpen, setColabQueueOpen] = useState(false);
+  const [radeonSchedOpen, setRadeonSchedOpen] = useState(false);
+  const [radeonSchedBusy, setRadeonSchedBusy] = useState(false);
+  const [radeonLockBusy, setRadeonLockBusy] = useState(false);
+  const [radeonLeadMin, setRadeonLeadMin] = useState(150);
+  const [radeonIdleStopMin, setRadeonIdleStopMin] = useState(() => {
+    const raw = state.radeon_guard?.idle_stop_sec ?? state.gateway?.settings?.radeon_idle_stop_sec ?? 3600;
+    return raw > 0 ? Math.max(5, Math.round(raw / 60)) : 0;
+  });
+  const [radeonTargetTime, setRadeonTargetTime] = useState(() => {
+    const d = new Date(Date.now() + 3 * 3600 * 1000);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  });
   const [showMoreClouds, setShowMoreClouds] = useState(false);
+
+  const toggleRadeonLock = async (locked: boolean) => {
+    setRadeonLockBusy(true);
+    try {
+      await apiRequest('/api/compute/radeon/lock', { body: { locked } });
+      onNotify(
+        locked
+          ? tx('Radeon GPU locked: 1h idle auto-stop paused', 'Radeon 实例已锁卡：暂停空闲自动停机')
+          : tx('Radeon lock released: idle credit guard active', '已解锁 Radeon：恢复空闲自动停机保积分'),
+      );
+      await onRefreshState();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : tx('Failed to update Radeon lock', '更新 Radeon 锁卡失败'), 'error');
+    } finally {
+      setRadeonLockBusy(false);
+    }
+  };
+
+  const saveRadeonSchedule = async (opts: { targetReadyAt?: number; delayMinutes?: number }) => {
+    setRadeonSchedBusy(true);
+    try {
+      const body: Record<string, unknown> = {
+        lead_minutes: radeonLeadMin,
+        idle_stop_sec: radeonIdleStopMin > 0 ? radeonIdleStopMin * 60 : 0,
+      };
+      if (typeof opts.targetReadyAt === 'number') {
+        body.target_ready_at = opts.targetReadyAt;
+      } else if (typeof opts.delayMinutes === 'number') {
+        body.delay_minutes = opts.delayMinutes;
+      }
+      await apiRequest('/api/compute/radeon/schedule', { body });
+      onNotify(
+        tx(
+          'Scheduled 0-credit Radeon pre-warm queue with idle credit guard',
+          '已预约 Radeon 零扣分提前排队，并同步启用空闲自动停机保积分',
+        ),
+      );
+      setRadeonSchedOpen(false);
+      await onRefreshState();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : tx('Failed to schedule Radeon queue', '预约 Radeon 排队失败'), 'error');
+    } finally {
+      setRadeonSchedBusy(false);
+    }
+  };
+
+  const cancelRadeonSchedule = async () => {
+    setRadeonSchedBusy(true);
+    try {
+      await apiRequest('/api/compute/radeon/schedule', { method: 'DELETE' });
+      onNotify(tx('Cancelled Radeon scheduled pre-warm', '已取消 Radeon 预约排队'));
+      await onRefreshState();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : tx('Failed to cancel schedule', '取消预约失败'), 'error');
+    } finally {
+      setRadeonSchedBusy(false);
+    }
+  };
   const [addNodeOpen, setAddNodeOpen] = useState(false);
 
   useEffect(() => {
@@ -1830,6 +1900,28 @@ export function ComputeView({
             const poolStatus = p.id === 'radeon' ? snap?.pool_status : null;
             const poolState = String(poolStatus?.state || '').toLowerCase();
             const poolFitCount = typeof poolStatus?.fit_count === 'number' ? poolStatus.fit_count : null;
+            const radeonGuard = p.id === 'radeon' ? state.radeon_guard : null;
+            const radeonQueueEntries = p.id === 'radeon' ? Object.values(state.radeon_queue || {}) : [];
+            const activeRadeonQueue =
+              radeonQueueEntries.find((q) => q && q.status === 'waiting') || radeonQueueEntries[0] || null;
+            const radeonQPos =
+              typeof activeRadeonQueue?.queue_position === 'number'
+                ? activeRadeonQueue.queue_position
+                : typeof poolStatus?.queue_position === 'number'
+                  ? poolStatus.queue_position
+                  : null;
+            const radeonQSize =
+              typeof activeRadeonQueue?.queue_size === 'number'
+                ? activeRadeonQueue.queue_size
+                : typeof poolStatus?.queue_size === 'number'
+                  ? poolStatus.queue_size
+                  : null;
+            const radeonEtaMin =
+              typeof activeRadeonQueue?.eta_minutes === 'number'
+                ? Math.round(activeRadeonQueue.eta_minutes)
+                : typeof poolStatus?.estimated_wait_minutes === 'number'
+                  ? Math.round(poolStatus.estimated_wait_minutes)
+                  : null;
             const disabledAccounts = new Set(state.colab_settings?.disabled_accounts || []);
             const readyCount = accounts.filter((a) => a.login === 'ready').length;
             const candidateGpus = KNOWN_COLAB_GPUS.filter((g) => !colabForm.gpu_order.includes(g));
@@ -1873,6 +1965,36 @@ export function ComputeView({
                     <span className="rounded-md bg-surface-3 px-1.5 py-0.5 font-mono text-[11.5px] font-medium text-ink-2 tabular-nums">
                       {isColabPool ? '15–96G' : `${p.vram_gib}G`}
                     </span>
+                    {p.id === 'radeon' && snap?.login === 'ready' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const curIdle = radeonGuard?.idle_stop_sec ?? state.gateway?.settings?.radeon_idle_stop_sec ?? 3600;
+                          setRadeonIdleStopMin(curIdle > 0 ? Math.max(5, Math.round(curIdle / 60)) : 0);
+                          setRadeonSchedOpen(true);
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11.5px] font-medium transition-colors ${
+                          radeonGuard?.schedule?.state === 'ready'
+                            ? 'border-ok/50 bg-ok-soft text-ok'
+                            : radeonGuard?.schedule
+                              ? 'border-info/50 bg-info-soft text-info'
+                              : 'border-line bg-surface text-ink-2 hover:border-ink hover:text-ink'
+                        }`}
+                        title={tx(
+                          'Schedule 0-credit pre-warm queue & configure 1h idle auto-stop',
+                          '预约零扣分提前占坑排队，并配置 1 小时空闲自动停机保积分',
+                        )}
+                      >
+                        <HugeiconsIcon icon={PlayIcon} className="h-3 w-3" />
+                        {radeonGuard?.schedule?.state === 'scheduled'
+                          ? tx('Scheduled', '已预约')
+                          : radeonGuard?.schedule?.state === 'triggered'
+                            ? tx('Pre-warming', '预约排队中')
+                            : radeonGuard?.schedule?.state === 'ready'
+                              ? tx('Warm Ready', '预约就绪')
+                              : tx('Schedule', '预约排队')}
+                      </button>
+                    )}
                     {isColabPool && (
                       <button
                         type="button"
@@ -2186,24 +2308,63 @@ export function ComputeView({
                               : 'bg-surface-3 text-ink-3'
                       }`}
                       title={
-                        poolState === 'full'
+                        activeRadeonQueue?.eta_label
                           ? tx(
-                              'Radeon GPU pool is currently full. Deploying joins the official queue and auto-requeues until a slot opens or you cancel.',
-                              '当前 Radeon GPU 资源池已满；部署时 AetherHub 会自动加入官方队列并在掉队/满员时持续重排，直到抢到卡或手动取消',
+                              `Live queue ETA: ${activeRadeonQueue.eta_label}`,
+                              `实时排队预估：${activeRadeonQueue.eta_label}`,
                             )
-                          : poolState === 'available'
-                            ? tx('Slots available — deploys automatically without manual clicks', '当前资源池有空位，部署时将自动免手点开机')
-                            : undefined
+                          : poolState === 'full'
+                            ? tx(
+                                'Radeon GPU pool is currently full. Deploying joins the official 0-credit queue; consider Multi-GPU Race or Scheduled Pre-warm.',
+                                '当前 Radeon GPU 资源池已满；排队期零扣积分，建议开启多卡竞速或提前预约占坑。',
+                              )
+                            : poolState === 'available'
+                              ? tx('Slots available — deploys automatically without manual clicks', '当前资源池有空位，部署时将自动免手点开机')
+                              : undefined
                       }
                     >
-                      {poolState === 'full'
-                        ? tx(`Pool Full${poolFitCount !== null ? ` (${poolFitCount})` : ''}`, `池已满${poolFitCount !== null ? ` (${poolFitCount})` : ''}`)
-                        : poolState === 'tight'
-                          ? tx(`Tight${poolFitCount !== null ? ` (${poolFitCount})` : ''}`, `余量紧张${poolFitCount !== null ? ` (${poolFitCount})` : ''}`)
-                          : poolState === 'available'
-                            ? tx(`Open${poolFitCount !== null ? ` ${poolFitCount}` : ''}`, `空位${poolFitCount !== null ? ` ${poolFitCount}` : ''}`)
-                            : tx('Pool Unknown', '余量未知')}
+                      {radeonQPos !== null
+                        ? tx(
+                            `Queue #${radeonQPos}${radeonQSize ? `/${radeonQSize}` : ''}${radeonEtaMin ? ` · ~${radeonEtaMin}m` : ''}`,
+                            `排队 #${radeonQPos}${radeonQSize ? `/${radeonQSize}` : ''}${radeonEtaMin ? ` · 约${radeonEtaMin}分` : ''}`,
+                          )
+                        : poolState === 'full'
+                          ? tx(`Pool Full${poolFitCount !== null ? ` (${poolFitCount})` : ''}${radeonEtaMin ? ` · ~${radeonEtaMin}m` : ''}`, `池已满${poolFitCount !== null ? ` (${poolFitCount})` : ''}${radeonEtaMin ? ` · 约${radeonEtaMin}分` : ''}`)
+                          : poolState === 'tight'
+                            ? tx(`Tight${poolFitCount !== null ? ` (${poolFitCount})` : ''}`, `余量紧张${poolFitCount !== null ? ` (${poolFitCount})` : ''}`)
+                            : poolState === 'available'
+                              ? tx(`Open${poolFitCount !== null ? ` ${poolFitCount}` : ''}`, `空位${poolFitCount !== null ? ` ${poolFitCount}` : ''}`)
+                              : tx('Pool Unknown', '余量未知')}
                     </span>
+                  )}
+                  {p.id === 'radeon' && effectiveRuntime === 'running' && radeonGuard && (
+                    <button
+                      type="button"
+                      disabled={radeonLockBusy}
+                      onClick={() => void toggleRadeonLock(!radeonGuard.locked)}
+                      className={`rounded-md border px-1.5 py-0.5 text-[11.5px] font-medium leading-snug tabular-nums transition-colors disabled:opacity-45 ${
+                        radeonGuard.locked
+                          ? 'border-info/40 bg-info-soft text-info hover:opacity-85'
+                          : 'border-line bg-surface text-ink-3 hover:border-ink hover:text-ink'
+                      }`}
+                      title={
+                        radeonGuard.locked
+                          ? tx('Locked: idle auto-stop disabled. Click to unlock.', '已锁卡：不会因空闲自动停机。点击解锁恢复保积分保护。')
+                          : tx(
+                              `Idle guard active (${Math.round((radeonGuard.idle_stop_sec || 3600) / 60)}m). Click to lock GPU.`,
+                              `空闲 ${Math.round((radeonGuard.idle_stop_sec || 3600) / 60)} 分钟自动停机保积分（活跃负载自动顺延）。点击锁卡永久保活。`,
+                            )
+                      }
+                    >
+                      {radeonGuard.locked
+                        ? tx('Locked · Unlock', '已锁卡 · 解锁')
+                        : radeonGuard.idle_stop_sec > 0
+                          ? tx(
+                              `Idle ${Math.round(radeonGuard.idle_stop_sec / 60)}m · Lock`,
+                              `空闲${Math.round(radeonGuard.idle_stop_sec / 60)}m停 · 锁卡`,
+                            )
+                          : tx('Auto-stop Off · Lock', '未设自动停 · 锁卡')}
+                    </button>
                   )}
                   {hourlyRate !== null && hourlyRate > 0 && (
                     <span className="rounded-md bg-warn-soft px-1.5 py-0.5 font-mono text-[11.5px] font-medium leading-snug text-warn tabular-nums">
@@ -3644,6 +3805,161 @@ export function ComputeView({
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {radeonSchedOpen && (
+        <div className="modal-scrim" onClick={() => setRadeonSchedOpen(false)}>
+          <div
+            className="modal-card w-full max-w-[440px] space-y-3.5 p-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-line pb-2.5">
+              <div>
+                <h3 className="text-[15px] font-semibold text-ink">
+                  {tx('Radeon Pre-warm Schedule & Idle Guard', 'Radeon 48GB 预约占坑与空闲保积分')}
+                </h3>
+                <p className="mt-0.5 text-[12px] text-ink-3">
+                  {tx(
+                    'Queuing costs 0 credits. Pre-warm ahead of work and auto-stop if idle.',
+                    '排队期间零扣积分，可提前自动占坑，开机后无人使用自动关机保积分。',
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRadeonSchedOpen(false)}
+                className="btn btn-quiet size-7"
+                aria-label={tx('Close', '关闭')}
+              >
+                <HugeiconsIcon icon={Cancel01Icon} className="h-4 w-4" />
+              </button>
+            </div>
+
+            {state.radeon_guard?.schedule && (
+              <div className="rounded-lg border border-info/30 bg-info-soft/50 p-3 text-[12.5px] space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-info">
+                    {state.radeon_guard.schedule.state === 'scheduled'
+                      ? tx('Scheduled Pre-warm Pending', '已预约提前排队（等待触发）')
+                      : state.radeon_guard.schedule.state === 'triggered'
+                        ? tx('Pre-warm Queue Active', '预约已触发 · 零扣分排队中')
+                        : tx('Pre-warmed GPU Ready', '预约 GPU 已就绪')}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={radeonSchedBusy}
+                    onClick={() => void cancelRadeonSchedule()}
+                    className="rounded border border-err-line bg-surface px-2 py-0.5 text-[11.5px] font-medium text-err hover:bg-err-soft disabled:opacity-45"
+                  >
+                    {tx('Cancel', '取消预约')}
+                  </button>
+                </div>
+                {state.radeon_guard.schedule.message && (
+                  <p className="text-ink-2">{state.radeon_guard.schedule.message}</p>
+                )}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <div className="text-[12.5px] font-medium text-ink-2">
+                {tx('When do you plan to use Radeon 48GB?', '计划几点开始用 Radeon 48GB？')}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  { label: tx('Start Now', '立刻占坑'), delayMin: 0 },
+                  { label: tx('Ready in 2.5h', '2.5 小时后用'), targetOffsetMin: 150 },
+                  { label: tx('Ready in 4h', '4 小时后用'), targetOffsetMin: 240 },
+                ].map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    disabled={radeonSchedBusy}
+                    onClick={() => {
+                      if (typeof preset.delayMin === 'number') {
+                        void saveRadeonSchedule({ delayMinutes: preset.delayMin });
+                      } else {
+                        void saveRadeonSchedule({ targetReadyAt: Date.now() / 1000 + preset.targetOffsetMin! * 60 });
+                      }
+                    }}
+                    className="rounded-lg border border-line-2 bg-surface px-2.5 py-2 text-[12px] font-medium text-ink hover:border-ink disabled:opacity-45"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                <label className="text-[12px] text-ink-3 shrink-0">{tx('Target time', '指定就绪时刻')}</label>
+                <input
+                  type="time"
+                  value={radeonTargetTime}
+                  onChange={(e) => setRadeonTargetTime(e.target.value)}
+                  className="rounded-md border border-line-2 bg-surface px-2 py-1 font-mono text-[12.5px] text-ink"
+                />
+                <select
+                  value={radeonLeadMin}
+                  onChange={(e) => setRadeonLeadMin(Number(e.target.value))}
+                  className="rounded-md border border-line-2 bg-surface px-2 py-1 text-[12px] text-ink"
+                >
+                  <option value={90}>{tx('Lead 90m', '提前 90 分排')}</option>
+                  <option value={120}>{tx('Lead 120m', '提前 120 分排')}</option>
+                  <option value={150}>{tx('Lead 150m (Rec)', '提前 150 分排（推荐）')}</option>
+                  <option value={180}>{tx('Lead 180m', '提前 180 分排')}</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-1.5 border-t border-line pt-3">
+              <div className="flex items-center justify-between text-[12.5px]">
+                <span className="font-medium text-ink-2">
+                  {tx('Auto-stop if idle (credit guard)', '开机后无人使用自动关机（保积分）')}
+                </span>
+                <select
+                  value={radeonIdleStopMin}
+                  onChange={(e) => setRadeonIdleStopMin(Number(e.target.value))}
+                  className="rounded-md border border-line-2 bg-surface px-2 py-1 text-[12px] text-ink"
+                >
+                  <option value={30}>{tx('30 min', '30 分钟')}</option>
+                  <option value={60}>{tx('60 min (Default)', '60 分钟（默认）')}</option>
+                  <option value={120}>{tx('120 min', '120 分钟')}</option>
+                  <option value={0}>{tx('Disabled', '关闭自动停')}</option>
+                </select>
+              </div>
+              <p className="text-[11.5px] text-ink-4">
+                {tx(
+                  'Always probes live /v1 traffic, ComfyUI queue, and GPU usage before stopping.',
+                  '停机前会自动核查 /v1 请求、ComfyUI 队列与 GPU 占用，有真活在跑绝不打断。',
+                )}
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2 border-t border-line pt-3">
+              <button
+                type="button"
+                onClick={() => setRadeonSchedOpen(false)}
+                className="rounded-lg border border-line px-3 py-1.5 text-[12.5px] text-ink-2 hover:bg-surface-2"
+              >
+                {tx('Close', '关闭')}
+              </button>
+              <button
+                type="button"
+                disabled={radeonSchedBusy}
+                onClick={() => {
+                  const [hh, mm] = radeonTargetTime.split(':').map((v) => Number(v));
+                  const now = new Date();
+                  const target = new Date(now);
+                  target.setHours(Number.isFinite(hh) ? hh : 20, Number.isFinite(mm) ? mm : 0, 0, 0);
+                  if (target.getTime() <= now.getTime() + 60_000) {
+                    target.setDate(target.getDate() + 1);
+                  }
+                  void saveRadeonSchedule({ targetReadyAt: Math.floor(target.getTime() / 1000) });
+                }}
+                className="rounded-lg solid px-3.5 py-1.5 text-[12.5px] font-medium disabled:opacity-45"
+              >
+                {radeonSchedBusy ? tx('Saving…', '保存中…') : tx('Save Schedule', '确认预约排队')}
+              </button>
+            </div>
           </div>
         </div>
       )}

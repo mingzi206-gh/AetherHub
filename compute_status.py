@@ -147,11 +147,32 @@ def radeon(config):
                     res['unlimited_credits'] = True
                 if qinfo:
                     res['queue'] = qinfo
-                    if qinfo.get('queue_position') is not None or qinfo.get('phase'):
-                        res['pool_status'] = {
+                    qpos = qinfo.get('queue_position')
+                    qsize = qinfo.get('queue_size')
+                    qphase = str(qinfo.get('phase') or '').strip().lower()
+                    qst = str(qinfo.get('status') or inst.get('status') or '').strip().lower()
+                    p_state = ''
+                    if inst.get('ready') is True:
+                        p_state = 'available'
+                    elif qst in {'pool_full', 'pool_wait_full', 'launch_queue_full'} or (isinstance(qpos, int) and qpos >= 1) or qphase == 'waiting_for_gpu':
+                        p_state = 'full'
+                    elif qst in {'queued', 'allocating', 'starting', 'pending'}:
+                        p_state = 'tight'
+                    est_wait = None
+                    if isinstance(qpos, int) and qpos >= 1:
+                        est_wait = int(round(max(1.0, (qpos - 1) * 3.5)))
+                    elif p_state == 'full' and isinstance(qsize, int) and qsize >= 1:
+                        est_wait = int(round(max(1.0, qsize * 3.5)))
+                    if p_state or qpos is not None or qphase:
+                        pool_obj = {
                             k: qinfo[k] for k in ('status', 'phase', 'queue_position', 'queue_size', 'gpu_allocated')
                             if k in qinfo
                         }
+                        if p_state:
+                            pool_obj['state'] = p_state
+                        if est_wait is not None:
+                            pool_obj['estimated_wait_minutes'] = est_wait
+                        res['pool_status'] = pool_obj
                 return res
         res = snapshot(login_state, quota_state='unavailable')
         if login_state != 'unconfigured' or has_rcc or bool(cookies):
@@ -173,7 +194,17 @@ def radeon(config):
     quota = quota_value(credits, 'credits')
     result = snapshot('ready', runtime, quota, quota_state='unavailable')
     if extras.get('pool_status'):
-        result['pool_status'] = extras['pool_status']
+        ps_obj = dict(extras['pool_status'])
+        qpos = data.get('queue_position')
+        qsize = data.get('queue_size')
+        if isinstance(qpos, int) and qpos >= 1:
+            ps_obj['queue_position'] = qpos
+            ps_obj['estimated_wait_minutes'] = int(round(max(1.0, (qpos - 1) * 3.5)))
+        if isinstance(qsize, int) and qsize >= 1:
+            ps_obj['queue_size'] = qsize
+            if 'estimated_wait_minutes' not in ps_obj and str(ps_obj.get('state') or '').lower() == 'full':
+                ps_obj['estimated_wait_minutes'] = int(round(max(1.0, qsize * 3.5)))
+        result['pool_status'] = ps_obj
     if extras.get('unlimited_credits'):
         result['unlimited_credits'] = True
     result['auto_launch'] = True

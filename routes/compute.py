@@ -330,6 +330,50 @@ def register(app, ctx):
         ctx.broadcast('state')
         return web.json_response(res)
 
+    async def radeon_guard_get(request):
+        rec = getattr(ctx, 'reconciler', None)
+        if rec is None:
+            return web.json_response({'ok': True, 'guard': {'locked': False, 'idle_stop_sec': 3600, 'schedule': None}, 'queue': {}})
+        return web.json_response({
+            'ok': True,
+            'guard': rec.guard_snapshot(),
+            'queue': rec.queue_status_snapshot(),
+        })
+
+    async def radeon_lock_set(request):
+        rec = getattr(ctx, 'reconciler', None)
+        if rec is None:
+            raise Attention('Radeon 守护器尚未初始化。')
+        body = await request.json()
+        if not isinstance(body, dict) or not isinstance(body.get('locked'), bool):
+            raise Attention('参数 locked 必须为布尔值（true/false）。')
+        res = await asyncio.to_thread(rec.set_instance_lock, bool(body['locked']))
+        return web.json_response(res)
+
+    async def radeon_schedule_set(request):
+        rec = getattr(ctx, 'reconciler', None)
+        if rec is None:
+            raise Attention('Radeon 守护器尚未初始化。')
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise Attention('预约排队请求格式无效。')
+        if 'idle_stop_sec' in body and ctx.delivery is not None:
+            try:
+                cur_gw = ctx.delivery.get_gateway_settings()
+                cur_gw['radeon_idle_stop_sec'] = body['idle_stop_sec']
+                ctx.delivery.set_gateway_settings(cur_gw)
+            except Exception:
+                pass
+        res = await asyncio.to_thread(rec.set_schedule, body)
+        return web.json_response(res)
+
+    async def radeon_schedule_cancel(request):
+        rec = getattr(ctx, 'reconciler', None)
+        if rec is None:
+            return web.json_response({'ok': True, 'cancelled': False})
+        res = await asyncio.to_thread(rec.cancel_schedule)
+        return web.json_response(res)
+
     async def auth_pair_start(request):
         try:
             body = await request.json()
@@ -585,6 +629,10 @@ def register(app, ctx):
     app.router.add_post('/api/compute/radeon/rcc/start', radeon_rcc_start)
     app.router.add_post('/api/compute/radeon/rcc/poll', radeon_rcc_poll)
     app.router.add_post('/api/compute/radeon/rcc/logout', radeon_rcc_logout)
+    app.router.add_get('/api/compute/radeon/guard', radeon_guard_get)
+    app.router.add_post('/api/compute/radeon/lock', radeon_lock_set)
+    app.router.add_post('/api/compute/radeon/schedule', radeon_schedule_set)
+    app.router.add_delete('/api/compute/radeon/schedule', radeon_schedule_cancel)
     app.router.add_get('/api/compute/auth/discover', auth_discover)
     app.router.add_post('/api/compute/auth/concierge/start', auth_concierge_start)
     app.router.add_post('/api/compute/auth/concierge/poll', auth_concierge_poll)

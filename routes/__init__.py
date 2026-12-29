@@ -24,6 +24,7 @@ class AppContext:
     colab_queue: Any = None
     cloud_tasks: Any = None
     auth_concierge: Any = None
+    reconciler: Any = None
 
 
 def register_all_routes(app, ctx: AppContext):
