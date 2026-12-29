@@ -346,7 +346,7 @@ export default function App() {
   };
 
   const updateInfo = liveUpdateInfo ?? state?.update ?? null;
-  const displayVersion = updateInfo?.current_version || state?.app_version || '0.5.1';
+  const displayVersion = updateInfo?.current_version || state?.app_version || '0.5.2';
 
   const handleCheckUpdateNow = async () => {
     if (checkingUpdate) return;
