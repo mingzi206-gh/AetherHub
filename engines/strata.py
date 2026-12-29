@@ -562,6 +562,7 @@ def main():
         if env.get('LD_LIBRARY_PATH'):
             ld_parts.append(env['LD_LIBRARY_PATH'])
         env['LD_LIBRARY_PATH'] = ':'.join(ld_parts)
+        env.setdefault('MALLOC_ARENA_MAX', '2')
 
         save('loading_model', backend=backend, context_length=cfg['context'])
         log_path = ROOT / 'server.log'
@@ -575,6 +576,10 @@ def main():
                 stderr=log,
                 start_new_session=True,
             )
+        try:
+            Path(f'/proc/{process.pid}/oom_score_adj').write_text('500', encoding='utf8')
+        except OSError:
+            pass
         (ROOT / 'server.pid').write_text(str(process.pid), encoding='utf8')
         (ROOT / 'server.meta.json').write_text(
             json.dumps(

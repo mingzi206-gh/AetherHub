@@ -1,5 +1,6 @@
 """Ideogram 4.6 dev Studio Web UI for Radeon 48G (AOTriton ROCm accel, async jobs, gallery, drag-drop & comparison)."""
 import base64
+import gc
 import io
 import os
 from pathlib import Path
@@ -9,6 +10,8 @@ import threading
 import time
 
 os.environ.setdefault('TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL', '1')
+os.environ.setdefault('MALLOC_ARENA_MAX', '2')
+os.environ.setdefault('PYTORCH_HIP_ALLOC_CONF', 'expandable_segments:True,garbage_collection_threshold:0.7')
 
 from aiohttp import web
 from PIL import Image
@@ -89,6 +92,8 @@ def _run_job(job_id: str, payload: dict):
             else:
                 width = int(width or 1024)
                 height = int(height or 1024)
+                if width * height > 2048 * 2048 or max(width, height) > 2560:
+                    raise ValueError(f'AetherHub Radeon OOM Guard：分辨率 {width}×{height} 超过安全上限（最大 2048×2048），已拦截以防容器 OOM 销毁。')
 
             job['stage'] = '加载 35GB 模型权重到显存…' if _state['pipe'] is None else '准备推理…'
             pipe, magic = _ensure_loaded(need_magic=use_magic)
@@ -141,6 +146,10 @@ def _run_job(job_id: str, payload: dict):
     except Exception as exc:
         print(f'[ideogram] error job={job_id}: {type(exc).__name__}: {exc}', flush=True)
         job.update(status='error', stage='生成失败', error=f'{type(exc).__name__}: {exc}')
+    finally:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 HTML_PAGE = r'''<!doctype html>

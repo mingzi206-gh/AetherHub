@@ -489,6 +489,26 @@ async def forward(request):
     is_probe = request.method == 'GET' and request.path in _PROBE_PATHS
     try:
         body = await request.read()
+        if request.method == 'POST' and request.path in ('/prompt', '/api/prompt') and body:
+            try:
+                from compute import radeon_h3_guard
+                prompt_payload = json.loads(body.decode('utf-8'))
+            except Exception:
+                prompt_payload = None
+            if isinstance(prompt_payload, dict):
+                decision = radeon_h3_guard.inspect_h3_prompt(prompt_payload)
+                if decision.get('action') == 'block':
+                    log.warning(
+                        'Blocked unsafe Radeon MiniMax-H3 prompt before forwarding: %s',
+                        decision.get('body', {}).get('error', {}).get('details', ''),
+                    )
+                    return web.json_response(decision['body'], status=int(decision.get('status', 400)))
+                if decision.get('action') == 'clamp' and isinstance(decision.get('payload'), dict):
+                    log.warning(
+                        'Clamped Radeon MiniMax-H3 prompt to safe 55 GiB bounds: %s',
+                        '; '.join(decision.get('adjustments') or []),
+                    )
+                    body = json.dumps(decision['payload'], ensure_ascii=False).encode('utf-8')
         identity, queue = await relay.open(
             'http',
             is_probe=is_probe,

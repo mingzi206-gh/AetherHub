@@ -411,8 +411,13 @@ env.update({
     'STREAMLIT_SERVER_ADDRESS': '127.0.0.1',
     'STREAMLIT_SERVER_PORT': str(PORT),
     'PORT': str(PORT),
-    'PYTORCH_HIP_ALLOC_CONF': 'expandable_segments:True',
+    'MALLOC_ARENA_MAX': '2',
+    'PYTORCH_HIP_ALLOC_CONF': 'expandable_segments:True,garbage_collection_threshold:0.7',
 })
+try:
+    Path(f'/proc/{os.getpid()}/oom_score_adj').write_text('500', encoding='utf8')
+except OSError:
+    pass
 if not is_official_hf:
     for _tok_key in ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'HF_HUB_TOKEN'):
         env.pop(_tok_key, None)
@@ -458,8 +463,14 @@ if not is_official_hf:
     for _tok_key in ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'HF_HUB_TOKEN'):
         os.environ.pop(_tok_key, None)
     os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
-os.environ.setdefault('PYTORCH_HIP_ALLOC_CONF', 'expandable_segments:True')
+os.environ.setdefault('MALLOC_ARENA_MAX', '2')
+os.environ.setdefault('PYTORCH_HIP_ALLOC_CONF', 'expandable_segments:True,garbage_collection_threshold:0.7')
+try:
+    Path(f'/proc/{os.getpid()}/oom_score_adj').write_text('500', encoding='utf8')
+except OSError:
+    pass
 
+import gc
 if isinstance(TRUST_REMOTE_CODE_CFG, bool):
     trust_remote_code = TRUST_REMOTE_CODE_CFG
 else:
@@ -484,13 +495,16 @@ if torch.cuda.is_available():
 
 
 def generate(prompt, negative_prompt, width, height, steps, guidance, seed):
+    w, h = int(width), int(height)
+    if OFFLOAD and (w * h > 2048 * 2048 or max(w, h) > 2560):
+        raise gr.Error(f'AetherHub Radeon OOM Guard：分辨率 {w}×{h} 超过 55 GiB 容器安全上限（最大 2048×2048），请调低分辨率以免容器 OOM 销毁。')
     gen = None
     if int(seed) >= 0:
         gen = torch.Generator(device='cuda' if torch.cuda.is_available() else 'cpu').manual_seed(int(seed))
     kwargs = {
         'prompt': prompt,
-        'width': int(width),
-        'height': int(height),
+        'width': w,
+        'height': h,
         'num_inference_steps': int(steps),
         'guidance_scale': float(guidance),
     }
@@ -498,8 +512,13 @@ def generate(prompt, negative_prompt, width, height, steps, guidance, seed):
         kwargs['negative_prompt'] = negative_prompt
     if gen is not None:
         kwargs['generator'] = gen
-    out = pipe(**kwargs)
-    return out.images[0]
+    try:
+        out = pipe(**kwargs)
+        return out.images[0]
+    finally:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 with gr.Blocks(title=f'{REPO_ID} · AetherHub') as demo:
@@ -725,6 +744,8 @@ weights_dir = str(default_w) if (default_w / 'text_encoder/model.safetensors').i
 py = '/opt/venv/bin/python3' if pathlib.Path('/opt/venv/bin/python3').is_file() else 'python3'
 env = dict(os.environ)
 env['TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL'] = '1'
+env.setdefault('MALLOC_ARENA_MAX', '2')
+env.setdefault('PYTORCH_HIP_ALLOC_CONF', 'expandable_segments:True,garbage_collection_threshold:0.7')
 env['IDEOGRAM_WEIGHTS_DIR'] = weights_dir
 env['IDEOGRAM_PORT'] = str(PORT)
 env['IDEOGRAM_OUT_DIR'] = str(root / 'outputs')
@@ -733,6 +754,10 @@ with (root / 'ideogram46.log').open('ab') as log:
         [py, '-u', str(root / 'webui.py')],
         cwd=str(root), env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True,
     )
+try:
+    pathlib.Path(f'/proc/{proc.pid}/oom_score_adj').write_text('500', encoding='utf8')
+except OSError:
+    pass
 (root / 'ideogram46.pid').write_text(str(proc.pid), encoding='utf8')
 result = {'pid': proc.pid, 'weights_dir': weights_dir}
 """

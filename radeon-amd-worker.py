@@ -80,6 +80,28 @@ def _cgroup_cpu_cores():
     return max(2, min(16, os.cpu_count() or 8))
 
 
+def _cgroup_memory_limit_bytes():
+    """Return container cgroup hard RAM ceiling in bytes, or None when unbounded."""
+    for p in ('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'):
+        try:
+            raw = Path(p).read_text(encoding='utf8').strip()
+            if raw and raw != 'max':
+                val = int(raw)
+                if 0 < val < (1 << 50):
+                    return val
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _mark_child_oom_sacrificial(pid: int, score: int = 500):
+    """Raise child process oom_score_adj so Linux OOM killer spares Jupyter/container PID 1."""
+    try:
+        Path(f'/proc/{int(pid)}/oom_score_adj').write_text(str(int(score)), encoding='utf8')
+    except OSError:
+        pass
+
+
 def engine(client, save, cfg=None):
     runtime = ROOT / 'runtime'
     runtime.mkdir(exist_ok=True)
@@ -376,11 +398,29 @@ def main():
             LD_LIBRARY_PATH=str(binary.parent) + ':/opt/rocm/lib:/opt/rocm/lib64:' + env.get('LD_LIBRARY_PATH', ''),
             HIP_VISIBLE_DEVICES='0',
         )
+        env.setdefault('MALLOC_ARENA_MAX', '2')
         help_text = ''
         try:
             help_text = subprocess.run([str(binary), '--help'], capture_output=True, text=True, env=env, timeout=15).stdout
         except Exception:
             pass
+        # On cgroup-limited containers (e.g., Radeon 55 GiB RAM), large GGUFs (>=45% of cgroup RAM)
+        # fault gigabytes of file page cache into cgroup accounting when mmap'd, triggering container OOM kills.
+        cgroup_limit = _cgroup_memory_limit_bytes()
+        total_weight_bytes = int(cfg['artifact'].get('bytes') or 0) + mmproj_bytes
+        if total_weight_bytes <= 0 and model.is_file():
+            try:
+                total_weight_bytes = model.stat().st_size + (mmproj_path.stat().st_size if mmproj_path and mmproj_path.is_file() else 0)
+            except OSError:
+                total_weight_bytes = 0
+        if (
+            cgroup_limit is not None
+            and cgroup_limit <= 64 * (1024 ** 3)
+            and total_weight_bytes >= int(cgroup_limit * 0.45)
+            and '--no-mmap' in help_text
+            and '--no-mmap' not in args
+        ):
+            args.append('--no-mmap')
         plans = build_oom_fallback_plans(args, cfg['context'], supports_fit='--fit' in help_text)
         log_path = ROOT / 'server.log'
         base = 'http://127.0.0.1:' + str(cfg['remote_port'])
@@ -394,10 +434,12 @@ def main():
                 process = subprocess.Popen(
                     plan_args, env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True
                 )
+            _mark_child_oom_sacrificial(process.pid, 500)
             (ROOT / 'server.pid').write_text(str(process.pid), encoding='utf8')
             exited_oom = False
             for _ in range(300):
-                if process.poll() is not None:
+                rc = process.poll()
+                if rc is not None:
                     tail = ''
                     try:
                         with log_path.open('rb') as lf:
@@ -405,7 +447,7 @@ def main():
                             tail = lf.read(65536).decode('utf8', errors='replace')
                     except OSError:
                         pass
-                    if is_oom_log(tail) and plan_idx + 1 < len(plans):
+                    if (is_oom_log(tail) or rc in (-9, 137)) and plan_idx + 1 < len(plans):
                         exited_oom = True
                         break
                     last_line = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), '')

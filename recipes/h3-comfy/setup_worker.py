@@ -223,6 +223,356 @@ DEFAULT_T2VA_WORKFLOW_UI = {
 }
 
 
+def _build_vertical_workflow_ui():
+    wf = json.loads(json.dumps(DEFAULT_T2VA_WORKFLOW_UI))
+    for node in wf.get('nodes') or []:
+        if node.get('type') == 'MiniMaxH3ImageToVideo':
+            vals = list(node.get('widgets_values') or [])
+            if len(vals) >= 4:
+                vals[1] = 480
+                vals[2] = 832
+                vals[3] = 73
+                node['widgets_values'] = vals
+    return wf
+
+
+AETHERHUB_OOM_GUARD_VERSION = 'v2-universal-55g'
+
+# Auto-installed ComfyUI custom node protecting Radeon 55 GiB cgroup containers from OOM kills across ALL models.
+RADEON_OOM_GUARD_NODE_SOURCE = r'''"""AetherHub Radeon 55 GiB cgroup OOM guard for ALL ComfyUI video & image models."""
+import copy
+import gc
+import json
+import logging
+import math
+import os
+from aiohttp import web
+
+NODE_CLASS_MAPPINGS = {}
+NODE_DISPLAY_NAME_MAPPINGS = {}
+
+H3_MAX_PIXELS = int(os.environ.get("AETHERHUB_RADEON_H3_MAX_PIXELS") or str(480 * 832))
+H3_MAX_LONG_EDGE = int(os.environ.get("AETHERHUB_RADEON_H3_MAX_LONG_EDGE") or "832")
+H3_MAX_FRAMES = int(os.environ.get("AETHERHUB_RADEON_H3_MAX_FRAMES") or "141")
+VID_MAX_PIXELS = int(os.environ.get("AETHERHUB_RADEON_VIDEO_MAX_PIXELS") or str(720 * 1280))
+VID_MAX_LONG_EDGE = int(os.environ.get("AETHERHUB_RADEON_VIDEO_MAX_LONG_EDGE") or "1280")
+VID_MAX_PIXEL_FRAMES = int(os.environ.get("AETHERHUB_RADEON_VIDEO_MAX_PIXEL_FRAMES") or str(720 * 1280 * 121))
+VID_MAX_FRAMES = int(os.environ.get("AETHERHUB_RADEON_VIDEO_MAX_FRAMES") or "241")
+IMG_MAX_BATCH_PIXELS = int(os.environ.get("AETHERHUB_RADEON_IMAGE_MAX_BATCH_PIXELS") or str(2048 * 2048))
+IMG_MAX_EDGE = int(os.environ.get("AETHERHUB_RADEON_IMAGE_MAX_EDGE") or "2560")
+
+CGROUP_ACTIVATE_GIB = float(os.environ.get("AETHERHUB_RADEON_CGROUP_ACTIVATE_GIB") or "64.0")
+RAM_RELIEF_RATIO = float(os.environ.get("AETHERHUB_RADEON_RAM_RELIEF_RATIO") or "0.72")
+RAM_HARD_REJECT_RATIO = float(os.environ.get("AETHERHUB_RADEON_RAM_HARD_REJECT_RATIO") or "0.92")
+
+H3_VIDEO_NODES = frozenset({"MiniMaxH3ImageToVideo", "EmptyMiniMaxH3LatentAV", "MiniMaxH3ReferenceToVideo"})
+H3_UPSCALE_NODES = frozenset({"MiniMaxH3LatentUpscaleWithModel"})
+_VIDEO_FRAME_KEYS = ("length", "num_frames", "frames", "video_length", "frame_count")
+_BATCH_KEYS = ("batch_size", "batch")
+_PRIMITIVE_INT_KEYS = ("value", "int", "number", "a", "x")
+_IMAGE_NODE_HINTS = ("latent", "image", "empty", "sampler", "flux", "sd3", "sdxl", "qwen", "wan", "video", "ltx", "hunyuan", "mochi", "cogvideo", "cosmos")
+_NON_GEN_HINTS = ("crop", "resize", "scale", "pad", "preview", "save", "load", "mask", "bbox", "region", "text", "font", "overlay", "composite")
+
+
+def _read_cgroup_int(paths):
+    for p in paths:
+        try:
+            raw = open(p, encoding="utf-8").read().strip()
+            if raw and raw != "max":
+                val = int(raw)
+                if val > 0:
+                    return val
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _cgroup_ram_stats():
+    limit = _read_cgroup_int(("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+    current = _read_cgroup_int(("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"))
+    if limit is not None and limit > (1 << 50):
+        limit = None
+    return limit, current
+
+
+def _guard_active():
+    env_mode = str(os.environ.get("AETHERHUB_RADEON_H3_GUARD") or os.environ.get("AETHERHUB_RADEON_OOM_GUARD") or "").strip().lower()
+    if env_mode == "off":
+        return False, None
+    limit, _ = _cgroup_ram_stats()
+    if limit is None:
+        return env_mode in ("block", "clamp"), None
+    limit_gib = limit / float(1024 ** 3)
+    return limit_gib <= CGROUP_ACTIVATE_GIB, limit_gib
+
+
+def _resolve_mode(payload):
+    extra = payload.get("extra_data") if isinstance(payload, dict) else None
+    if isinstance(extra, dict):
+        allow = extra.get("aetherhub_allow_unsafe_oom")
+        if allow is True or str(allow or "").strip().lower() in ("1", "true", "yes", "on"):
+            return "off"
+        req_mode = str(extra.get("aetherhub_oom_guard") or "").strip().lower()
+        if req_mode in ("block", "clamp", "off"):
+            return req_mode
+    env_mode = str(os.environ.get("AETHERHUB_RADEON_H3_GUARD") or os.environ.get("AETHERHUB_RADEON_OOM_GUARD") or "").strip().lower()
+    return env_mode if env_mode in ("block", "clamp", "off") else "block"
+
+
+def _safe_dims(w, h, max_pixels, max_long_edge, multiple=32):
+    w = max(multiple, int(w))
+    h = max(multiple, int(h))
+    if w * h <= max_pixels and max(w, h) <= max_long_edge:
+        return w, h
+    scale = min(1.0, math.sqrt(max_pixels / float(w * h)), max_long_edge / float(max(w, h)))
+    tw = min((max_long_edge // multiple) * multiple, max(multiple, int(round((w * scale) / multiple)) * multiple))
+    th = min((max_long_edge // multiple) * multiple, max(multiple, int(round((h * scale) / multiple)) * multiple))
+    while tw * th > max_pixels and (tw > multiple or th > multiple):
+        if tw >= th and tw > multiple:
+            tw -= multiple
+        elif th > multiple:
+            th -= multiple
+        else:
+            break
+    return max(multiple, tw), max(multiple, th)
+
+
+def _resolve_int(prompt, raw, depth=0):
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return int(raw)
+    if isinstance(raw, str):
+        try:
+            return int(float(raw.strip()))
+        except ValueError:
+            return None
+    if depth < 2 and isinstance(raw, list) and raw:
+        src = prompt.get(str(raw[0]))
+        if isinstance(src, dict) and isinstance(src.get("inputs"), dict):
+            for k in _PRIMITIVE_INT_KEYS:
+                if k in src["inputs"]:
+                    val = _resolve_int(prompt, src["inputs"][k], depth + 1)
+                    if val is not None:
+                        return val
+    return None
+
+
+def _classify(cls_type, inputs):
+    if cls_type in H3_VIDEO_NODES:
+        return "h3_video", "length"
+    if cls_type in H3_UPSCALE_NODES:
+        return "h3_upscale", None
+    if "width" not in inputs or "height" not in inputs:
+        return None, None
+    low = cls_type.lower()
+    fkey = next((k for k in _VIDEO_FRAME_KEYS if k in inputs), None)
+    if fkey is not None:
+        return "generic_video", fkey
+    if "video" in low and any(t in low for t in ("latent", "i2v", "t2v", "img2vid", "wan", "ltx", "hunyuan", "mochi", "cogvideo", "cosmos")):
+        return "generic_video", None
+    if any(t in low for t in _NON_GEN_HINTS) and "latent" not in low:
+        return None, None
+    if "batch_size" in inputs or any(t in low for t in _IMAGE_NODE_HINTS):
+        return "generic_image", None
+    return None, None
+
+
+def _inspect(payload, limit_gib):
+    if not isinstance(payload, dict) or not isinstance(payload.get("prompt"), dict):
+        return {"action": "allow"}
+    mode = _resolve_mode(payload)
+    if mode == "off":
+        return {"action": "allow"}
+    prompt = payload["prompt"]
+    gib_txt = f"{(limit_gib or 55.0):.0f}"
+    violations = []
+    node_errors = {}
+    clamped = copy.deepcopy(payload) if mode == "clamp" else None
+    clamped_prompt = clamped.get("prompt") if isinstance(clamped, dict) else None
+
+    def add_err(nid, cls_type, inp, msg, details, val):
+        violations.append((nid, cls_type, msg))
+        node_errors.setdefault(nid, {"errors": [], "dependent_outputs": [], "class_type": cls_type})["errors"].append({
+            "type": "aetherhub_radeon_oom_guard",
+            "message": msg,
+            "details": details,
+            "extra_info": {"input_name": inp, "received_value": val},
+        })
+
+    for raw_nid, node in prompt.items():
+        if not isinstance(node, dict):
+            continue
+        cls_type = str(node.get("class_type") or "").strip()
+        inputs = node.get("inputs")
+        if not cls_type or not isinstance(inputs, dict):
+            continue
+        tier, fkey = _classify(cls_type, inputs)
+        if tier is None:
+            continue
+        nid = str(raw_nid)
+        w = _resolve_int(prompt, inputs.get("width"))
+        h = _resolve_int(prompt, inputs.get("height"))
+        bkey = next((k for k in _BATCH_KEYS if k in inputs), None)
+        bsz = 1
+        if bkey is not None:
+            bv = _resolve_int(prompt, inputs.get(bkey))
+            if bv is not None and bv > 1:
+                bsz = bv
+
+        if tier in ("h3_video", "h3_upscale"):
+            if w and h and (w * h > H3_MAX_PIXELS or max(w, h) > H3_MAX_LONG_EDGE):
+                sw, sh = _safe_dims(w, h, H3_MAX_PIXELS, H3_MAX_LONG_EDGE, 32)
+                if mode == "clamp" and isinstance(clamped_prompt, dict):
+                    clamped_prompt[raw_nid]["inputs"]["width"] = sw
+                    clamped_prompt[raw_nid]["inputs"]["height"] = sh
+                else:
+                    add_err(nid, cls_type, "width", f"分辨率 {w}×{h} 超过 Radeon {gib_txt} GiB 容器 MiniMax-H3 安全上限 480×832 / 832×480", f"请改为 {sw}×{sh} 出片后再放大。", [w, h])
+            if tier == "h3_video":
+                length = _resolve_int(prompt, inputs.get("length"))
+                if length is not None and length > H3_MAX_FRAMES:
+                    if mode == "clamp" and isinstance(clamped_prompt, dict):
+                        clamped_prompt[raw_nid]["inputs"]["length"] = H3_MAX_FRAMES
+                    else:
+                        add_err(nid, cls_type, "length", f"帧数 length={length} 超过安全上限 {H3_MAX_FRAMES}", f"请将 length 控制在 {H3_MAX_FRAMES} 以内。", length)
+                if cls_type == "MiniMaxH3ReferenceToVideo" and str(inputs.get("ref_image_size") or "").strip().lower() == "max":
+                    if mode == "clamp" and isinstance(clamped_prompt, dict):
+                        clamped_prompt[raw_nid]["inputs"]["ref_image_size"] = "match"
+                    else:
+                        add_err(nid, cls_type, "ref_image_size", "ref_image_size='max' 会撑爆 55 GiB 容器内存", "请设为 'match'。", "max")
+        elif tier == "generic_video":
+            ew, eh = w, h
+            if w and h and (w * h > VID_MAX_PIXELS or max(w, h) > VID_MAX_LONG_EDGE or (w * h * bsz) > VID_MAX_PIXELS):
+                sw, sh = _safe_dims(w, h, max(1024, VID_MAX_PIXELS // max(1, bsz)), VID_MAX_LONG_EDGE, 16)
+                if mode == "clamp" and isinstance(clamped_prompt, dict):
+                    clamped_prompt[raw_nid]["inputs"]["width"] = sw
+                    clamped_prompt[raw_nid]["inputs"]["height"] = sh
+                    if bkey and bsz > 1:
+                        clamped_prompt[raw_nid]["inputs"][bkey] = 1
+                    ew, eh, bsz = sw, sh, 1
+                else:
+                    add_err(nid, cls_type, "width", f"视频节点 {cls_type} 分辨率 {w}×{h} 超过 Radeon {gib_txt} GiB 容器安全上限（<=720×1280 单批）", f"请降至 {sw}×{sh}。", [w, h, bsz])
+            fv = _resolve_int(prompt, inputs.get(fkey)) if fkey else None
+            if fv and ew and eh and (fv > VID_MAX_FRAMES or (ew * eh * fv * bsz) > VID_MAX_PIXEL_FRAMES):
+                sf = min(VID_MAX_FRAMES, max(17, VID_MAX_PIXEL_FRAMES // max(1, ew * eh * bsz)))
+                if mode == "clamp" and isinstance(clamped_prompt, dict) and fkey:
+                    clamped_prompt[raw_nid]["inputs"][fkey] = sf
+                else:
+                    add_err(nid, cls_type, fkey or "length", f"视频节点 {cls_type} 时空负载 {ew}×{eh}×{fv} 帧超过容器安全预算", f"请将 {fkey or 'length'} 控制在 {sf} 以内。", fv)
+        elif tier == "generic_image" and w and h:
+            if (w * h * bsz) > IMG_MAX_BATCH_PIXELS or max(w, h) > IMG_MAX_EDGE:
+                if w * h <= IMG_MAX_BATCH_PIXELS and max(w, h) <= IMG_MAX_EDGE and bsz > 1:
+                    sb, sw, sh = max(1, IMG_MAX_BATCH_PIXELS // (w * h)), w, h
+                else:
+                    sb = 1
+                    sw, sh = _safe_dims(w, h, IMG_MAX_BATCH_PIXELS, IMG_MAX_EDGE, 16)
+                if mode == "clamp" and isinstance(clamped_prompt, dict):
+                    clamped_prompt[raw_nid]["inputs"]["width"] = sw
+                    clamped_prompt[raw_nid]["inputs"]["height"] = sh
+                    if bkey:
+                        clamped_prompt[raw_nid]["inputs"][bkey] = sb
+                else:
+                    add_err(nid, cls_type, "width", f"生图节点 {cls_type} 像素总量 {w}×{h}×batch {bsz} 超过 Radeon {gib_txt} GiB 容器安全上限", f"请降至 {sw}×{sh} (batch={sb})。", [w, h, bsz])
+
+    if mode == "clamp":
+        return {"action": "clamp", "payload": clamped}
+    if not violations:
+        return {"action": "allow"}
+    return {
+        "action": "block",
+        "body": {
+            "error": {
+                "type": "aetherhub_radeon_oom_guard",
+                "message": f"AetherHub Radeon OOM 红线拦截：{violations[0][2]}。已拦截以避免容器 OOM 销毁退回排队。",
+                "details": "; ".join(f"node #{n} ({c}): {m}" for n, c, m in violations),
+                "extra_info": {"guard": "radeon_cgroup_oom"},
+            },
+            "node_errors": node_errors,
+        },
+    }
+
+
+def _check_and_relieve_cgroup_memory(limit_gib):
+    limit, current = _cgroup_ram_stats()
+    if not (limit and current):
+        return True, 0.0
+    ratio = current / float(limit)
+    if ratio >= RAM_RELIEF_RATIO:
+        try:
+            import comfy.model_management as mm
+            logging.info(
+                "[AetherHub OOM Guard] cgroup RAM %.1f/%.1f GiB (>= %.0f%%); unloading cached models",
+                current / float(1024 ** 3),
+                (limit_gib or limit / float(1024 ** 3)),
+                RAM_RELIEF_RATIO * 100.0,
+            )
+            mm.unload_all_models()
+            mm.soft_empty_cache()
+        except Exception:
+            pass
+        gc.collect()
+        limit2, current2 = _cgroup_ram_stats()
+        if limit2 and current2:
+            ratio = current2 / float(limit2)
+    return ratio < RAM_HARD_REJECT_RATIO, ratio
+
+
+def _install_guard():
+    active, limit_gib = _guard_active()
+    if not active:
+        return
+    try:
+        from server import PromptServer
+        srv = getattr(PromptServer, "instance", None)
+        if srv is None or getattr(srv, "_aetherhub_oom_guard_installed", False):
+            return
+        srv._aetherhub_oom_guard_installed = True
+
+        @web.middleware
+        async def _aetherhub_oom_guard_middleware(request, handler):
+            if request.method == "POST" and request.path in ("/prompt", "/api/prompt"):
+                try:
+                    data = await request.json()
+                except Exception:
+                    data = None
+                if isinstance(data, dict):
+                    res = _inspect(data, limit_gib)
+                    if res["action"] == "block":
+                        logging.warning("[AetherHub OOM Guard] %s", res["body"]["error"]["details"])
+                        return web.json_response(res["body"], status=400)
+                    if _resolve_mode(data) != "off":
+                        ok_ram, ratio = _check_and_relieve_cgroup_memory(limit_gib)
+                        if not ok_ram:
+                            return web.json_response({
+                                "error": {
+                                    "type": "aetherhub_radeon_oom_pressure",
+                                    "message": f"AetherHub Radeon 内存压力保护：容器 cgroup 内存已占 {ratio * 100:.0f}%，清理后仍逼近上限，已拒绝本次任务以保住热卡不被 OOM 销毁。",
+                                    "details": "请等待当前后台任务释放或点击 Free Memory 后重试。",
+                                    "extra_info": {"ram_ratio": round(ratio, 3)},
+                                },
+                                "node_errors": {},
+                            }, status=503)
+            return await handler(request)
+
+        srv.app.middlewares.insert(0, _aetherhub_oom_guard_middleware)
+
+        def _clamp_on_prompt(json_data):
+            if _resolve_mode(json_data) == "clamp":
+                res = _inspect(json_data, limit_gib)
+                if res.get("action") == "clamp" and isinstance(res.get("payload"), dict):
+                    return res["payload"]
+            return json_data
+
+        srv.add_on_prompt_handler(_clamp_on_prompt)
+        logging.info("[AetherHub OOM Guard] Universal cgroup guard active (limit=%.1f GiB)", limit_gib or 55.0)
+    except Exception as exc:
+        logging.warning("[AetherHub OOM Guard] Failed to install middleware: %s", exc)
+
+
+_install_guard()
+'''
+
+
 def _save_status(stage, **kwargs):
     payload = dict(stage=stage, updated_at=time.time(), **kwargs)
     tmp = ROOT / 'status.tmp'
@@ -476,6 +826,14 @@ def _write_comfy_config_and_workflows(weight_dir: Path):
         json.dumps(DEFAULT_T2VA_WORKFLOW_UI, ensure_ascii=False, indent=2),
         encoding='utf8',
     )
+    (wf_dir / 'MiniMax-H3-UltraHeretic-T2VA-4Step-Vertical-480x832.json').write_text(
+        json.dumps(_build_vertical_workflow_ui(), ensure_ascii=False, indent=2),
+        encoding='utf8',
+    )
+    guard_dir = COMFY_DIR / 'custom_nodes' / 'aetherhub_radeon_oom_guard'
+    guard_dir.mkdir(parents=True, exist_ok=True)
+    (guard_dir / '__init__.py').write_text(RADEON_OOM_GUARD_NODE_SOURCE, encoding='utf8')
+    (ROOT / '.aetherhub_guard_version').write_text(AETHERHUB_OOM_GUARD_VERSION, encoding='utf8')
 
 
 def _start_comfyui(remote_port: int):
@@ -494,6 +852,9 @@ def _start_comfyui(remote_port: int):
     log_f = (ROOT / 'comfyui.log').open('ab')
     env = dict(os.environ)
     env.setdefault('MIOPEN_FIND_MODE', 'FAST')
+    # Prevent glibc multi-thread malloc arena bloat & ROCm allocator GTT spill inside 55 GiB cgroup containers.
+    env.setdefault('MALLOC_ARENA_MAX', '2')
+    env.setdefault('PYTORCH_HIP_ALLOC_CONF', 'expandable_segments:True,garbage_collection_threshold:0.7')
     proc = subprocess.Popen(
         [
             PY, '-u', str(COMFY_DIR / 'main.py'),
@@ -513,6 +874,10 @@ def _start_comfyui(remote_port: int):
         env=env,
         start_new_session=True,
     )
+    try:
+        Path(f'/proc/{proc.pid}/oom_score_adj').write_text('500', encoding='utf8')
+    except OSError:
+        pass
     pid_file.write_text(str(proc.pid), encoding='utf8')
     for _ in range(120):
         try:

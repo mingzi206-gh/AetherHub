@@ -673,6 +673,11 @@ def _ensure_kagglesdk_request_types():
     class _StubQuotaReq:
         pass
 
+    class _StubDeleteReq:
+        def __init__(self):
+            self.user_name = ''
+            self.kernel_slug = ''
+
     ksdk = types.ModuleType('kagglesdk')
     kk = types.ModuleType('kagglesdk.kernels')
     kt = types.ModuleType('kagglesdk.kernels.types')
@@ -682,6 +687,7 @@ def _ensure_kagglesdk_request_types():
     kas.ApiGetKernelRequest = _StubGetReq
     kas.ApiSaveKernelRequest = _StubSaveReq
     kas.ApiGetAcceleratorQuotaStatisticsRequest = _StubQuotaReq
+    kas.ApiDeleteKernelRequest = _StubDeleteReq
     ke.KernelExecutionType = _StubExecType
     return patch.dict(sys.modules, {
         'kagglesdk': ksdk,
@@ -927,9 +933,9 @@ class KaggleHardeningTests(unittest.TestCase):
             self.assertEqual(res['method'], 'cancel_kernel_session')
             self.assertEqual(res['kernel_status'], 'CANCELLED')
 
-    def test_cancel_kaggle_never_passes_kernel_id_as_session_id_and_falls_back_to_quick_save(self):
+    def test_cancel_kaggle_never_passes_kernel_id_and_deletes_only_managed_wb_workers(self):
         cancel_calls = []
-        saved_reqs = []
+        delete_calls = []
 
         class _FakeKernelsApiClient:
             def get_kernel(self, req):
@@ -937,32 +943,21 @@ class KaggleHardeningTests(unittest.TestCase):
                     metadata=types.SimpleNamespace(
                         id=155709850,
                         ref=f'{req.user_name}/{req.kernel_slug}',
-                        title='TTS Shootout 20261228',
+                        title='Demo Kernel',
                         language='python',
-                        kernel_type='script',
+                        kernel_type='notebook',
                         is_private=True,
-                        enable_internet=True,
-                        dataset_data_sources=['chief/my-ds'],
-                        competition_data_sources=[],
-                        kernel_data_sources=[],
-                        model_data_sources=[],
-                        category_ids=[],
-                        docker_image='',
                     ),
-                    blob=types.SimpleNamespace(
-                        source='print("preserve exact user code")\n',
-                        language='python',
-                        kernel_type='script',
-                    ),
+                    blob=types.SimpleNamespace(source='print("hi")\n', language='python', kernel_type='notebook'),
                 )
 
             def cancel_kernel_session(self, req):
                 cancel_calls.append(req.kernel_session_id)
                 raise RuntimeError('403 Forbidden: session belongs to another user')
 
-            def save_kernel(self, req):
-                saved_reqs.append(req)
-                return types.SimpleNamespace(error='', version_number=12, kernel_id=155709850)
+            def delete_kernel(self, req):
+                delete_calls.append((req.user_name, req.kernel_slug))
+                return types.SimpleNamespace(error_message='')
 
         class _FakeKaggleClient:
             def __init__(self):
@@ -976,40 +971,103 @@ class KaggleHardeningTests(unittest.TestCase):
 
         api = MagicMock()
         api.build_kaggle_client.return_value = _FakeKaggleClient()
-        api.kernels_list.return_value = [types.SimpleNamespace(ref='chief/tts-shootout-20261228', id=155709850)]
+        api.kernels_list.return_value = [
+            types.SimpleNamespace(ref='chief/wb-qwen4-35b-32768-nb', id=155709850),
+            types.SimpleNamespace(ref='chief/tts-shootout-20261228', id=155709851),
+        ]
 
         with _ensure_kagglesdk_request_types():
-            # Case 1: kernel_id=155709850 + metadata.id=155709850 (no real session_id) -> MUST NOT call cancel_kernel_session!
+            # Case 1: AetherHub-managed wb-* worker without session_id -> NEVER sends kernel_id to cancel_kernel_session,
+            # deletes disposable wb-* kernel cleanly to genuinely free the 2-slot batch GPU quota!
             res = compute_kaggle.cancel_kaggle_kernel_session(
                 api,
-                'chief/tts-shootout-20261228',
+                'chief/wb-qwen4-35b-32768-nb',
                 kernel_id=155709850,
                 raw_status={'id': 155709850, 'status': 'QUEUED'},
             )
             self.assertEqual(cancel_calls, [])
             self.assertTrue(res['cancelled'])
-            self.assertEqual(res['method'], 'quick_save_draft')
-            self.assertEqual(len(saved_reqs), 1)
-            req_sent = saved_reqs[0]
-            self.assertEqual(req_sent.text, 'print("preserve exact user code")\n')
-            self.assertFalse(req_sent.enable_gpu)
-            self.assertFalse(req_sent.enable_tpu)
-            self.assertTrue(req_sent.is_private)
-            self.assertEqual(req_sent.dataset_data_sources, ['chief/my-ds'])
-            from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
-            self.assertEqual(req_sent.kernel_execution_type, KernelExecutionType.QUICK_SAVE)
+            self.assertEqual(res['method'], 'delete_managed_kernel')
+            self.assertEqual(delete_calls, [('chief', 'wb-qwen4-35b-32768-nb')])
 
-            # Case 2: stale explicit session_id hits 403 -> gracefully falls back to QUICK_SAVE draft cancel!
-            res2 = compute_kaggle.cancel_kaggle_kernel_session(
+            # Case 2: Personal user notebook (tts-shootout-20261228) without session_id -> NEVER deletes AND NEVER fake-cancels!
+            res_personal = compute_kaggle.cancel_kaggle_kernel_session(
                 api,
                 'chief/tts-shootout-20261228',
+                kernel_id=155709851,
+                raw_status={'id': 155709851, 'status': 'QUEUED'},
+            )
+            self.assertEqual(cancel_calls, [])
+            self.assertFalse(res_personal['cancelled'])
+            self.assertEqual(res_personal['reason'], 'personal_notebook_requires_manual_cancel')
+            self.assertEqual(delete_calls, [('chief', 'wb-qwen4-35b-32768-nb')])
+
+            # Case 3: Stale explicit session_id hits 403 on managed wb-* -> falls back cleanly to delete_managed_kernel
+            res_403 = compute_kaggle.cancel_kaggle_kernel_session(
+                api,
+                'chief/wb-qwen4-35b-32768-nb',
                 session_id=99999999,
                 kernel_id=155709850,
             )
             self.assertEqual(cancel_calls, [99999999])
-            self.assertTrue(res2['cancelled'])
-            self.assertEqual(res2['method'], 'quick_save_draft')
-            self.assertIn('403 Forbidden', res2.get('fallback_from', ''))
+            self.assertTrue(res_403['cancelled'])
+            self.assertEqual(res_403['method'], 'delete_managed_kernel')
+            self.assertIn('403 Forbidden', res_403.get('fallback_from', ''))
+
+    def test_stop_kaggle_handles_deleted_kernel_and_pushed_ref_surfaces_session_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn_file = Path(tmp) / 'conn.json'
+            conn_file.write_text(json.dumps({
+                'kernel_ref': 'chief/wb-qwen4-35b-32768-nb',
+                'kernel_id': 155709850,
+            }), encoding='utf8')
+            api = MagicMock()
+            api.get_config_value.return_value = 'chief'
+            api.kernels_status.return_value = {'status': 'QUEUED'}
+
+            cancel_fn = MagicMock(return_value={
+                'attempted': True,
+                'cancelled': True,
+                'method': 'delete_managed_kernel',
+                'reason': 'ok',
+                'session_id': None,
+            })
+            res = compute_kaggle.stop_kaggle(
+                {'workbench_root': tmp},
+                {'connection_file': str(conn_file)},
+                lambda _m: None,
+                threading.Event(),
+                kaggle_api_fn=lambda _c: api,
+                cancel_session_fn=cancel_fn,
+            )
+            self.assertEqual(res['state'], 'stopped')
+            self.assertEqual(res['kernel_status'], 'DELETED')
+            self.assertEqual(res['method'], 'delete_managed_kernel')
+            # Should NOT poll kernels_status again after deleting the managed kernel.
+            self.assertEqual(api.kernels_status.call_count, 1)
+
+            # Second stop after deletion hits 404 -> cleanly reports already_stopped/DELETED.
+            err_404 = RuntimeError('404 Not Found')
+            err_404.status = 404
+            api.kernels_status.side_effect = err_404
+            res_again = compute_kaggle.stop_kaggle(
+                {'workbench_root': tmp},
+                {'connection_file': str(conn_file)},
+                lambda _m: None,
+                threading.Event(),
+                kaggle_api_fn=lambda _c: api,
+                cancel_session_fn=cancel_fn,
+            )
+            self.assertEqual(res_again, {'state': 'already_stopped', 'kernel_status': 'DELETED'})
+
+        # pushed_kernel_ref surfaces Kaggle's 2-slot batch GPU quota message from response.error.
+        with self.assertRaises(Attention) as ctx:
+            compute_kaggle.pushed_kernel_ref(
+                types.SimpleNamespace(error='Maximum batch GPU session count of 2 reached.'),
+                'chief/wb-qwen4-35b-32768-nb',
+            )
+        self.assertIn('2 个批处理 GPU 会话', str(ctx.exception))
+        self.assertIn('Active Events', str(ctx.exception))
 
     def test_kaggle_api_falls_back_to_credentials_json_and_backfills_username(self):
         clean_env = {k: '' for k in ('KAGGLE_API_TOKEN', 'KAGGLE_USERNAME', 'KAGGLE_KEY', 'KAGGLE_CONFIG_DIR')}

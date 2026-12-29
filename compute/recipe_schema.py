@@ -139,7 +139,7 @@ BUILTIN_RECIPES: tuple[WebAppRecipe, ...] = (
         ),
         min_vram_gib=32,
         min_storage_gib=72,
-        description='Radeon 48GB 原生 ROCm ComfyUI：MiniMax-H3 FL2VA INT8 ConvRot + Ultra-Heretic 32B 去审查编码器 + 4步 Turbo / pi-H3 LoRA。',
+        description='Radeon 48GB 原生 ROCm ComfyUI：MiniMax-H3 FL2VA INT8 ConvRot + Ultra-Heretic 32B 去审查编码器 + 4步 Turbo / pi-H3 LoRA（内置 55 GiB cgroup OOM 护栏，安全红线 <= 480×832 / 832×480）。',
         apt_packages=('ffmpeg', 'aria2'),
         pip_packages=('av', 'aiohttp', 'safetensors'),
         worker_script='recipes/h3-comfy/setup_worker.py',

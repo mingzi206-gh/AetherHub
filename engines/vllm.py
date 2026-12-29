@@ -177,6 +177,15 @@ def main():
                 return explicit
             return str(os.environ.get('AETHERHUB_TRUST_REMOTE_CODE') or '').strip().lower() in {'1', 'true', 'yes', 'on'}
 
+        default_util = 0.90
+        for _cg_p in ('/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'):
+            try:
+                _cg_raw = Path(_cg_p).read_text(encoding='utf8').strip()
+                if _cg_raw and _cg_raw != 'max' and 0 < int(_cg_raw) <= 64 * (1024 ** 3):
+                    default_util = 0.85
+                    break
+            except (OSError, ValueError):
+                pass
         args = [
             py_exe, '-m', 'vllm.entrypoints.openai.api_server',
             '--model', str(repo),
@@ -184,7 +193,7 @@ def main():
             '--host', '127.0.0.1',
             '--port', str(port),
             '--max-model-len', str(cfg['context']),
-            '--gpu-memory-utilization', str(cfg.get('gpu_memory_utilization', 0.90)),
+            '--gpu-memory-utilization', str(cfg.get('gpu_memory_utilization', default_util)),
             '--api-key', api_key,
         ]
         if _resolve_trust_remote_code(cfg, artifact):
@@ -222,6 +231,8 @@ def main():
             if tokens.get('modelscope_token'):
                 env['MODELSCOPE_API_TOKEN'] = tokens['modelscope_token']
         env.setdefault('HF_HUB_CACHE', str(Path(cfg.get('weight_dir') or (ROOT / 'hf-cache'))))
+        env.setdefault('MALLOC_ARENA_MAX', '2')
+        env.setdefault('PYTORCH_HIP_ALLOC_CONF', 'expandable_segments:True,garbage_collection_threshold:0.7')
 
         save('loading_model', context_length=cfg['context'])
         log_path = ROOT / 'server.log'
@@ -229,6 +240,10 @@ def main():
             process = subprocess.Popen(
                 args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
             )
+        try:
+            Path(f'/proc/{process.pid}/oom_score_adj').write_text('500', encoding='utf8')
+        except OSError:
+            pass
         (ROOT / 'server.pid').write_text(str(process.pid), encoding='utf8')
         (ROOT / 'server.meta.json').write_text(
             json.dumps(
