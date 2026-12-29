@@ -646,17 +646,45 @@ def _ensure_kagglesdk_request_types():
             self.user_name = ''
             self.kernel_slug = ''
 
+    class _StubSaveReq:
+        def __init__(self):
+            self.id = 0
+            self.slug = ''
+            self.new_title = ''
+            self.text = ''
+            self.language = ''
+            self.kernel_type = ''
+            self.is_private = True
+            self.enable_gpu = False
+            self.enable_tpu = False
+            self.enable_internet = True
+            self.dataset_data_sources = []
+            self.competition_data_sources = []
+            self.kernel_data_sources = []
+            self.model_data_sources = []
+            self.category_ids = []
+            self.docker_image = ''
+            self.kernel_execution_type = None
+
+    class _StubExecType:
+        QUICK_SAVE = 'QUICK_SAVE'
+        SAVE_AND_RUN_ALL = 'SAVE_AND_RUN_ALL'
+
     ksdk = types.ModuleType('kagglesdk')
     kk = types.ModuleType('kagglesdk.kernels')
     kt = types.ModuleType('kagglesdk.kernels.types')
     kas = types.ModuleType('kagglesdk.kernels.types.kernels_api_service')
+    ke = types.ModuleType('kagglesdk.kernels.types.kernels_enums')
     kas.ApiCancelKernelSessionRequest = _StubCancelReq
     kas.ApiGetKernelRequest = _StubGetReq
+    kas.ApiSaveKernelRequest = _StubSaveReq
+    ke.KernelExecutionType = _StubExecType
     return patch.dict(sys.modules, {
         'kagglesdk': ksdk,
         'kagglesdk.kernels': kk,
         'kagglesdk.kernels.types': kt,
         'kagglesdk.kernels.types.kernels_api_service': kas,
+        'kagglesdk.kernels.types.kernels_enums': ke,
     })
 
 
@@ -848,7 +876,7 @@ class KaggleHardeningTests(unittest.TestCase):
             class _FakeKernelsApiClient:
                 def get_kernel(self, req):
                     self.last_get = (req.user_name, req.kernel_slug)
-                    return types.SimpleNamespace(metadata=types.SimpleNamespace(id=556677))
+                    return types.SimpleNamespace(metadata=types.SimpleNamespace(id=155709850, kernel_session_id=556677))
 
                 def cancel_kernel_session(self, req):
                     cancel_calls.append(req.kernel_session_id)
@@ -894,6 +922,90 @@ class KaggleHardeningTests(unittest.TestCase):
             self.assertEqual(res['state'], 'stopped')
             self.assertEqual(res['method'], 'cancel_kernel_session')
             self.assertEqual(res['kernel_status'], 'CANCELLED')
+
+    def test_cancel_kaggle_never_passes_kernel_id_as_session_id_and_falls_back_to_quick_save(self):
+        cancel_calls = []
+        saved_reqs = []
+
+        class _FakeKernelsApiClient:
+            def get_kernel(self, req):
+                return types.SimpleNamespace(
+                    metadata=types.SimpleNamespace(
+                        id=155709850,
+                        ref=f'{req.user_name}/{req.kernel_slug}',
+                        title='TTS Shootout 20261228',
+                        language='python',
+                        kernel_type='script',
+                        is_private=True,
+                        enable_internet=True,
+                        dataset_data_sources=['chief/my-ds'],
+                        competition_data_sources=[],
+                        kernel_data_sources=[],
+                        model_data_sources=[],
+                        category_ids=[],
+                        docker_image='',
+                    ),
+                    blob=types.SimpleNamespace(
+                        source='print("preserve exact user code")\n',
+                        language='python',
+                        kernel_type='script',
+                    ),
+                )
+
+            def cancel_kernel_session(self, req):
+                cancel_calls.append(req.kernel_session_id)
+                raise RuntimeError('403 Forbidden: session belongs to another user')
+
+            def save_kernel(self, req):
+                saved_reqs.append(req)
+                return types.SimpleNamespace(error='', version_number=12, kernel_id=155709850)
+
+        class _FakeKaggleClient:
+            def __init__(self):
+                self.kernels = types.SimpleNamespace(kernels_api_client=_FakeKernelsApiClient())
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        api = MagicMock()
+        api.build_kaggle_client.return_value = _FakeKaggleClient()
+        api.kernels_list.return_value = [types.SimpleNamespace(ref='chief/tts-shootout-20261228', id=155709850)]
+
+        with _ensure_kagglesdk_request_types():
+            # Case 1: kernel_id=155709850 + metadata.id=155709850 (no real session_id) -> MUST NOT call cancel_kernel_session!
+            res = compute_kaggle.cancel_kaggle_kernel_session(
+                api,
+                'chief/tts-shootout-20261228',
+                kernel_id=155709850,
+                raw_status={'id': 155709850, 'status': 'QUEUED'},
+            )
+            self.assertEqual(cancel_calls, [])
+            self.assertTrue(res['cancelled'])
+            self.assertEqual(res['method'], 'quick_save_draft')
+            self.assertEqual(len(saved_reqs), 1)
+            req_sent = saved_reqs[0]
+            self.assertEqual(req_sent.text, 'print("preserve exact user code")\n')
+            self.assertFalse(req_sent.enable_gpu)
+            self.assertFalse(req_sent.enable_tpu)
+            self.assertTrue(req_sent.is_private)
+            self.assertEqual(req_sent.dataset_data_sources, ['chief/my-ds'])
+            from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+            self.assertEqual(req_sent.kernel_execution_type, KernelExecutionType.QUICK_SAVE)
+
+            # Case 2: stale explicit session_id hits 403 -> gracefully falls back to QUICK_SAVE draft cancel!
+            res2 = compute_kaggle.cancel_kaggle_kernel_session(
+                api,
+                'chief/tts-shootout-20261228',
+                session_id=99999999,
+                kernel_id=155709850,
+            )
+            self.assertEqual(cancel_calls, [99999999])
+            self.assertTrue(res2['cancelled'])
+            self.assertEqual(res2['method'], 'quick_save_draft')
+            self.assertIn('403 Forbidden', res2.get('fallback_from', ''))
 
     def test_kaggle_api_falls_back_to_credentials_json_and_backfills_username(self):
         clean_env = {k: '' for k in ('KAGGLE_API_TOKEN', 'KAGGLE_USERNAME', 'KAGGLE_KEY', 'KAGGLE_CONFIG_DIR')}

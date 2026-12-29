@@ -742,6 +742,130 @@ def _extract_field(obj, names):
     return None
 
 
+_SESSION_ID_FIELDS = (
+    'kernel_session_id',
+    'kernelSessionId',
+    'current_kernel_session_id',
+    'currentKernelSessionId',
+    'session_id',
+    'sessionId',
+)
+
+
+def _quick_save_cancel_kaggle_kernel(kernels_client, ref, *, kernel_id=None, emit=None) -> dict:
+    """Eject a QUEUED/RUNNING Kaggle GPU notebook cleanly via QUICK_SAVE with enable_gpu=False, preserving source."""
+    if not isinstance(ref, str) or '/' not in ref:
+        return {'attempted': False, 'cancelled': False, 'reason': 'invalid_ref', 'method': 'quick_save_draft'}
+    get_kernel_fn = getattr(kernels_client, 'get_kernel', None)
+    save_kernel_fn = getattr(kernels_client, 'save_kernel', None)
+    if not callable(get_kernel_fn) or not callable(save_kernel_fn):
+        return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'method': 'quick_save_draft'}
+    try:
+        from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest, ApiSaveKernelRequest
+        from kagglesdk.kernels.types.kernels_enums import KernelExecutionType
+    except (ImportError, AttributeError):
+        return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'method': 'quick_save_draft'}
+
+    owner, _, slug = ref.partition('/')
+    try:
+        get_req = ApiGetKernelRequest()
+        get_req.user_name = owner
+        get_req.kernel_slug = slug
+        k_resp = get_kernel_fn(get_req)
+    except Exception as exc:
+        return {
+            'attempted': True,
+            'cancelled': False,
+            'reason': 'get_kernel_failed',
+            'method': 'quick_save_draft',
+            'error': str(exc)[:200],
+        }
+
+    k_meta = _extract_field(k_resp, ('metadata',))
+    k_blob = _extract_field(k_resp, ('blob',))
+    source_text = _extract_field(k_blob, ('source', 'text'))
+    if not isinstance(source_text, str) or not source_text:
+        return {
+            'attempted': True,
+            'cancelled': False,
+            'reason': 'missing_kernel_source',
+            'method': 'quick_save_draft',
+            'error': '未能读取远端 Notebook 源码，为避免覆盖代码已放弃 QUICK_SAVE。',
+        }
+
+    save_req = ApiSaveKernelRequest()
+    resolved_kid = _positive_int(_extract_field(k_meta, ('id', 'kernel_id', 'kernelId'))) or _positive_int(kernel_id)
+    if resolved_kid is not None:
+        save_req.id = resolved_kid
+    save_req.slug = str(_extract_field(k_meta, ('ref', 'slug')) or ref)
+    title = _extract_field(k_meta, ('title',))
+    if isinstance(title, str) and title.strip():
+        save_req.new_title = title.strip()
+    save_req.text = source_text
+    lang = _extract_field(k_blob, ('language',)) or _extract_field(k_meta, ('language',)) or 'python'
+    if isinstance(lang, str) and lang.strip():
+        save_req.language = lang.strip().lower()
+    ktype = _extract_field(k_blob, ('kernel_type', 'kernelType')) or _extract_field(k_meta, ('kernel_type', 'kernelType')) or 'script'
+    if isinstance(ktype, str) and ktype.strip():
+        save_req.kernel_type = ktype.strip().lower()
+
+    is_priv = _extract_field(k_meta, ('is_private', 'isPrivate'))
+    save_req.is_private = True if is_priv is None else bool(is_priv)
+    enable_net = _extract_field(k_meta, ('enable_internet', 'enableInternet'))
+    if isinstance(enable_net, bool):
+        save_req.enable_internet = enable_net
+    for attr in (
+        'dataset_data_sources',
+        'competition_data_sources',
+        'kernel_data_sources',
+        'model_data_sources',
+        'category_ids',
+    ):
+        vals = _extract_field(k_meta, (attr,))
+        if isinstance(vals, list) and all(isinstance(v, str) for v in vals):
+            setattr(save_req, attr, list(vals))
+    docker_img = _extract_field(k_meta, ('docker_image', 'dockerImage'))
+    if isinstance(docker_img, str) and docker_img.strip():
+        save_req.docker_image = docker_img.strip()
+
+    # Force CPU quick-save draft so Kaggle immediately drops any QUEUED/RUNNING GPU allocation without losing code.
+    save_req.enable_gpu = False
+    save_req.enable_tpu = False
+    save_req.kernel_execution_type = KernelExecutionType.QUICK_SAVE
+
+    try:
+        save_resp = save_kernel_fn(save_req)
+    except Exception as exc:
+        return {
+            'attempted': True,
+            'cancelled': False,
+            'reason': 'quick_save_exception',
+            'method': 'quick_save_draft',
+            'error': str(exc)[:200],
+        }
+
+    err_msg = str(_extract_field(save_resp, ('error', 'error_message', 'errorMessage')) or '').strip()
+    if err_msg:
+        return {
+            'attempted': True,
+            'cancelled': False,
+            'reason': 'quick_save_error',
+            'method': 'quick_save_draft',
+            'error': err_msg[:200],
+        }
+    if callable(emit):
+        emit('已通过 Kaggle QUICK_SAVE（关闭 GPU、保留原源码）保存新草稿版本，将远端任务安全移出 GPU 队列。')
+    return {
+        'attempted': True,
+        'cancelled': True,
+        'reason': 'ok',
+        'method': 'quick_save_draft',
+        'session_id': None,
+        'kernel_id': resolved_kid,
+        'version_number': _positive_int(_extract_field(save_resp, ('version_number', 'versionNumber'))),
+    }
+
+
 def cancel_kaggle_kernel_session(
     api,
     ref,
@@ -751,27 +875,29 @@ def cancel_kaggle_kernel_session(
     raw_status=None,
     emit=None,
 ) -> dict:
-    """Cancel a running/queued Kaggle kernel session via kagglesdk native cancel_kernel_session with graceful fallback."""
+    """Cancel a running/queued Kaggle kernel session safely.
+
+    Never confuses Notebook ``kernel_id`` (``ApiKernelMetadata.id``) with a run's ``kernel_session_id``
+    (which causes HTTP 403 Forbidden by hitting unrelated sessions). Uses native ``cancel_kernel_session``
+    only when an explicit session ID is present, and falls back to ``KernelExecutionType.QUICK_SAVE``
+    (preserving ``blob.source`` with ``enable_gpu=False``) to cleanly eject QUEUED/RUNNING GPU runs.
+    """
     if not hasattr(api, 'build_kaggle_client'):
         return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': None}
 
+    known_kernel_id = _positive_int(kernel_id)
     target_session_id = (
         _positive_int(session_id)
-        or _positive_int(_extract_field(raw_status, ('kernel_session_id', 'kernelSessionId', 'session_id', 'sessionId', 'id')))
-        or _positive_int(kernel_id)
+        or _positive_int(_extract_field(raw_status, _SESSION_ID_FIELDS))
     )
-
-    try:
-        from kagglesdk.kernels.types.kernels_api_service import ApiCancelKernelSessionRequest
-    except (ImportError, AttributeError):
-        return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': target_session_id}
 
     try:
         with api.build_kaggle_client() as kaggle_client:
             kernels_ns = getattr(kaggle_client, 'kernels', None)
             kernels_client = getattr(kernels_ns, 'kernels_api_client', None)
             cancel_fn = getattr(kernels_client, 'cancel_kernel_session', None)
-            if not callable(cancel_fn):
+            save_fn = getattr(kernels_client, 'save_kernel', None)
+            if not callable(cancel_fn) and not callable(save_fn):
                 return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': target_session_id}
 
             if target_session_id is None and isinstance(ref, str) and '/' in ref:
@@ -785,12 +911,11 @@ def cancel_kaggle_kernel_session(
                         get_req.kernel_slug = slug
                         k_resp = get_kernel_fn(get_req)
                         k_meta = _extract_field(k_resp, ('metadata',))
-                        target_session_id = _positive_int(
-                            _extract_field(
-                                k_meta,
-                                ('kernel_session_id', 'kernelSessionId', 'current_kernel_session_id', 'session_id', 'id'),
-                            )
-                        )
+                        meta_kid = _positive_int(_extract_field(k_meta, ('id', 'kernel_id', 'kernelId')))
+                        if meta_kid is not None and known_kernel_id is None:
+                            known_kernel_id = meta_kid
+                        # Strictly read session-ID fields ONLY — NEVER k_meta.id (that is kernel_id!).
+                        target_session_id = _positive_int(_extract_field(k_meta, _SESSION_ID_FIELDS))
                     except Exception:
                         pass
 
@@ -800,34 +925,69 @@ def cancel_kaggle_kernel_session(
                     for item in items:
                         item_ref = str(_extract_field(item, ('ref',)) or '')
                         if item_ref.lower() == str(ref or '').lower():
-                            target_session_id = _positive_int(
-                                _extract_field(item, ('kernel_session_id', 'kernelSessionId', 'session_id', 'id'))
-                            )
+                            # Strictly read session-ID fields ONLY — NEVER item.id (that is kernel_id!).
+                            target_session_id = _positive_int(_extract_field(item, _SESSION_ID_FIELDS))
                             if target_session_id is not None:
                                 break
                 except Exception:
                     pass
 
-            if target_session_id is None:
-                return {'attempted': False, 'cancelled': False, 'reason': 'missing_session_id', 'session_id': None}
+            # Defense in depth: if a caller accidentally passed kernel_id without an explicit session_id, do not send it.
+            if session_id is None and target_session_id is not None and known_kernel_id is not None and target_session_id == known_kernel_id:
+                target_session_id = None
 
-            req = ApiCancelKernelSessionRequest()
-            req.kernel_session_id = target_session_id
-            resp = cancel_fn(req)
-            err_msg = str(_extract_field(resp, ('error_message', 'errorMessage', 'error')) or '').strip()
-            if err_msg:
+            cancel_err = None
+            if target_session_id is not None and callable(cancel_fn):
+                try:
+                    from kagglesdk.kernels.types.kernels_api_service import ApiCancelKernelSessionRequest
+                    req = ApiCancelKernelSessionRequest()
+                    req.kernel_session_id = target_session_id
+                    resp = cancel_fn(req)
+                    err_msg = str(_extract_field(resp, ('error_message', 'errorMessage', 'error')) or '').strip()
+                    if not err_msg:
+                        return {
+                            'attempted': True,
+                            'cancelled': True,
+                            'method': 'cancel_kernel_session',
+                            'reason': 'ok',
+                            'session_id': target_session_id,
+                        }
+                    cancel_err = err_msg[:200]
+                except (ImportError, AttributeError):
+                    cancel_err = None
+                except Exception as exc:
+                    cancel_err = str(exc)[:200]
+
+            # Fallback: Kaggle's public API does not expose kernel_session_id on ApiKernelMetadata/ApiSaveKernelResponse,
+            # or the cached session_id may be rejected (e.g. 403). Save a CPU QUICK_SAVE draft preserving blob.source.
+            qs_res = _quick_save_cancel_kaggle_kernel(
+                kernels_client,
+                ref,
+                kernel_id=known_kernel_id,
+                emit=emit,
+            )
+            if qs_res.get('cancelled'):
+                if cancel_err:
+                    qs_res['fallback_from'] = cancel_err
+                return qs_res
+
+            if cancel_err:
                 return {
                     'attempted': True,
                     'cancelled': False,
                     'reason': 'api_error',
                     'session_id': target_session_id,
-                    'error': err_msg[:200],
+                    'error': cancel_err,
+                    'quick_save_reason': qs_res.get('reason'),
                 }
+            if not callable(cancel_fn):
+                return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': None}
             return {
-                'attempted': True,
-                'cancelled': True,
-                'reason': 'ok',
-                'session_id': target_session_id,
+                'attempted': bool(qs_res.get('attempted')),
+                'cancelled': False,
+                'reason': qs_res.get('reason') if qs_res.get('attempted') else 'missing_session_id',
+                'session_id': None,
+                'error': qs_res.get('error', ''),
             }
     except (ImportError, AttributeError):
         return {'attempted': False, 'cancelled': False, 'reason': 'sdk_unsupported', 'session_id': target_session_id}
@@ -932,7 +1092,8 @@ def stop_kaggle(
             emit=emit,
         )
         if res.get('cancelled'):
-            emit('已调用 Kaggle 官方接口 cancel_kernel_session 取消远端会话，等待平台确认释放 GPU。')
+            if res.get('method') != 'quick_save_draft':
+                emit('已调用 Kaggle 官方接口 cancel_kernel_session 取消远端会话，等待平台确认释放 GPU。')
         return res
 
     native_cancel_res = None
@@ -949,7 +1110,7 @@ def stop_kaggle(
                     'cache': 'Temporary model cache will be downloaded again',
                 }
                 if native_cancel_res and native_cancel_res.get('cancelled'):
-                    out['method'] = 'cancel_kernel_session'
+                    out['method'] = native_cancel_res.get('method') or 'cancel_kernel_session'
                     out['session_id'] = native_cancel_res.get('session_id')
                 return out
             if status == 'ERROR':
@@ -957,32 +1118,34 @@ def stop_kaggle(
                     return {
                         'state': 'stopped',
                         'kernel_status': status,
-                        'method': 'cancel_kernel_session',
+                        'method': native_cancel_res.get('method') or 'cancel_kernel_session',
                         'session_id': native_cancel_res.get('session_id'),
                     }
                 raise Attention('Kaggle任务已结束，但不是正常完成；请在平台检查输出保存情况。')
             if attempt == 9 and native_cancel_res is None:
-                emit('Kaggle 优雅停机超时未退出，正在自动升级调用 cancel_kernel_session 取消远端会话…')
+                emit('Kaggle 优雅停机超时未退出，正在自动升级取消远端会话…')
                 native_cancel_res = _try_native_cancel()
         raise Attention('Kaggle停止请求已发出，平台仍未确认结束；未标记GPU已关闭。')
 
-    # Tunnel absent/dead/404 or queued: directly call kagglesdk native cancel_kernel_session.
+    # Tunnel absent/dead/404 or queued: directly call kagglesdk native cancel (or QUICK_SAVE fallback).
     native_cancel_res = _try_native_cancel()
     if native_cancel_res.get('cancelled'):
+        cancel_method = native_cancel_res.get('method') or 'cancel_kernel_session'
+        done_states = {'COMPLETE', 'CANCELLED', 'CANCELED', 'ERROR', 'NEW'} if cancel_method == 'quick_save_draft' else {'COMPLETE', 'CANCELLED', 'CANCELED', 'ERROR'}
         for _ in range(30):
             if cancel.wait(3):
                 raise Stopped('已取消等待；Kaggle取消请求仍可能继续完成。')
             raw_status = api.kernels_status(ref)
             status = state_fn(raw_status)
-            if status in {'COMPLETE', 'CANCELLED', 'CANCELED', 'ERROR'}:
+            if status in done_states:
                 return {
                     'state': 'stopped',
                     'kernel_status': status,
-                    'method': 'cancel_kernel_session',
+                    'method': cancel_method,
                     'session_id': native_cancel_res.get('session_id'),
                     'cache': 'Temporary model cache will be downloaded again',
                 }
-        raise Attention('已调用 Kaggle cancel_kernel_session 取消会话，平台仍未确认结束；请在 Active Events 核对。')
+        raise Attention(f'已通过 Kaggle {cancel_method} 取消会话，平台仍未确认结束；请在 Active Events 核对。')
 
     reason = native_cancel_res.get('reason')
     if reason == 'sdk_unsupported':
