@@ -517,24 +517,28 @@ class C1ColabLeasesAndAppsTests(unittest.TestCase):
             ]
             reg, _ = self._make_registry(root, clock, runtimes)
 
-            # 1. Paid A100 without hard_ttl_minutes gets safe 120m default ceiling
+            # 1. Paid A100 without hard_ttl_minutes gets safe default ceiling (240m)
             a1 = reg.adopt_runtime(account='account2', endpoint='m-s-a100-def')
-            self.assertAlmostEqual(a1['lease']['hard_remaining_sec'], 120 * 60.0, delta=2.0)
+            self.assertAlmostEqual(
+                a1['lease']['hard_remaining_sec'],
+                colab_runtimes.DEFAULT_PAID_HARD_TTL_MINUTES * 60.0,
+                delta=2.0,
+            )
 
             # 2. Explicit positive hard_ttl_minutes is respected
             a2 = reg.adopt_runtime(account='account2', endpoint='m-s-h100-exp', hard_ttl_minutes=45)
             self.assertAlmostEqual(a2['lease']['hard_remaining_sec'], 45 * 60.0, delta=2.0)
 
-            # 3. Long explicit reservation (>120m) extends default hard TTL to match reservation instead of cutting early
-            a3 = reg.adopt_runtime(account='account2', endpoint='m-s-g4-long', reserve_minutes=180)
-            self.assertAlmostEqual(a3['lease']['hard_remaining_sec'], 180 * 60.0, delta=2.0)
+            # 3. Long explicit reservation (>default hard TTL) extends default hard TTL to match reservation
+            a3 = reg.adopt_runtime(account='account2', endpoint='m-s-g4-long', reserve_minutes=300)
+            self.assertAlmostEqual(a3['lease']['hard_remaining_sec'], 300 * 60.0, delta=2.0)
 
             # 4. Free T4 without hard_ttl_minutes stays uncapped by paid default
             a4 = reg.adopt_runtime(account='account1', endpoint='m-s-free-t4')
             self.assertIsNone(a4['lease']['hard_ttl_at'])
 
-            # 5. Advancing past 120m forces teardown of A100 even if a hung task stays in active_task_endpoints
-            clock.advance(121 * 60.0)
+            # 5. Advancing past default hard TTL forces teardown of A100 even if a hung task stays in active_task_endpoints
+            clock.advance((colab_runtimes.DEFAULT_PAID_HARD_TTL_MINUTES + 1) * 60.0)
             acts = reg.tick_leases(
                 active_task_endpoints={'m-s-a100-def', 'm-s-free-t4'},
                 min_tick_interval_sec=0,
@@ -722,6 +726,64 @@ class C1ColabLeasesAndAppsTests(unittest.TestCase):
                 remaining_eps = {x['endpoint'] for x in reg.leases_snapshot()}
                 self.assertNotIn('m-s-paid-2', remaining_eps)
                 self.assertIn('m-s-broken-1', remaining_eps)
+
+    def test_reservation_and_idle_defer_when_comfyui_or_deploy_active_and_lock_disables_teardown(self):
+        compile(colab_runtimes._ACTION_SNIPPET, '<colab_runtimes_action>', 'exec')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = _FakeClock()
+            runtimes = [
+                {'account': 'token.account2.json', 'endpoint': 'm-s-comfy-a100', 'runtime_id': 'rc1', 'accelerator': 'A100', 'ccu_balance': 500.0},
+                {'account': 'token.account2.json', 'endpoint': 'm-s-deploy-a100', 'runtime_id': 'rc2', 'accelerator': 'A100', 'ccu_balance': 500.0},
+                {'account': 'token.account2.json', 'endpoint': 'm-s-locked-a100', 'runtime_id': 'rc3', 'accelerator': 'A100', 'ccu_balance': 500.0},
+            ]
+            workload_flags = {'m-s-comfy-a100': {'gpu_busy': False, 'worker_busy': True}}
+
+            def workload_runner(mode, payload):
+                if mode == 'keepalive':
+                    ep = payload.get('endpoint')
+                    if payload.get('probe_workload') and ep in workload_flags:
+                        return {'ok': True, **workload_flags[ep]}
+                    return {'ok': True}
+                return None
+
+            reg, calls = self._make_registry(root, clock, runtimes, runner_override=workload_runner)
+            reg.adopt_runtime(account='account2', endpoint='m-s-comfy-a100', reserve_minutes=45, idle_release_sec=1800)
+            reg.adopt_runtime(account='account2', endpoint='m-s-deploy-a100', reserve_minutes=45, idle_release_sec=1800)
+            reg.adopt_runtime(account='account2', endpoint='m-s-locked-a100', reserve_minutes=45, hard_ttl_minutes=60)
+            locked = reg.update_lease('m-s-locked-a100', auto_unassign=False)
+            self.assertFalse(locked['lease']['auto_unassign'])
+
+            # Advance past 45m initial reservation (simulating ComfyUI booting right at minute 45!)
+            clock.advance(46 * 60.0)
+            acts = reg.tick_leases(
+                active_deploy_endpoints={'m-s-deploy-a100'},
+                min_tick_interval_sec=0,
+            )
+            unassigned = [c for c in calls if c[0] == 'unassign']
+            self.assertEqual(unassigned, [])
+            self.assertTrue(
+                any(a['endpoint'] == 'm-s-comfy-a100' and a['action'] == 'reservation_deferred_active' for a in acts),
+                acts,
+            )
+            # ComfyUI reservation automatically extended by +30m
+            comfy_lease = next(x for x in reg.leases_snapshot() if x['endpoint'] == 'm-s-comfy-a100')
+            self.assertGreaterEqual(comfy_lease['remaining_sec'], 29 * 60.0)
+
+            # Advance past 60m hard TTL on locked runtime -> still MUST NOT unassign while locked!
+            clock.advance(20 * 60.0)
+            reg.tick_leases(active_deploy_endpoints={'m-s-deploy-a100'}, min_tick_interval_sec=0)
+            self.assertEqual([c for c in calls if c[0] == 'unassign'], [])
+            self.assertIn('m-s-locked-a100', {x['endpoint'] for x in reg.leases_snapshot()})
+
+            # Once ComfyUI finishes & GPU/workers become truly idle past the extended reservation, it cleanly unassigns
+            workload_flags['m-s-comfy-a100'] = {'gpu_busy': False, 'worker_busy': False}
+            clock.advance(35 * 60.0)
+            acts2 = reg.tick_leases(active_deploy_endpoints={'m-s-deploy-a100'}, min_tick_interval_sec=0)
+            self.assertTrue(
+                any(a['endpoint'] == 'm-s-comfy-a100' and a['action'] == 'auto_unassign_reservation_expired' for a in acts2),
+                acts2,
+            )
 
 
 class C2NoPersonalHijackAndWarmRedeployTests(unittest.TestCase):

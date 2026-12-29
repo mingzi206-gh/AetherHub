@@ -291,6 +291,7 @@ export function ComputeView({
   const [loadingColab, setLoadingColab] = useState(false);
   const [savingColab, setSavingColab] = useState(false);
   const [togglingAcc, setTogglingAcc] = useState('');
+  const [togglingLeaseEp, setTogglingLeaseEp] = useState('');
   const colabPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const [colabAuthOpen, setColabAuthOpen] = useState(false);
@@ -701,6 +702,25 @@ export function ComputeView({
       onNotify(err instanceof Error ? err.message : tx('Failed to toggle account status', '切换账号状态失败'), 'error');
     } finally {
       setTogglingAcc('');
+    }
+  };
+
+  const toggleColabLeaseAutoUnassign = async (endpoint: string, currentlyAuto: boolean) => {
+    setTogglingLeaseEp(endpoint);
+    try {
+      await apiRequest('/api/colab/runtimes/lease', {
+        body: { endpoint, auto_unassign: !currentlyAuto },
+      });
+      await onRefreshState();
+      onNotify(
+        currentlyAuto
+          ? tx('Lease locked: keepalive only, auto-unassign disabled', '已锁定该卡：仅保活，绝不自动释卡')
+          : tx('Re-enabled auto-unassign protection for this runtime', '已恢复该卡的空闲自动释卡保护'),
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : tx('Failed to update lease policy', '更新租约策略失败'), 'error');
+    } finally {
+      setTogglingLeaseEp('');
     }
   };
 
@@ -2319,16 +2339,42 @@ export function ComputeView({
                                 Pro
                               </span>
                             ) : null}
-                            {leaseBadgeText && (
-                              <span
-                                className={`truncate whitespace-nowrap rounded px-1 py-0.5 font-mono text-[10.5px] font-medium leading-none ${
-                                  leaseUrgent ? 'bg-warn-soft text-warn' : 'bg-info-soft text-info'
-                                }`}
-                                title={leaseTooltip}
+                            {primaryLease && primaryLease.auto_unassign === false ? (
+                              <button
+                                type="button"
+                                disabled={togglingLeaseEp === primaryLease.endpoint}
+                                onClick={() => void toggleColabLeaseAutoUnassign(primaryLease.endpoint, false)}
+                                className="shrink-0 whitespace-nowrap rounded bg-ok-soft px-1.5 py-0.5 font-mono text-[10.5px] font-medium leading-none text-ok transition-colors hover:opacity-80 disabled:opacity-50"
+                                title={`${leaseTooltip}\n${tx('Click to re-enable auto-unassign', '点击恢复自动释卡')}`}
                               >
-                                {leaseBadgeText}
-                              </span>
-                            )}
+                                {tx('Locked · Keepalive', '已锁定·仅保活')}
+                              </button>
+                            ) : leaseBadgeText ? (
+                              <>
+                                <span
+                                  className={`truncate whitespace-nowrap rounded px-1 py-0.5 font-mono text-[10.5px] font-medium leading-none ${
+                                    leaseUrgent ? 'bg-warn-soft text-warn' : 'bg-info-soft text-info'
+                                  }`}
+                                  title={leaseTooltip}
+                                >
+                                  {leaseBadgeText}
+                                </span>
+                                {primaryLease && (
+                                  <button
+                                    type="button"
+                                    disabled={togglingLeaseEp === primaryLease.endpoint}
+                                    onClick={() => void toggleColabLeaseAutoUnassign(primaryLease.endpoint, true)}
+                                    className="shrink-0 whitespace-nowrap rounded border border-line px-1 py-0.5 text-[10px] font-medium leading-none text-ink-3 transition-colors hover:border-ink hover:text-ink disabled:opacity-50"
+                                    title={tx(
+                                      'Lock this runtime (keepalive only, never auto-unassign)',
+                                      '锁定这张卡（仅保活，不自动释卡）',
+                                    )}
+                                  >
+                                    {tx('Lock', '锁卡')}
+                                  </button>
+                                )}
+                              </>
+                            ) : null}
                             {churnRisk === 'cooldown' ? (
                               <span
                                 className="shrink-0 whitespace-nowrap rounded border border-err-line/70 bg-err-soft px-1 py-0.5 font-mono text-[10.5px] font-medium leading-none text-err"

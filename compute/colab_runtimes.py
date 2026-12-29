@@ -28,7 +28,9 @@ ESTIMATED_CCU_PER_HOUR: dict[str, float] = {
     'CPU': 0.1,
 }
 HIGH_BURN_ACCELS = frozenset({'G4', 'H100', 'A100', 'L4', 'V100'})
-DEFAULT_PAID_HARD_TTL_MINUTES = 120.0
+DEFAULT_PAID_HARD_TTL_MINUTES = 240.0
+RESERVATION_ACTIVE_GRACE_SEC = 600.0   # 10m recent kernel/terminal activity defers reservation expiry
+RESERVATION_AUTO_EXTEND_SEC = 1800.0   # Auto-extend active reservation by 30m so work is never interrupted
 CHURN_WINDOW_SEC = 1800.0        # 30-minute sliding window for anti-churn detection
 CHURN_ELEVATED_COUNT = 2         # 2 assign/unassign events in 30m -> warn & prefer warm reuse
 CHURN_COOLDOWN_COUNT = 3         # >=3 events in 30m -> Colab T4-jail risk, trigger cooldown
@@ -175,6 +177,7 @@ from datetime import datetime, timezone
 import json, sys
 replica_root, wb_root, action, account, endpoint = sys.argv[1:6]
 exec_kernel_flag = str(sys.argv[6] if len(sys.argv) > 6 else '0').strip() in ('1', 'true', 'yes')
+probe_workload_flag = str(sys.argv[7] if len(sys.argv) > 7 else '0').strip() in ('1', 'true', 'yes')
 sys.path.insert(0, wb_root)
 from compute.colab_runtime import resolve_colab_helpers
 from colab_cli.client import Client, Prod
@@ -265,6 +268,68 @@ with sess:
                                     out['kernel_last_activity'] = round(max_act, 2)
                         except Exception:
                             pass
+                    try:
+                        tr = sess.get(p_url + '/api/terminals', params=params, headers=hdrs, timeout=6)
+                        if tr.ok:
+                            tlist = tr.json()
+                            if isinstance(tlist, list):
+                                out['terminals_count'] = len(tlist)
+                                max_t_act = None
+                                for t_item in tlist:
+                                    if not isinstance(t_item, dict):
+                                        continue
+                                    raw_ts = str(t_item.get('last_activity') or '').strip()
+                                    if raw_ts:
+                                        try:
+                                            dt = datetime.fromisoformat(raw_ts.replace('Z', '+00:00'))
+                                            if dt.tzinfo is None:
+                                                dt = dt.replace(tzinfo=timezone.utc)
+                                            ts_val = dt.timestamp()
+                                            if max_t_act is None or ts_val > max_t_act:
+                                                max_t_act = ts_val
+                                        except Exception:
+                                            pass
+                                if max_t_act is not None:
+                                    out['terminal_last_activity'] = round(max_t_act, 2)
+                    except Exception:
+                        pass
+                    if probe_workload_flag and not out.get('kernel_busy') and callable(execute_script):
+                        probe_code = (
+                            "import json, os, pathlib, subprocess\n"
+                            "gpu_apps = []\n"
+                            "try:\n"
+                            "    raw = subprocess.check_output(['nvidia-smi', '--query-compute-apps=pid,process_name,used_memory', '--format=csv,noheader'], text=True, timeout=6)\n"
+                            "    gpu_apps = [ln.strip() for ln in raw.splitlines() if ln.strip()]\n"
+                            "except Exception:\n"
+                            "    pass\n"
+                            "my_pid = os.getpid()\n"
+                            "markers = ('comfy', 'main.py', 'llama-server', 'vllm', 'aria2c', 'setup_worker', 'worker.py', 'colab_llama_worker', 'pip ', 'huggingface-cli', 'hf_transfer', 'modelscope', 'cloudflared')\n"
+                            "workers = []\n"
+                            "for p in pathlib.Path('/proc').iterdir():\n"
+                            "    if not p.name.isdigit() or int(p.name) == my_pid:\n"
+                            "        continue\n"
+                            "    try:\n"
+                            "        cmd = p.joinpath('cmdline').read_bytes().replace(b'\\x00', b' ').decode('utf8', 'ignore').strip()\n"
+                            "    except Exception:\n"
+                            "        continue\n"
+                            "    low = cmd.lower()\n"
+                            "    if any(m in low for m in markers) and 'aetherhub-workload-probe' not in low:\n"
+                            "        workers.append(cmd[:100])\n"
+                            "print('__AH_WL__=' + json.dumps({'gpu_busy': bool(gpu_apps), 'worker_busy': bool(workers), 'gpu_apps': gpu_apps[:5], 'workers': workers[:5]}))\n"
+                        )
+                        try:
+                            wl_out = execute_script(sess, p_url, p_tok, probe_code, timeout=12, filename='<aetherhub-workload-probe>')
+                            txt = wl_out if isinstance(wl_out, str) else json.dumps(wl_out, ensure_ascii=False)
+                            for ln in str(txt).splitlines():
+                                if '__AH_WL__=' in ln:
+                                    wl = json.loads(ln.split('__AH_WL__=', 1)[1].strip())
+                                    if isinstance(wl, dict):
+                                        out['gpu_busy'] = bool(wl.get('gpu_busy'))
+                                        out['worker_busy'] = bool(wl.get('worker_busy'))
+                                        out['workload_busy'] = bool(out['gpu_busy'] or out['worker_busy'])
+                                    break
+                        except Exception as wexc:
+                            out['workload_probe_warn'] = type(wexc).__name__
                     if exec_kernel_flag and not out.get('kernel_busy') and callable(execute_script):
                         try:
                             execute_script(sess, p_url, p_tok, "import time; print('ka', int(time.time()))", timeout=15, filename='<aetherhub-lease-ka>')
@@ -455,13 +520,14 @@ class ColabRuntimeRegistry:
             timeout = 45
         elif mode in {'unassign', 'keepalive'}:
             exec_flag = '1' if (mode == 'keepalive' and payload.get('exec_kernel')) else '0'
+            probe_flag = '1' if (mode == 'keepalive' and payload.get('probe_workload')) else '0'
             cmd = [
                 str(venv_py), '-B', '-X', 'utf8', '-c', _ACTION_SNIPPET,
                 str(replica_root), str(ROOT.resolve()),
                 mode, str(payload.get('account') or ''), str(payload.get('endpoint') or ''),
-                exec_flag,
+                exec_flag, probe_flag,
             ]
-            timeout = 30 if exec_flag == '1' else 25
+            timeout = 30 if (exec_flag == '1' or probe_flag == '1') else 25
         else:
             raise ValueError(f'Unknown Colab helper mode: {mode}')
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=_FLAGS)
@@ -883,6 +949,69 @@ class ColabRuntimeRegistry:
                 return clamped
             return cur
 
+    def update_lease(
+        self,
+        endpoint: str,
+        *,
+        auto_unassign: bool | None = None,
+        extend_minutes: float | None = None,
+        extend_hard_minutes: float | None = None,
+        sliding_idle_minutes: float | None = None,
+    ) -> dict:
+        """Update an existing Colab runtime lease (e.g., toggle auto_unassign lock or extend TTL)."""
+        clean_ep = str(endpoint or '').strip()
+        if not clean_ep or not ENDPOINT_RE.match(clean_ep):
+            raise Attention('无效的 Colab 运行时 endpoint。')
+        now = float(self._clock())
+        with self._lock:
+            lease = self._leases.get(clean_ep)
+            if not lease:
+                raise Attention('未找到该 Colab 运行时的托管租约，请先刷新或纳管。')
+            lease['last_activity_at'] = now
+            if isinstance(auto_unassign, bool):
+                lease['auto_unassign'] = auto_unassign
+            if extend_minutes is not None and float(extend_minutes) > 0:
+                mins = min(float(extend_minutes), 720.0)
+                lease['expires_at'] = max(float(lease.get('expires_at') or 0.0), now + mins * 60.0)
+            if extend_hard_minutes is not None and float(extend_hard_minutes) > 0:
+                h_mins = min(float(extend_hard_minutes), 720.0)
+                lease['hard_ttl_at'] = max(float(lease.get('hard_ttl_at') or 0.0), now + h_mins * 60.0)
+            if sliding_idle_minutes is not None and float(sliding_idle_minutes) >= 0:
+                lease['idle_release_sec'] = max(0, min(int(round(float(sliding_idle_minutes) * 60.0)), 86400))
+            self._save_store_locked()
+            formatted = self._format_lease(lease, now)
+        self.broadcast('state')
+        return {'ok': True, 'lease': formatted}
+
+    def _is_probe_workload_active(
+        self,
+        ep: str,
+        ka: dict | None,
+        *,
+        recent_window_sec: float,
+        now: float,
+    ) -> tuple[bool, str]:
+        """Return (is_active, reason) from live keepalive probe (kernel, GPU compute apps, workers, terminals)."""
+        if not isinstance(ka, dict):
+            return False, ''
+        if ka.get('kernel_busy') is True:
+            self.touch_activity(ep)
+            return True, 'kernel_busy'
+        if ka.get('gpu_busy') is True or ka.get('worker_busy') is True or ka.get('workload_busy') is True:
+            self.touch_activity(ep)
+            return True, 'gpu_or_worker_active'
+        raw_k_ts = ka.get('kernel_last_activity')
+        if isinstance(raw_k_ts, (int, float)) and raw_k_ts > 0:
+            updated = self._advance_last_activity(ep, float(raw_k_ts), now)
+            if recent_window_sec > 0 and (now - updated) < recent_window_sec:
+                return True, 'kernel_recent_activity'
+        raw_t_ts = ka.get('terminal_last_activity')
+        if isinstance(raw_t_ts, (int, float)) and raw_t_ts > 0:
+            updated_t = self._advance_last_activity(ep, float(raw_t_ts), now)
+            if recent_window_sec > 0 and (now - updated_t) < recent_window_sec:
+                return True, 'terminal_recent_activity'
+        return False, ''
+
     def _sync_kernel_activity(self, ep: str, ka: dict | None, idle_sec: int, now: float) -> tuple[bool, float]:
         """Inspect keepalive's /api/kernels fields; return (is_recently_active, updated_last_act)."""
         if not isinstance(ka, dict):
@@ -903,12 +1032,14 @@ class ColabRuntimeRegistry:
         *,
         active_task_endpoints: set[str] | frozenset[str] = frozenset(),
         active_service_endpoints: set[str] | frozenset[str] = frozenset(),
+        active_deploy_endpoints: set[str] | frozenset[str] = frozenset(),
+        active_deploy_accounts: set[str] | frozenset[str] = frozenset(),
         service_last_used_by_endpoint: dict[str, float] | None = None,
         min_tick_interval_sec: float = 20.0,
         keepalive_interval_sec: float = 240.0,
         kernel_keepalive_interval_sec: float = 1080.0,
     ) -> list[dict]:
-        """Enforce countdown reservation expiry, idle auto-unassign (kernel & /v1 aware), and dual-layer keep-alive."""
+        """Enforce workload-aware reservation expiry, idle auto-unassign (kernel/GPU/worker aware), and keep-alive."""
         now = float(self._clock())
         with self._lock:
             if not self._leases:
@@ -921,7 +1052,16 @@ class ColabRuntimeRegistry:
         opts = compute_colab.colab_settings(self.config)
         keepalive_enabled = bool(opts.get('keepalive_enabled', True))
         actions: list[dict] = []
-        active_set = set(active_task_endpoints or ()) | set(active_service_endpoints or ())
+        active_set = (
+            set(active_task_endpoints or ())
+            | set(active_service_endpoints or ())
+            | set(active_deploy_endpoints or ())
+        )
+        active_deploy_acc_set = {
+            _normalize_optional_account(a) or str(a or '').strip()
+            for a in (active_deploy_accounts or ())
+            if str(a or '').strip()
+        }
         svc_last_map = service_last_used_by_endpoint if isinstance(service_last_used_by_endpoint, dict) else {}
 
         for ep, lease in snapshot:
@@ -932,7 +1072,7 @@ class ColabRuntimeRegistry:
             auto_unassign = bool(lease.get('auto_unassign', True))
             hard_ttl_at = float(lease.get('hard_ttl_at') or 0.0)
 
-            # Absolute dead-man's switch: hard TTL ALWAYS enforces teardown even if a remote job hung!
+            # Absolute dead-man's switch: hard TTL enforces teardown only when auto_unassign is enabled
             if auto_unassign and hard_ttl_at > 0 and now >= hard_ttl_at:
                 actions.append(
                     self._safe_auto_unassign(
@@ -949,7 +1089,7 @@ class ColabRuntimeRegistry:
             if isinstance(svc_lu, (int, float)) and svc_lu > 0:
                 self._advance_last_activity(ep, float(svc_lu), now)
 
-            if ep in active_set:
+            if ep in active_set or (acc in active_deploy_acc_set):
                 last_ka = self._last_keepalive_ts.get(ep, 0.0)
                 if (now - last_ka) >= keepalive_interval_sec:
                     last_k = self._last_kernel_ka_ts.get(ep, 0.0)
@@ -969,7 +1109,7 @@ class ColabRuntimeRegistry:
                         self.touch_activity(ep)
                         actions.append({'endpoint': ep, 'action': 'keepalive_error', 'reason': type(exc).__name__})
                 else:
-                    # Sliding warm lease: reset idle clock while a detached cloud task or /v1 inference is active
+                    # Sliding warm lease: reset idle clock while a deployment, cloud task, or service is active
                     self.touch_activity(ep)
                 continue
 
@@ -980,6 +1120,32 @@ class ColabRuntimeRegistry:
             idle_sec = int(lease.get('idle_release_sec') or 0)
 
             if auto_unassign and expires_at > 0 and now >= expires_at:
+                # Never blindly murder an active GPU at reservation expiry: probe live kernel,
+                # GPU compute apps (ComfyUI / llama-server / vLLM), downloaders, and terminals first.
+                try:
+                    probe_ka = self._run_helper(
+                        'keepalive',
+                        {'account': acc, 'endpoint': ep, 'exec_kernel': False, 'probe_workload': True},
+                    )
+                    if isinstance(probe_ka, dict) and probe_ka.get('gone'):
+                        self._prune_dead_lease(ep, acc, accel)
+                        actions.append({'endpoint': ep, 'action': 'pruned_gone', **probe_ka})
+                        continue
+                    wl_active, wl_reason = self._is_probe_workload_active(
+                        ep, probe_ka, recent_window_sec=RESERVATION_ACTIVE_GRACE_SEC, now=now,
+                    )
+                    if wl_active:
+                        self._last_keepalive_ts[ep] = now
+                        self.touch_activity(ep, extend_minutes=RESERVATION_AUTO_EXTEND_SEC / 60.0)
+                        actions.append({
+                            'endpoint': ep,
+                            'action': 'reservation_deferred_active',
+                            'active_reason': wl_reason,
+                            **(probe_ka if isinstance(probe_ka, dict) else {}),
+                        })
+                        continue
+                except Exception:
+                    pass
                 actions.append(
                     self._safe_auto_unassign(
                         account=acc,
@@ -991,19 +1157,33 @@ class ColabRuntimeRegistry:
                 continue
 
             if auto_unassign and idle_sec > 0 and (now - last_act) >= idle_sec:
-                # Before tearing down for idle timeout, probe real Jupyter /api/kernels activity
-                # so actively running browser cells are never falsely killed.
-                kernel_active = False
+                # Before tearing down for idle timeout, probe real Jupyter /api/kernels, GPU compute apps,
+                # background servers/downloaders, and active terminals so live workflows are never killed.
                 try:
-                    probe_ka = self._run_helper('keepalive', {'account': acc, 'endpoint': ep, 'exec_kernel': False})
+                    probe_ka = self._run_helper(
+                        'keepalive',
+                        {'account': acc, 'endpoint': ep, 'exec_kernel': False, 'probe_workload': True},
+                    )
                     if isinstance(probe_ka, dict) and probe_ka.get('gone'):
                         self._prune_dead_lease(ep, acc, accel)
                         actions.append({'endpoint': ep, 'action': 'pruned_gone', **probe_ka})
                         continue
-                    kernel_active, _ = self._sync_kernel_activity(ep, probe_ka, idle_sec, now)
-                    if kernel_active:
+                    wl_active, wl_reason = self._is_probe_workload_active(
+                        ep, probe_ka, recent_window_sec=float(idle_sec), now=now,
+                    )
+                    if wl_active:
                         self._last_keepalive_ts[ep] = now
-                        actions.append({'endpoint': ep, 'action': 'idle_deferred_kernel_active', **probe_ka})
+                        act_name = (
+                            'idle_deferred_kernel_active'
+                            if wl_reason in {'kernel_busy', 'kernel_recent_activity'}
+                            else 'idle_deferred_workload_active'
+                        )
+                        actions.append({
+                            'endpoint': ep,
+                            'action': act_name,
+                            'active_reason': wl_reason,
+                            **(probe_ka if isinstance(probe_ka, dict) else {}),
+                        })
                         continue
                 except Exception:
                     pass

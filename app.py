@@ -737,6 +737,8 @@ def create_app(config=None, jobs=None):
             metrics_snap = metrics.snapshot()
             metrics_svcs = metrics_snap.get('services') if isinstance(metrics_snap, dict) else {}
             active_svc_endpoints: set[str] = set()
+            active_deploy_endpoints: set[str] = set()
+            active_deploy_accounts: set[str] = set()
             svc_last_used_by_ep: dict[str, float] = {}
             for sid, svc in (services_snap or {}).items():
                 if not isinstance(svc, dict) or svc.get('status') != 'ready':
@@ -746,6 +748,9 @@ def create_app(config=None, jobs=None):
                 _, ep, _, _ = compute_colab._resolve_colab_service_meta(config, svc)
                 if not ep:
                     continue
+                # Non-/v1 ready services (e.g., ComfyUI / WebApp) bypass gateway_v1 metrics; protect them while ready.
+                if str(svc.get('kind') or '').strip().lower() in {'image', 'webapp'}:
+                    active_svc_endpoints.add(ep)
                 m_info = metrics_svcs.get(sid) if isinstance(metrics_svcs, dict) else None
                 if isinstance(m_info, dict):
                     if int(m_info.get('inflight') or 0) > 0:
@@ -755,9 +760,32 @@ def create_app(config=None, jobs=None):
                         prev_lu = svc_last_used_by_ep.get(ep, 0.0)
                         if float(lu) > prev_lu:
                             svc_last_used_by_ep[ep] = float(lu)
+            with delivery.lock:
+                for batch in (delivery.data.get('batches') or {}).values():
+                    for row in (batch.get('rows') or []):
+                        if not isinstance(row, dict):
+                            continue
+                        if row.get('state') not in {'queued', 'running'}:
+                            continue
+                        if row.get('machine') not in {'colab-a100', 'colab-t4'}:
+                            continue
+                        row_ep = str(row.get('target_colab_endpoint') or '').strip()
+                        if row_ep:
+                            active_deploy_endpoints.add(row_ep)
+                        plan = row.get('placement_plan') if isinstance(row.get('placement_plan'), dict) else {}
+                        plan_ep = str(plan.get('target_colab_endpoint') or '').strip()
+                        if plan_ep:
+                            active_deploy_endpoints.add(plan_ep)
+                        row_acc = str(row.get('colab_account') or plan.get('target_colab_account') or '').strip()
+                        if row_acc:
+                            active_deploy_accounts.add(row_acc)
             tick_kwargs = {'active_task_endpoints': active_endpoints}
             if active_svc_endpoints:
                 tick_kwargs['active_service_endpoints'] = active_svc_endpoints
+            if active_deploy_endpoints:
+                tick_kwargs['active_deploy_endpoints'] = active_deploy_endpoints
+            if active_deploy_accounts:
+                tick_kwargs['active_deploy_accounts'] = active_deploy_accounts
             if svc_last_used_by_ep:
                 tick_kwargs['service_last_used_by_endpoint'] = svc_last_used_by_ep
             await asyncio.to_thread(
