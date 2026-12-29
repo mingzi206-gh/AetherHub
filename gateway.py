@@ -218,10 +218,29 @@ class Notebook:
         try:
             terminal = self.request('POST', 'api/terminals', json={}).json()['name']
             parsed = urlsplit(self.api)
-            connection = websocket.create_connection(self.api.replace('https://', 'wss://', 1) + 'terminals/websocket/' + terminal,
-                origin=parsed.scheme + '://' + parsed.netloc,
-                cookie='; '.join(c.name+'='+c.value for c in self.http.cookies),
-                header=['User-Agent: '+self.http.headers['User-Agent']], timeout=15)
+            ws_url = self.api.replace('https://', 'wss://', 1) + 'terminals/websocket/' + terminal
+            ws_headers = ['User-Agent: ' + self.http.headers['User-Agent']]
+            if self.http.headers.get('X-XSRFToken'):
+                ws_headers.append('X-XSRFToken: ' + str(self.http.headers['X-XSRFToken']))
+            ws_cookie = '; '.join(c.name + '=' + c.value for c in self.http.cookies)
+            last_ws_err = None
+            for ws_attempt in range(2):
+                try:
+                    connection = websocket.create_connection(
+                        ws_url,
+                        origin=parsed.scheme + '://' + parsed.netloc,
+                        cookie=ws_cookie,
+                        header=ws_headers,
+                        timeout=15,
+                    )
+                    last_ws_err = None
+                    break
+                except websocket.WebSocketException as ws_err:
+                    last_ws_err = ws_err
+                    if ws_attempt == 0:
+                        time.sleep(1.5)
+            if last_ws_err is not None:
+                raise last_ws_err
             connection.settimeout(2)
             connection.send(json.dumps(['stdin', 'stty -echo\n']))
             try:

@@ -670,6 +670,9 @@ def _ensure_kagglesdk_request_types():
         QUICK_SAVE = 'QUICK_SAVE'
         SAVE_AND_RUN_ALL = 'SAVE_AND_RUN_ALL'
 
+    class _StubQuotaReq:
+        pass
+
     ksdk = types.ModuleType('kagglesdk')
     kk = types.ModuleType('kagglesdk.kernels')
     kt = types.ModuleType('kagglesdk.kernels.types')
@@ -678,6 +681,7 @@ def _ensure_kagglesdk_request_types():
     kas.ApiCancelKernelSessionRequest = _StubCancelReq
     kas.ApiGetKernelRequest = _StubGetReq
     kas.ApiSaveKernelRequest = _StubSaveReq
+    kas.ApiGetAcceleratorQuotaStatisticsRequest = _StubQuotaReq
     ke.KernelExecutionType = _StubExecType
     return patch.dict(sys.modules, {
         'kagglesdk': ksdk,

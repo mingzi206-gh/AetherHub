@@ -9,13 +9,19 @@ from gateway import Attention, Stopped
 
 
 LONG_COMPUTE_STAGES = frozenset({
+    'starting',
     'compiling_hip_engine',
     'compiling',
     'building',
     'installing_build_tools',
     'installing_deps',
+    'installing_runtime',
+    'installing_comfyui',
     'downloading_strata_runtime',
     'downloading_engine_source',
+    'downloading_weights',
+    'downloading_models',
+    'downloading_model',
     'loading_model',
     'warming_up',
 })
@@ -247,11 +253,12 @@ def poll_detached_worker(
                     log_file=log_file,
                 )
             except Exception as exc:
-                if _is_transient_probe_error(exc) and (max_consecutive_errors > 0 or stage in LONG_COMPUTE_STAGES):
+                is_ws_transient = 'websocket' in exc.__class__.__name__.lower()
+                if _is_transient_probe_error(exc) and (max_consecutive_errors > 0 or stage in LONG_COMPUTE_STAGES or is_ws_transient):
                     consecutive_errors += 1
                     err_budget = max(max_consecutive_errors, 12)
                     if consecutive_errors == 1 and emit:
-                        emit(f'{prefix}云端处于耗时阶段（{stage or "running"}），探活响应较慢，继续等待…')
+                        emit(f'{prefix}云端处于耗时阶段（{stage or "running"}），探活响应较慢或连接波动（{exc.__class__.__name__}），继续等待…')
                     if consecutive_errors >= err_budget:
                         raise Attention('与 Radeon 云端持续通信中断，云端下载/编译任务已保留，可稍后重试续接。') from None
                     if cancel is not None:

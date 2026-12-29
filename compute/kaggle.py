@@ -451,6 +451,118 @@ def kaggle_llama_service_source(key, selection, config=None, *, root=ROOT):
     return source
 
 
+def _wrap_python_as_ipynb(source_code: str) -> str:
+    """Wrap a Python launcher script as a valid nbformat v4 single-cell notebook JSON.
+
+    Kaggle Python 3.13 + kagglesdk SaveKernel routes batch runs through jupyter nbconvert,
+    which raises nbformat.reader.NotJSONError on plain .py script uploads.
+    """
+    lines = str(source_code or '').splitlines(keepends=True)
+    if not lines:
+        lines = ['pass\n']
+    nb = {
+        'cells': [
+            {
+                'cell_type': 'code',
+                'execution_count': None,
+                'id': 'aetherhub-worker',
+                'metadata': {},
+                'outputs': [],
+                'source': lines,
+            }
+        ],
+        'metadata': {
+            'kernelspec': {
+                'display_name': 'Python 3',
+                'language': 'python',
+                'name': 'python3',
+            },
+            'language_info': {
+                'name': 'python',
+                'version': '3.11.0',
+            },
+        },
+        'nbformat': 4,
+        'nbformat_minor': 5,
+    }
+    return json.dumps(nb, ensure_ascii=False, indent=1)
+
+
+def _parse_duration_sec(val) -> float | None:
+    if val is None:
+        return None
+    if hasattr(val, 'total_seconds'):
+        try:
+            return max(0.0, float(val.total_seconds()))
+        except Exception:
+            return None
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return max(0.0, float(val))
+    text = str(val).strip().lower()
+    if not text:
+        return None
+    if text.endswith('s'):
+        text = text[:-1].strip()
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        return None
+
+
+def _kaggle_gpu_time_reserved_sec(api) -> float | None:
+    """Return currently reserved GPU quota seconds via kagglesdk, or None when unavailable."""
+    if not hasattr(api, 'build_kaggle_client'):
+        return None
+    try:
+        from kagglesdk.kernels.types.kernels_api_service import ApiGetAcceleratorQuotaStatisticsRequest
+    except (ImportError, AttributeError):
+        return None
+    try:
+        with api.build_kaggle_client() as kaggle_client:
+            kernels_ns = getattr(kaggle_client, 'kernels', None)
+            kernels_client = getattr(kernels_ns, 'kernels_api_client', None)
+            quota_fn = getattr(kernels_client, 'get_accelerator_quota_statistics', None)
+            if not callable(quota_fn):
+                return None
+            resp = quota_fn(ApiGetAcceleratorQuotaStatisticsRequest())
+            gpu_q = _extract_field(resp, ('gpu_quota', 'gpuQuota'))
+            if gpu_q is None:
+                return None
+            raw_res = _extract_field(gpu_q, ('time_reserved', 'timeReserved'))
+            if raw_res is None:
+                return 0.0
+            return _parse_duration_sec(raw_res)
+    except Exception:
+        return None
+
+
+def _is_remote_script_kernel(api, ref: str) -> bool:
+    """Return True if an existing remote Kaggle kernel has legacy kernel_type=='script'."""
+    if not hasattr(api, 'build_kaggle_client') or not isinstance(ref, str) or '/' not in ref:
+        return False
+    try:
+        from kagglesdk.kernels.types.kernels_api_service import ApiGetKernelRequest
+    except (ImportError, AttributeError):
+        return False
+    owner, _, slug = ref.partition('/')
+    try:
+        with api.build_kaggle_client() as kaggle_client:
+            kernels_ns = getattr(kaggle_client, 'kernels', None)
+            kernels_client = getattr(kernels_ns, 'kernels_api_client', None)
+            get_fn = getattr(kernels_client, 'get_kernel', None)
+            if not callable(get_fn):
+                return False
+            req = ApiGetKernelRequest()
+            req.user_name = owner
+            req.kernel_slug = slug
+            resp = get_fn(req)
+            meta = _extract_field(resp, ('metadata',))
+            ktype = str(_extract_field(meta, ('kernel_type', 'kernelType')) or '').strip().lower()
+            return ktype == 'script'
+    except Exception:
+        return False
+
+
 def kaggle_strata_service_source(key, selection, config=None, *, root=ROOT):
     """Build self-contained Strata CUDA (sm_75+) Kaggle Dual-T4 script with /kaggle/input auto-mount."""
     _, _, model = catalog.details(selection, config=config)
@@ -505,9 +617,9 @@ def prepare_kaggle(
         import aetherhub_paths
         source = aetherhub_paths.asset_path('recipes', 'kaggle', 'service.py', code_root=Path(root)).read_text(encoding='utf8')
         metadata = dict(
-            code_file='service.py',
+            code_file='service.ipynb',
             language='python',
-            kernel_type='script',
+            kernel_type='notebook',
             is_private=True,
             enable_gpu=True,
             enable_internet=True,
@@ -529,68 +641,112 @@ def prepare_kaggle(
         atomic_json(target, value)
     folder = private_root_fn(config) / ('kaggle-worker-' + catalog.key(selection) if catalog.is_new(selection) else 'kaggle-worker')
     folder.mkdir(parents=True, exist_ok=True)
+    prev_meta = {}
+    meta_path = folder / 'kernel-metadata.json'
+    if meta_path.is_file():
+        try:
+            prev_meta = json.loads(meta_path.read_text(encoding='utf8'))
+        except (OSError, ValueError):
+            prev_meta = {}
     _, _, selected_model = catalog.details(selection, config=config)
     if selected_model.get('engine') == 'strata' and kaggle_service_source_fn is None:
-        (folder / 'service.py').write_text(
-            kaggle_strata_service_source(value['api_key'], selection, config=config, root=root),
-            encoding='utf8',
-        )
+        worker_py_source = kaggle_strata_service_source(value['api_key'], selection, config=config, root=root)
         extra_ds = config.get('kaggle_strata_datasets')
         if isinstance(extra_ds, list) and extra_ds:
             metadata['dataset_sources'] = [str(d) for d in extra_ds if isinstance(d, str) and d.strip()]
     elif catalog.is_new(selection) and kaggle_service_source_fn is None:
-        (folder / 'service.py').write_text(
-            kaggle_llama_service_source(value['api_key'], selection, config=config, root=root),
-            encoding='utf8',
-        )
+        worker_py_source = kaggle_llama_service_source(value['api_key'], selection, config=config, root=root)
     else:
         guard = (
             "import subprocess\n"
             "_cards=subprocess.check_output(['nvidia-smi','--query-gpu=memory.total','--format=csv,noheader,nounits'],text=True).strip().splitlines()\n"
             "if len(_cards)<2 or sum(int(x) for x in _cards)<28000:raise RuntimeError('Expected two T4 GPUs; leaving the current client unchanged')\n"
         )
-        (folder / 'service.py').write_text(
-            guard + service_source_fn(source, old['api_key'], value['api_key'], selection, config=config),
-            encoding='utf8',
-        )
+        worker_py_source = guard + service_source_fn(source, old['api_key'], value['api_key'], selection, config=config)
+    # Package as nbformat v4 single-cell .ipynb (notebook) so Kaggle Python 3.13 nbconvert never fails with NotJSONError.
+    (folder / 'service.ipynb').write_text(_wrap_python_as_ipynb(worker_py_source), encoding='utf8')
+    metadata['code_file'] = 'service.ipynb'
+    metadata['kernel_type'] = 'notebook'
     owner = api.get_config_value('username') or metadata.get('id', '').split('/')[0]
     if not owner:
         raise Attention('请先用自己的 Kaggle 账号登录并确认用户名。')
-    metadata.update(id=owner + '/tingyulou-qwen-27b-workbench', title='TingYuLou Qwen 27B Workbench', is_private=True)
+    metadata.update(id=owner + '/tingyulou-qwen-27b-workbench-nb', title='TingYuLou Qwen 27B Workbench NB', is_private=True)
     if catalog.is_new(selection):
-        slug = 'wb-' + selection['model'] + '-' + str(selection['context'])
+        slug = 'wb-' + selection['model'] + '-' + str(selection['context']) + '-nb'
         metadata.update(id=owner + '/' + slug, title=slug)
-    atomic_json(folder / 'kernel-metadata.json', metadata)
+    atomic_json(meta_path, metadata)
     ref = metadata['id']
     _check_cancel(cancel, '本地Kaggle任务配置已准备；已取消远端查询与提交。')
     status = initial_state_fn(api, ref)
-    if status not in {'QUEUED', 'RUNNING'}:
+
+    def _push_fresh_kernel():
+        nonlocal ref
         _check_cancel(cancel, '本地Kaggle任务配置已准备；已取消远端提交。')
-        emit('提交工作台专用的私有 Kaggle 双 T4 任务，使用账号 GPU 配额。')
+        emit('提交工作台专用的私有 Kaggle 双 T4 Notebook 任务，使用账号 GPU 配额。')
         response = api.kernels_push(str(folder), timeout='8400', acc='NvidiaTeslaT4')
         ref = pushed_ref_fn(response, ref, api, cancel)
         meta_changed = False
         if metadata['id'] != ref:
             metadata['id'] = ref
             meta_changed = True
+        metadata['pushed_at'] = round(time.time(), 2)
+        value['pushed_at'] = metadata['pushed_at']
+        meta_changed = True
         pushed_kid = _positive_int(_extract_field(response, ('kernel_id', 'kernelId')))
         pushed_sid = _positive_int(_extract_field(response, ('kernel_session_id', 'kernelSessionId', 'session_id', 'sessionId')))
         pushed_ver = _positive_int(_extract_field(response, ('version_number', 'versionNumber')))
         if pushed_kid is not None:
             metadata['kernel_id'] = pushed_kid
             value['kernel_id'] = pushed_kid
-            meta_changed = True
         if pushed_sid is not None:
             metadata['kernel_session_id'] = pushed_sid
             value['kernel_session_id'] = pushed_sid
-            meta_changed = True
         if pushed_ver is not None:
             metadata['version_number'] = pushed_ver
             value['version_number'] = pushed_ver
-            meta_changed = True
         if meta_changed:
-            atomic_json(folder / 'kernel-metadata.json', metadata)
+            atomic_json(meta_path, metadata)
             atomic_json(target, value)
+
+    def _flush_zombie_queue_and_repush(reason_label: str):
+        emit(f'检测到 Kaggle 远端任务疑似僵死排队（{reason_label}），正在自动刷新草稿并重新提交…')
+        flushed = False
+        try:
+            cancel_res = cancel_kaggle_kernel_session(
+                api,
+                ref,
+                kernel_id=_positive_int(prev_meta.get('kernel_id') or value.get('kernel_id')),
+                emit=None,
+            )
+            flushed = bool(cancel_res.get('cancelled'))
+        except Exception:
+            flushed = False
+        if not flushed:
+            try:
+                api.kernels_push(str(folder), no_run=True)
+            except Exception:
+                pass
+        _push_fresh_kernel()
+
+    unstuck_done = False
+    if status not in {'QUEUED', 'RUNNING'}:
+        _push_fresh_kernel()
+    elif status == 'QUEUED':
+        prev_pushed_at = prev_meta.get('pushed_at') or value.get('pushed_at')
+        queue_age_sec = (
+            max(0.0, time.time() - float(prev_pushed_at))
+            if isinstance(prev_pushed_at, (int, float)) and prev_pushed_at > 0
+            else None
+        )
+        reserved_sec = _kaggle_gpu_time_reserved_sec(api)
+        if _is_remote_script_kernel(api, ref):
+            unstuck_done = True
+            _flush_zombie_queue_and_repush('旧版 script 格式不兼容 nbconvert')
+        elif reserved_sec is not None and reserved_sec <= 0.0 and (queue_age_sec is None or queue_age_sec >= 180.0):
+            unstuck_done = True
+            _flush_zombie_queue_and_repush('gpuQuota.timeReserved=0s，未实际分配队列')
+        else:
+            emit('复用工作台任务，当前状态：' + status + '。')
     else:
         emit('复用工作台任务，当前状态：' + status + '。')
     stall_timeout = 1800.0
@@ -598,12 +754,14 @@ def prepare_kaggle(
     deadline = now_start + stall_timeout
     hard_deadline = now_start + 10800.0
     running_since = None
+    queued_since = now_start if status == 'QUEUED' else None
     last_heartbeat = 0.0
     previous = None
     seen_log_markers = set()
     recent_log_lines = []
     last_stream_err = ''
     last_verify_err = ''
+    consecutive_status_errs = 0
     log_tags = (
         '[kaggle-llama] ',
         '[kaggle-strata] ',
@@ -619,7 +777,18 @@ def prepare_kaggle(
     while time.monotonic() < deadline:
         if cancel.is_set():
             raise Stopped('已取消等待，Kaggle 已提交任务保持原状。')
-        raw_status = api.kernels_status(ref)
+        try:
+            raw_status = api.kernels_status(ref)
+            consecutive_status_errs = 0
+        except (requests.RequestException, ConnectionError, OSError) as status_err:
+            consecutive_status_errs += 1
+            if consecutive_status_errs == 1:
+                emit(f'Kaggle 状态查询连接短暂波动（{status_err.__class__.__name__}），自动重试…')
+            if consecutive_status_errs >= 10:
+                raise Attention(f'Kaggle 状态查询连续失败（{status_err.__class__.__name__}），云端任务已保留，请检查网络后重试。') from None
+            if cancel.wait(5):
+                raise Stopped('已取消等待，云端任务保持原状。')
+            continue
         status = state_fn(raw_status)
         failure_msg = ''
         if isinstance(raw_status, dict):
@@ -632,7 +801,25 @@ def prepare_kaggle(
             deadline = min(hard_deadline, time.monotonic() + stall_timeout)
             if status == 'RUNNING':
                 running_since = time.monotonic()
+                queued_since = None
                 last_heartbeat = running_since
+            elif status == 'QUEUED':
+                queued_since = queued_since or time.monotonic()
+        elif (
+            status == 'QUEUED'
+            and not unstuck_done
+            and queued_since is not None
+            and (time.monotonic() - queued_since) >= 300.0
+        ):
+            reserved_now = _kaggle_gpu_time_reserved_sec(api)
+            if reserved_now is not None and reserved_now <= 0.0:
+                unstuck_done = True
+                queued_since = time.monotonic()
+                _flush_zombie_queue_and_repush('排队超过 5 分钟且 timeReserved=0s')
+                previous = None
+                if cancel.wait(4):
+                    raise Stopped('已取消等待，云端任务保持原状。')
+                continue
         elif status == 'RUNNING' and running_since is not None and time.monotonic() - last_heartbeat >= 30:
             elapsed_s = int(time.monotonic() - running_since)
             mins, secs = divmod(elapsed_s, 60)

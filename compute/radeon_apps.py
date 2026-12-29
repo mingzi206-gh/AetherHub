@@ -658,6 +658,7 @@ result = {'pid': proc.pid}
             prefix='Radeon H3-ncnn：',
             error_prefix='h3-ncnn-vulkan 部署失败',
             timeout=3600,
+            max_consecutive_errors=12,
         )
     elif spec['id'] == 'radeon-h3-comfy':
         import json as _json
@@ -706,6 +707,7 @@ result = {'pid': proc.pid}
             prefix='Radeon H3-ComfyUI：',
             error_prefix='ComfyUI MiniMax-H3 部署失败',
             timeout=3600,
+            max_consecutive_errors=12,
         )
     elif spec['id'] == 'radeon-ideogram46':
         emit('同步 Ideogram 4.6 Studio 服务端脚本至 Radeon…')
