@@ -7,6 +7,7 @@
 - `GET /api/state`：`version: 4`，返回 `csrf`、`gateway`（`base_url`、`active_count`、`models`、`settings` 含可选 `auto_requeue_radeon` / `radeon_min_credits_floor`、`lifecycle` 含可选 `remote_status`）、`local`（本机 GPU / Ollama / llama-server 实时快照）、`release`（`machines`、`batches`、`services`）、`health`（各服务附加可选 `remote_status`、`bridge_alive`、`credits_remaining`、`reconciled_at`、`reclaim_reason`）、`alerts`（Radeon 实例回收/授权失效/自动重排结构化告警列表）、`jobs`、`latest_job`、`catalog`、`status_probes_paused`。
 - `GET /api/events`：SSE 实时推送任务进度、状态变更、健康刷新与结构化告警事件（`event: update`，`data.type` 含 `state` / `release` / `health` / `job` / `alert`）。
 - `GET /api/compute/status[?refresh=1]`：读取或刷新全部算力节点状态（含 `local-gpu` 及云端平台）。
+- `GET /api/compute/telemetry?target=<id>[&samples=1..10][&fresh=1]` / `DELETE /api/compute/telemetry[?target=<id>]`：按需只读采集指定在线节点（`local-gpu`、`modelscope-amd`、`modelscope-nvidia`、`radeon`、`ssh:<id>`）的 GPU 利用率、显存、温度/功耗、CPU、系统内存与脱敏活跃进程快照（无后台定时轮询，不启动已关机实例）；`DELETE`（及服务退出 `cleanup_ctx`）立即释放对应的远端复用作探针终端会话。
 - `POST /api/compute/pause`：热切换云端状态自动探测暂停开关。
 - `POST /api/compute/local`：保存本机 Ollama / `llama-server` 引擎设置并立即重扫。
 - `POST /api/compute/login/{modelscope|kaggle|radeon}`：触发对应平台登录/导入流程。
