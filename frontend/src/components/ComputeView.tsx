@@ -10,11 +10,13 @@ import type {
   ColabSettings,
   LocalRuntimeSettings,
   PlatformStatus,
+  TelemetrySnapshot,
 } from '../types';
 import { apiRequest, copyToClipboard, formatRelativeTime, openExternalUrl } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { BrandLogo } from './BrandLogo';
 import { ColabQueueModal } from './ColabQueueModal';
+import { TelemetryDrawer, type TelemetryTargetOption } from './TelemetryDrawer';
 
 interface ConciergeStartResult {
   ok?: boolean;
@@ -1349,6 +1351,57 @@ export function ComputeView({
     localNodeReady || (local?.gpus?.length && local.gpus.some((g) => g.total_mib >= 4096)),
   );
 
+  // On-demand hardware telemetry state (zero background polling)
+  const [telemetryByTarget, setTelemetryByTarget] = useState<Record<string, TelemetrySnapshot>>({});
+  const [telemetryDrawerTarget, setTelemetryDrawerTarget] = useState<string | null>(null);
+
+  const telemetryTargets: TelemetryTargetOption[] = [
+    ...(platforms['modelscope-amd']?.login === 'ready' && platforms['modelscope-amd']?.runtime === 'running'
+      ? [{ id: 'modelscope-amd', label: tx('ModelScope AMD 192G', '魔搭 AMD 192G'), running: true }]
+      : []),
+    ...(platforms['modelscope-nvidia']?.login === 'ready' && platforms['modelscope-nvidia']?.runtime === 'running'
+      ? [{ id: 'modelscope-nvidia', label: tx('ModelScope NVIDIA 24G', '魔搭 NVIDIA 24G'), running: true }]
+      : []),
+    ...(platforms['radeon']?.login === 'ready' && platforms['radeon']?.runtime === 'running'
+      ? [{ id: 'radeon', label: tx('Radeon Cloud 48G', 'Radeon Cloud 48G'), running: true }]
+      : []),
+    { id: 'local-gpu', label: tx('Local GPU', '本机 GPU'), running: true },
+    ...state.release.machines.map((m) => ({
+      id: `ssh:${m.id}`,
+      label: `SSH · ${m.alias}`,
+      running: true,
+    })),
+  ];
+
+  const renderSampledSummary = (targetId: string) => {
+    const snap = telemetryByTarget[targetId];
+    const s = snap?.ok ? snap.summary : null;
+    if (!s) return null;
+    return (
+      <button
+        type="button"
+        onClick={() => setTelemetryDrawerTarget(targetId)}
+        className="flex w-full items-center justify-between gap-2 rounded-md border border-line/80 bg-surface-2 px-2.5 py-1.5 text-left font-mono text-[11.5px] text-ink-2 tabular-nums transition hover:border-ink"
+        title={tx('Click to open hardware telemetry drawer', '点击查看硬件快照与活跃进程')}
+      >
+        <span className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5">
+          <span className="inline-flex items-center gap-1 font-medium text-ink">
+            <span className={`h-1.5 w-1.5 rounded-full ${(s.gpu_util_pct || 0) >= 80 ? 'bg-ok' : 'bg-ink-4'}`} />
+            GPU {s.gpu_util_pct != null ? `${Math.round(s.gpu_util_pct)}%` : '—'}
+          </span>
+          {s.vram_total_gib != null && (
+            <span>
+              {tx('VRAM', '显存')} {s.vram_used_gib?.toFixed(1)}/{s.vram_total_gib.toFixed(1)}G
+            </span>
+          )}
+          {s.cpu_pct != null && <span>CPU {Math.round(s.cpu_pct)}%</span>}
+          {s.ram_pct != null && <span>{tx('RAM', '内存')} {s.ram_pct.toFixed(1)}%</span>}
+        </span>
+        <span className="shrink-0 font-sans text-[11px] text-ink-3">{formatRelativeTime(snap.sampled_at)}</span>
+      </button>
+    );
+  };
+
   return (
     <div className="mx-auto max-w-[1060px] space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -1653,17 +1706,28 @@ export function ComputeView({
                   <p className="mt-0.5 text-[12px] text-ink-3">{tx('Direct Ollama / llama.cpp inference with zero network latency', 'Ollama / llama.cpp 直连推理，零网络延迟')}</p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setLocalForm(state.local.settings);
-                  setLocalModalOpen(true);
-                }}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-2 hover:border-ink hover:text-ink"
-              >
-                <HugeiconsIcon icon={Settings02Icon} className="h-3.5 w-3.5" />
-                {tx('Configure', '配置')}
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setTelemetryDrawerTarget('local-gpu')}
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-2 hover:border-ink hover:text-ink"
+                  title={tx('Inspect on-demand local GPU, VRAM, CPU, and RAM snapshot', '按需查看本机 GPU、显存、CPU 与内存快照')}
+                >
+                  <HugeiconsIcon icon={CpuIcon} className="h-3.5 w-3.5" />
+                  {tx('Monitor', '监控')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalForm(state.local.settings);
+                    setLocalModalOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-2 hover:border-ink hover:text-ink"
+                >
+                  <HugeiconsIcon icon={Settings02Icon} className="h-3.5 w-3.5" />
+                  {tx('Configure', '配置')}
+                </button>
+              </div>
             </div>
 
             <div className="mt-2.5 space-y-2">
@@ -1743,6 +1807,7 @@ export function ComputeView({
                   </p>
                 </div>
               </div>
+              {renderSampledSummary('local-gpu')}
             </div>
           </article>
         )}
@@ -1774,14 +1839,25 @@ export function ComputeView({
                         </p>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void removeSsh(m.id, m.alias)}
-                      className="rounded-md p-1.5 text-ink-4 hover:bg-err-soft hover:text-err"
-                      title={tx('Remove host', '移除机器')}
-                    >
-                      <HugeiconsIcon icon={Delete02Icon} className="h-3.5 w-3.5" />
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setTelemetryDrawerTarget(`ssh:${m.id}`)}
+                        className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-1 text-[11.5px] font-medium text-ink-2 hover:border-ink hover:text-ink"
+                        title={tx('Inspect on-demand GPU/CPU/RAM snapshot', '按需查看该主机 GPU/CPU/内存快照')}
+                      >
+                        <HugeiconsIcon icon={CpuIcon} className="h-3 w-3" />
+                        {tx('Monitor', '监控')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void removeSsh(m.id, m.alias)}
+                        className="rounded-md p-1.5 text-ink-4 hover:bg-err-soft hover:text-err"
+                        title={tx('Remove host', '移除机器')}
+                      >
+                        <HugeiconsIcon icon={Delete02Icon} className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
                   <div className={`grid grid-cols-1 gap-1.5 ${spanFull && m.devices.length > 1 ? 'sm:grid-cols-2' : ''}`}>
                     {m.devices.map((g) => (
@@ -1798,6 +1874,7 @@ export function ComputeView({
                       </div>
                     ))}
                   </div>
+                  {renderSampledSummary(`ssh:${m.id}`)}
                 </article>
               );
             })}
@@ -2371,7 +2448,30 @@ export function ComputeView({
                       {hourlyRate.toFixed(2)} {snap?.quota?.unit === 'credits' ? tx('cr/h', '积分/h') : 'CU/h'}
                     </span>
                   )}
+                  {!isColabPool &&
+                    (p.id === 'modelscope-amd' || p.id === 'modelscope-nvidia' || p.id === 'radeon') &&
+                    snap?.login === 'ready' &&
+                    effectiveRuntime === 'running' && (
+                      <button
+                        type="button"
+                        onClick={() => setTelemetryDrawerTarget(p.id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-1.5 py-0.5 text-[11.5px] font-medium leading-snug text-ink-2 transition-colors hover:border-ink hover:text-ink"
+                        title={tx(
+                          'Inspect on-demand live GPU utilization, VRAM, CPU, RAM, and processes',
+                          '按需查看当前云卡 GPU 利用率、显存、CPU/内存与活跃进程',
+                        )}
+                      >
+                        <HugeiconsIcon icon={CpuIcon} className="h-3 w-3" />
+                        {tx('Monitor', '实时监控')}
+                      </button>
+                    )}
                 </div>
+
+                {!isColabPool &&
+                  (p.id === 'modelscope-amd' || p.id === 'modelscope-nvidia' || p.id === 'radeon') &&
+                  snap?.login === 'ready' &&
+                  effectiveRuntime === 'running' &&
+                  renderSampledSummary(p.id)}
 
                 {isColabPool && accounts.length > 0 && (
                   <div className="grid max-h-[168px] grid-cols-1 gap-2 overflow-y-auto md:grid-cols-2">
@@ -3975,6 +4075,18 @@ export function ComputeView({
           await onRefreshPlatforms(true);
           await onRefreshState();
         }}
+        onNotify={onNotify}
+      />
+
+      <TelemetryDrawer
+        targetId={telemetryDrawerTarget}
+        targets={telemetryTargets}
+        initialSnap={telemetryDrawerTarget ? telemetryByTarget[telemetryDrawerTarget] : null}
+        onSelectTarget={(id) => setTelemetryDrawerTarget(id)}
+        onSnapshot={(tid, snap) =>
+          setTelemetryByTarget((prev) => ({ ...prev, [tid]: snap }))
+        }
+        onClose={() => setTelemetryDrawerTarget(null)}
         onNotify={onNotify}
       />
     </div>

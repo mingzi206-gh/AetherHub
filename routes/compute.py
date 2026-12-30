@@ -284,8 +284,31 @@ def register(app, ctx):
     app.router.add_get('/api/compute/colab/settings', colab_settings_get)
     from compute import auth_sync as compute_auth_sync
     from compute import radeon_rcc as compute_radeon_rcc
+    from compute import telemetry as compute_telemetry
 
     pairing_mgr = compute_auth_sync.PairingManager()
+    telemetry_collector = compute_telemetry.TelemetryCollector(ctx.config, delivery=ctx.delivery, root=ctx.root)
+
+    async def _cleanup_telemetry(_app):
+        yield
+        await asyncio.to_thread(telemetry_collector.close)
+
+    app.cleanup_ctx.append(_cleanup_telemetry)
+
+    async def compute_telemetry_get(request):
+        target = str(request.query.get('target') or 'local-gpu').strip()
+        try:
+            samples = max(1, min(10, int(request.query.get('samples') or 1)))
+        except ValueError:
+            samples = 1
+        fresh = request.query.get('fresh') == '1' or request.query.get('refresh') == '1'
+        res = await asyncio.to_thread(telemetry_collector.sample, target, samples=samples, fresh=fresh)
+        return web.json_response(res)
+
+    async def compute_telemetry_close(request):
+        target = str(request.query.get('target') or '').strip() or None
+        await asyncio.to_thread(telemetry_collector.close, target)
+        return web.json_response({'ok': True, 'closed': target or 'all'})
 
     async def radeon_rcc_start(request):
         try:
@@ -621,6 +644,8 @@ def register(app, ctx):
         )
         return web.json_response(res)
 
+    app.router.add_get('/api/compute/telemetry', compute_telemetry_get)
+    app.router.add_delete('/api/compute/telemetry', compute_telemetry_close)
     app.router.add_post('/api/compute/colab/settings', colab_settings_save)
     app.router.add_post('/api/compute/colab/oauth/start', colab_oauth_start)
     app.router.add_post('/api/compute/colab/oauth/complete', colab_oauth_complete)

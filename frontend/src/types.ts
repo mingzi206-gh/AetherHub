@@ -782,6 +782,93 @@ export interface HfInspectResponse {
   files: HfInspectFile[];
 }
 
+export interface TelemetryGpu {
+  index: number;
+  uuid?: string;
+  name: string;
+  vendor: string;
+  gpu_util_pct: number | null;
+  mem_util_pct?: number | null;
+  vram_used_mib: number;
+  vram_total_mib: number;
+  vram_used_gib: number;
+  vram_total_gib: number;
+  vram_pct: number | null;
+  temp_c: number | null;
+  power_w: number | null;
+  power_limit_w?: number | null;
+  util_samples?: number[];
+  gpu_util_avg_pct?: number;
+  gpu_util_min_pct?: number;
+  gpu_util_max_pct?: number;
+}
+
+export interface TelemetryProcess {
+  pid: number;
+  name: string;
+  scope?: 'container' | 'host_kfd' | string;
+  vram_mib?: number;
+  vram_gib?: number;
+  cpu_pct?: number;
+  ram_pct?: number;
+  ram_mib?: number;
+  cmd?: string;
+}
+
+export interface TelemetryHistoryPoint {
+  ts: number;
+  sampled_at: string;
+  gpu_util_pct: number | null;
+  vram_pct: number | null;
+  vram_used_gib: number | null;
+  vram_total_gib: number | null;
+  cpu_pct: number | null;
+  ram_pct: number | null;
+  temp_c: number | null;
+  power_w: number | null;
+}
+
+export interface TelemetrySnapshot {
+  ok: boolean;
+  target: string;
+  label: string;
+  status: string;
+  message?: string;
+  instance_id?: string;
+  sampled_at: string;
+  ts: number;
+  latency_ms: number;
+  samples: number;
+  cached?: boolean;
+  summary: {
+    gpu_util_pct: number | null;
+    vram_used_gib: number | null;
+    vram_total_gib: number | null;
+    vram_pct: number | null;
+    cpu_pct: number | null;
+    ram_pct: number | null;
+    ram_used_gib: number | null;
+    ram_total_gib: number | null;
+    temp_c: number | null;
+    power_w: number | null;
+    gpu_util_samples?: number[];
+  };
+  gpus: TelemetryGpu[];
+  cpu: {
+    percent: number | null;
+    cores?: number;
+    host_cores?: number;
+  };
+  memory: {
+    used_gib: number | null;
+    total_gib: number | null;
+    percent: number | null;
+    source?: string;
+  };
+  processes: TelemetryProcess[];
+  history: TelemetryHistoryPoint[];
+}
+
 export type ViewId = 'services' | 'deploy' | 'chat' | 'compute' | 'models' | 'activity';
 
 declare global {
